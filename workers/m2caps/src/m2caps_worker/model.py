@@ -10,6 +10,8 @@ a choice open, the code says ``choice:``.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import timm
 import torch
 import torch.nn.functional as F
@@ -21,11 +23,16 @@ ROUTING_ITERATIONS = 2
 ATTENTION_HEADS = 8
 
 
-def resnext_encoder(in_chans: int = 3) -> nn.Module:
-    """timm ResNeXt-50 returning F1..F4. Random weights for now; pretrained loading comes later."""
+def resnext_encoder(in_chans: int = 3, weights: Path | None = None) -> nn.Module:
+    """timm ResNeXt-50 returning F1..F4.
+
+    ``weights`` is a local file with the full timm state dict (for example the pinned
+    ``model.safetensors``). When it is None the encoder keeps random weights.
+    """
     return timm.create_model(
         ENCODER,
-        pretrained=False,
+        pretrained=weights is not None,
+        pretrained_cfg_overlay={"file": str(weights)} if weights is not None else None,
         features_only=True,
         out_indices=(1, 2, 3, 4),  # timm index 1 is layer1 (stride 4) ... index 4 is layer4
         in_chans=in_chans,
@@ -119,7 +126,12 @@ class M2Caps(nn.Module):
     """RGB and SAR encoders, F4 cross-attention and routing, then the F3 -> F2 -> F1 cascade."""
 
     def __init__(
-        self, num_classes: int = 7, input_size: int = 512, groups: int = 8, dropout: float = 0.1
+        self,
+        num_classes: int = 7,
+        input_size: int = 512,
+        groups: int = 8,
+        dropout: float = 0.1,
+        weights: Path | None = None,
     ):
         super().__init__()
         if input_size % 32:
@@ -127,9 +139,9 @@ class M2Caps(nn.Module):
         self.input_size = input_size
         f4 = input_size // 32
         c = STAGE_CHANNELS
-        self.rgb_encoder = resnext_encoder(3)
+        self.rgb_encoder = resnext_encoder(3, weights)
         # choice: SAR is a single band copied to 3 channels, so the same stem loads.
-        self.sar_encoder = resnext_encoder(3)
+        self.sar_encoder = resnext_encoder(3, weights)
         self.cross = CrossFusion(c[3], ATTENTION_HEADS, (f4, f4))
         self.routing = CapsuleRouting(groups)
         routed = c[3] // groups  # 256
