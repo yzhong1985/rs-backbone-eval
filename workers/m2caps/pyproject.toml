@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "m2caps-worker"
+version = "0.1.0"
+description = "M2Caps (RGB + SAR) reimplementation for T13 WHU-OPT-SAR; shape-check stage"
+requires-python = ">=3.11"
+dependencies = [
+  # Same torch pin as the lim worker, so the uv cache hardlinks one build across workers.
+  "torch==2.9.1",
+  "torchvision==0.24.1",
+  "timm>=1.0",
+  "numpy>=1.26",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/m2caps_worker"]
