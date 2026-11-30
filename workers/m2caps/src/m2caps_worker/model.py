@@ -1,6 +1,7 @@
 """M2Caps (RGB + SAR) reimplementation, shape-check stage.
 
-Follows section 3 of docs/design/T13_LIM_SAR_M2Caps_plan.md: two ResNeXt-50 encoders,
+The design choices are recorded in workers/m2caps/README.md. The modules follow the plan:
+two ResNeXt-50 encoders,
 bidirectional cross-attention on F4, capsule routing with 2 iterations over 8 capsule
 groups, a cascaded F3 -> F2 -> F1 decoder, and a 7-class head. The official training
 code is not public, so these modules come from the paper's text. Where the plan leaves
@@ -58,12 +59,15 @@ class CrossFusion(nn.Module):
 
 
 class CapsuleRouting(nn.Module):
-    """Splits the fused F4 map into capsule groups and routes them (plan section 3).
+    """Routes the G capsule groups of the fused F4 map into one aggregated capsule.
 
-    Each group is one flattened vector of C/groups * H * W values (65,536 for the
-    standard 2048 x 16 x 16 F4 at 512 px). Routing logits start at zero and are
-    softmaxed over the output capsules. The routed capsules are averaged back into a
-    map of C/groups channels.
+    Each group is one flattened vector u_i of C/G * H * W values (65,536 for the standard
+    2048 x 16 x 16 F4 at 512 px, G = 8). Each round, with logits b_i starting at zero:
+    c = softmax over the input groups, s = sum_i c_i * u_i, v = squash(s), then
+    b_i += u_i . v. The output v is reshaped back to a C/G-channel map. The softmax runs
+    over the inputs, so each round changes the weights of the sum; with one output
+    capsule, the routing matches the plan's sequence of softmax, weighted sum, squash and
+    inner-product update.
     """
 
     def __init__(self, groups: int = 8, iterations: int = ROUTING_ITERATIONS):
@@ -76,14 +80,13 @@ class CapsuleRouting(nn.Module):
         if c % self.groups:
             raise ValueError(f"{c} channels do not split into {self.groups} capsule groups")
         u = squash(x.reshape(b, self.groups, -1), dim=-1)  # B, G, D
-        logits = torch.zeros(b, self.groups, self.groups, device=x.device, dtype=torch.float32)
-        v = u
+        logits = torch.zeros(b, self.groups, device=x.device, dtype=torch.float32)
+        v = None
         for _ in range(self.iterations):
-            coupling = logits.softmax(dim=2)  # over output capsules j
-            v = squash(torch.einsum("bij,bid->bjd", coupling, u))  # B, G, D
-            logits = logits + torch.einsum("bid,bjd->bij", u, v)
-        pooled = v.mean(dim=1)  # choice: mean over output capsules
-        return pooled.reshape(b, c // self.groups, h, w).to(x.dtype)
+            coupling = logits.softmax(dim=1)  # over input groups i
+            v = squash(torch.einsum("bi,bid->bd", coupling, u))  # B, D
+            logits = logits + torch.einsum("bid,bd->bi", u, v)
+        return v.reshape(b, c // self.groups, h, w).to(x.dtype)
 
 
 class ResidualBlock(nn.Module):
@@ -119,6 +122,9 @@ class M2Caps(nn.Module):
         self, num_classes: int = 7, input_size: int = 512, groups: int = 8, dropout: float = 0.1
     ):
         super().__init__()
+        if input_size % 32:
+            raise ValueError(f"input_size {input_size} must be a multiple of 32 (F4 stride)")
+        self.input_size = input_size
         f4 = input_size // 32
         c = STAGE_CHANNELS
         self.rgb_encoder = resnext_encoder(3)
@@ -139,6 +145,14 @@ class M2Caps(nn.Module):
         )
 
     def forward(self, rgb: torch.Tensor, sar: torch.Tensor) -> torch.Tensor:
+        # The positional table and the F4 grid are fixed by input_size, so both inputs must
+        # match it exactly. A mismatched pair fails here, not in a silent resize.
+        expected = (self.input_size, self.input_size)
+        if tuple(rgb.shape[-2:]) != expected or tuple(sar.shape[-2:]) != expected:
+            raise ValueError(
+                f"RGB {tuple(rgb.shape[-2:])} and SAR {tuple(sar.shape[-2:])} must both be "
+                f"{expected} (input_size)"
+            )
         fr = self.rgb_encoder(rgb)
         fs = self.sar_encoder(sar)
         x = self.routing(self.cross(fr[3], fs[3]))
