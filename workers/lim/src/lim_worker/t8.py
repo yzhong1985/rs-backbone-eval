@@ -19,6 +19,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
+from rs_backbone_eval.evaluation.confusion import ConfusionMatrix
 from rs_backbone_eval.gf2_chips import (
     IGNORE_INDEX,
     TRAIN_CHIPS_PER_SCENE,
@@ -42,7 +43,10 @@ RGBN_ORDER = (2, 1, 0, 3)
 def build_encoder(checkpoint: Path, in_chans: int = 4) -> torch.nn.Module:
     """MiT-Huge with the pretrained RGB weights, expanded to ``in_chans`` bands (NIR zeroed)."""
     rgb = mit_huge(in_chans=3)
-    load_encoder(checkpoint, rgb)
+    counts = load_encoder(checkpoint, rgb)
+    # load_encoder loads with strict=False, so the counts are the only evidence of a full load.
+    if counts["missing"] or counts["unexpected"] or counts["loaded"] == 0:
+        raise RuntimeError(f"{checkpoint}: encoder weights did not load cleanly: {counts}")
     if in_chans == 3:
         return rgb
     encoder = mit_huge(in_chans=in_chans)
@@ -78,13 +82,11 @@ def confusion(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
 
 
 def mean_iou(matrix: torch.Tensor) -> float:
-    """Mean IoU over classes 1..24 that appear in the truth or the prediction. Class 0 is
-    the unlabeled value and is never a target, so it is left out."""
-    matrix = matrix.double()
-    inter = matrix.diagonal()
-    union = matrix.sum(dim=0) + matrix.sum(dim=1) - inter
-    scores = [float(inter[c] / union[c]) for c in range(1, NUM_CLASSES) if union[c] > 0]
-    return sum(scores) / len(scores) if scores else 0.0
+    """Mean IoU with the public ConfusionMatrix rules: every class seen in the truth or the
+    prediction counts, so a predicted class 0 scores 0 and lowers the mean."""
+    scorer = ConfusionMatrix.from_counts(matrix.cpu().numpy().astype("int64"))
+    scores = [scorer.iou(c) for c in scorer.present_classes(ground_truth_only=False)]
+    return float(sum(scores) / len(scores)) if scores else 0.0
 
 
 def forward(encoder: torch.nn.Module, model: ArmModel, image: torch.Tensor) -> torch.Tensor:
@@ -106,6 +108,8 @@ def _train_epoch(encoder, model, loader, optimizer, mean, std, accumulation, lim
         with torch.autocast("cuda", dtype=torch.bfloat16):
             logits = forward(encoder, model, image)
         loss = F.cross_entropy(logits.float(), target, ignore_index=IGNORE_INDEX)
+        if not torch.isfinite(loss):
+            raise RuntimeError("non-finite training loss; the run is stopped")
         (loss / accumulation).backward()
         total += float(loss.detach())
         micro += 1
@@ -134,6 +138,8 @@ def _evaluate(encoder, model, loader, mean, std) -> float:
         image = normalise(batch["image"].cuda().float(), mean, std)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             logits = forward(encoder, model, image)
+        if not torch.isfinite(logits).all():
+            raise RuntimeError("non-finite validation logits; no checkpoint is selected")
         matrix += confusion(logits.argmax(dim=1).cpu(), batch["label"])
     return mean_iou(matrix)
 
@@ -145,8 +151,8 @@ def train_t8(
     out: Path,
     *,
     epochs: int = 50,
-    micro_batch: int = 4,
-    accumulation: int = 2,
+    micro_batch: int = 2,
+    accumulation: int = 1,
     head_lr: float = 1e-3,
     backbone_lr: float = 5e-5,
     weight_decay: float = 1e-4,
@@ -162,6 +168,11 @@ def train_t8(
     """
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required for T8 training")
+    if accumulation != 1:
+        # Per-micro-batch means do not match a valid-pixel mean over an accumulated group.
+        raise ValueError("accumulation > 1 is not implemented for T8; use micro_batch 2")
+    if out.exists() and any(out.iterdir()):
+        raise FileExistsError(f"{out} already holds a run; pick a new directory")
     torch.manual_seed(seed)
     device = "cuda"
     train_ds = chips_for(manifest, "train", scene_root, limit=limit_scenes)

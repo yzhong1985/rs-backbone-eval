@@ -42,3 +42,11 @@ def test_confusion_skips_ignored_pixels_and_mean_iou_skips_class_zero():
 def test_mean_iou_is_zero_without_any_labelled_pixel():
     matrix = torch.zeros(NUM_CLASSES, NUM_CLASSES, dtype=torch.long)
     assert mean_iou(matrix) == 0.0
+
+
+def test_predicted_class_zero_counts_in_the_mean_like_the_public_scorer():
+    target = torch.tensor([1, 1])
+    pred = torch.tensor([0, 1])
+    matrix = confusion(pred, target)
+    # class 1: inter 1, union 2 -> 0.5; class 0 is predicted but never true -> IoU 0 and counted.
+    assert mean_iou(matrix) == pytest.approx((0.5 + 0.0) / 2)

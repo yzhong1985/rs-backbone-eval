@@ -12,6 +12,7 @@ step is not wired yet.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -34,6 +35,17 @@ WEIGHT_DECAY = 1e-4
 # choice: ImageNet RGB statistics, since the encoders start from ImageNet-style stems.
 RGB_MEAN = (0.485, 0.456, 0.406)
 RGB_STD = (0.229, 0.224, 0.225)
+# SHA-256 of timm/resnext50_32x4d.fb_swsl_ig1b_ft_in1k model.safetensors (the value the
+# mirror reports as its LFS hash; not re-checked against huggingface.co from this host).
+PRETRAINED_SHA256 = "0b4dde63ba53dea11e7ebd899ffea68d640289c7f18deebc7d97acc8840166bf"
+
+
+def file_sha256(path: Path, chunk: int = 1 << 20) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(chunk), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def lr_factor(step: int, warmup: int, total: int) -> float:
@@ -67,6 +79,8 @@ def train_epoch(model, loader, optimizer, scheduler, sar_stats, limit_steps: int
         with torch.autocast("cuda", dtype=torch.bfloat16):
             logits = model(rgb, sar)
         loss = total_loss(logits, target)
+        if not torch.isfinite(loss):
+            raise RuntimeError("non-finite training loss; the run is stopped")
         (loss / ACCUMULATION).backward()
         running += float(loss.detach())
         micro_count += 1
@@ -80,6 +94,10 @@ def train_epoch(model, loader, optimizer, scheduler, sar_stats, limit_steps: int
             if limit_steps and steps >= limit_steps:
                 break
     if pending:  # leftover micro-batches at the end of the epoch
+        # Each micro-batch was scaled by 1/ACCUMULATION; rescale so the step is their mean.
+        for param in model.parameters():
+            if param.grad is not None:
+                param.grad.mul_(ACCUMULATION / pending)
         optimizer.step()
         scheduler.step()
         optimizer.zero_grad(set_to_none=True)
@@ -97,6 +115,8 @@ def evaluate(model, loader, sar_stats) -> float:
         rgb, sar = normalise(batch["rgb"], batch["sar"], *sar_stats, device)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             logits = model(rgb, sar)
+        if not torch.isfinite(logits).all():
+            raise RuntimeError("non-finite validation logits; no checkpoint is selected")
         pred = logits.argmax(dim=1).cpu()
         matrix += confusion(pred, batch["target"]).cpu()
     return mean_iou(matrix)
@@ -123,6 +143,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not torch.cuda.is_available():
         raise SystemExit("CUDA is required for training")
+    if (args.out / "log.jsonl").exists():
+        raise SystemExit(f"{args.out} already holds a run; choose a new directory")
+    init_weights = None
+    if args.weights is not None:
+        digest = file_sha256(args.weights)
+        if digest != PRETRAINED_SHA256:
+            raise SystemExit(f"{args.weights}: SHA-256 {digest} is not the pinned weight file")
+        init_weights = {"path": str(args.weights), "sha256": digest}
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
@@ -181,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
             "sar_mean": sar_stats[0],
             "sar_std": sar_stats[1],
             "val_mean_iou": miou,
+            "init_weights": init_weights,
         }
         torch.save(state, args.out / "last.pt")
         if miou > best:
