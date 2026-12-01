@@ -1,0 +1,16 @@
+protocol_id: lim_t8_finetune
+# LIM MiT-Huge full fine-tune with a UPerNet head on Five-Billion-Pixels (GF-2, out of domain).
+# The pretrained RGB patch embedding is expanded to four bands with a zero-initialised NIR
+# input. Validation selects the epoch; the locked test split is scored by a separate evaluate
+# step. Panel: out-of-domain track, not merged into the Prithvi suite.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+seeds: [17]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 50
+workers: [lim]
+tasks: [T8]

@@ -67,6 +67,7 @@ def test_registry_contains_expected_matrix() -> None:
         "whu_ft_galileo_ft",
         "whu_ft_dofa_head",
         "whu_ft_nir4",
+        "lim_t8_finetune",
         "t14_b0",
         "t14_b0_wce",
         "aef_probe_mlp",

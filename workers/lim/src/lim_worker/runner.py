@@ -32,7 +32,7 @@ else:
     from .t9 import LimSegmentation, load_rows, tile_geometry, train_t9
     from .t10 import train_t10
 
-TASK_IDS = {"T9", "T10", "T11", "T13", "T14"}
+TASK_IDS = {"T8", "T9", "T10", "T11", "T13", "T14"}
 # T13 protocols routed to lim_worker.t13_fusion_train (kept literal so the runner stays light).
 FUSION_PROTOCOL_IDS = frozenset(
     {
@@ -52,6 +52,8 @@ EVALUATE_PROTOCOL_IDS = FUSION_PROTOCOL_IDS | {"whu_ft_nir4", "whu_ft_dofa_head"
 # Each task has its own protocol family: sharing one would let a segmentation
 # run be recorded under a detection protocol id (and vice versa).
 TASK_PROTOCOLS = {
+    # T8 (Five-Billion-Pixels, GF-2 out of domain): LIM full fine-tune with a UPerNet head.
+    "T8": {"lim_t8_finetune"},
     "T9": {"upernet_frozen", "upernet_finetune"},
     "T10": {"rotated_frozen", "rotated_finetune"},
     # T11 LIM variants: each protocol is its own temporal-aggregation recipe,
@@ -471,6 +473,18 @@ def train_action(request: WorkerRequest, writer: RunWriter, event_log) -> int:
                 protocol=protocol,
                 task_spec=task_spec,
                 checkpoint=checkpoint,
+            )
+        if task_spec.task_id == "T8":
+            from lim_worker.t8 import train_t8_run
+
+            return train_t8_run(
+                request,
+                writer,
+                event_log,
+                protocol=protocol,
+                task_spec=task_spec,
+                checkpoint=checkpoint,
+                model_id=model_spec.model_id,
             )
         return train_t9(
             request,

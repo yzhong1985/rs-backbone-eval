@@ -13,12 +13,15 @@ has 25 outputs.
 from __future__ import annotations
 
 import json
+import os
+import time
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
+from rs_backbone_eval.evaluation import to_metric_records
 from rs_backbone_eval.evaluation.confusion import ConfusionMatrix
 from rs_backbone_eval.gf2_chips import (
     IGNORE_INDEX,
@@ -160,7 +163,8 @@ def train_t8(
     workers: int = 6,
     limit_scenes: int = 0,
     limit_steps: int = 0,
-) -> None:
+    on_epoch=None,
+) -> dict:
     """Full fine-tune of the four-band LIM encoder and UPerNet head on T8.
 
     Validation mean IoU picks ``best.pt``; ``last.pt`` is written every epoch. The test
@@ -193,7 +197,7 @@ def train_t8(
         weight_decay=weight_decay,
     )
     out.mkdir(parents=True, exist_ok=True)
-    best = -1.0
+    best, best_epoch, total_steps = -1.0, 0, 0
     for epoch in range(epochs):
         train_ds.set_chips(train_ds.draw(TRAIN_CHIPS_PER_SCENE, epoch_seed(seed, epoch)))
         loader = DataLoader(train_ds, batch_size=micro_batch, shuffle=True, num_workers=workers)
@@ -202,6 +206,9 @@ def train_t8(
             encoder, model, loader, optimizer, mean, std, accumulation, limit_steps
         )
         miou = _evaluate(encoder, model, val_loader, mean, std)
+        total_steps += steps
+        if on_epoch is not None:
+            on_epoch(epoch, miou)
         record = {
             "epoch": epoch + 1,
             "train_loss": loss,
@@ -220,5 +227,96 @@ def train_t8(
         }
         torch.save(state, out / "last.pt")
         if miou > best:
-            best = miou
+            best, best_epoch = miou, epoch + 1
             torch.save(state, out / "best.pt")
+    return {
+        "best_mean_iou": best,
+        "best_epoch": best_epoch,
+        "epochs": epochs,
+        "steps": total_steps,
+        "trainable_parameters": sum(p.numel() for p in encoder.parameters())
+        + sum(p.numel() for p in model.head.parameters()),
+        "total_parameters": sum(p.numel() for p in encoder.parameters())
+        + sum(p.numel() for p in model.head.parameters()),
+    }
+
+
+def _int_env(name: str, default: int) -> int:
+    value = os.environ.get(name, "")
+    return int(value) if value else default
+
+
+def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, model_id) -> int:
+    """Dispatch entry for T8. Validation only: the locked test split is scored by a separate
+    evaluate step, so ``test_evaluated`` is recorded as ``no``.
+
+    Budget comes from the protocol. ``LIM_WORKER_EPOCHS``, ``LIM_WORKER_LIMIT_SCENES`` and
+    ``LIM_WORKER_LIMIT_STEPS`` are smoke-only overrides; a run that sets any of them is
+    tagged SMOKE and is not a formal result.
+    """
+    if protocol.protocol_id != "lim_t8_finetune":
+        raise ValueError(f"no T8 training for protocol {protocol.protocol_id}")
+    run_id = request.run_id
+    smoke_epochs = os.environ.get("LIM_WORKER_EPOCHS", "")
+    epochs = _int_env("LIM_WORKER_EPOCHS", protocol.epochs or 0)
+    micro = _int_env("LIM_WORKER_MICRO_BATCH", 2)
+    workers = _int_env("LIM_WORKER_NUM_WORKERS", 6)
+    limit_scenes = _int_env("LIM_WORKER_LIMIT_SCENES", 0)
+    limit_steps = _int_env("LIM_WORKER_LIMIT_STEPS", 0)
+    smoke = bool(smoke_epochs or limit_scenes or limit_steps)
+    scene_root = Path(os.environ.get("RS_EVAL_FBP_ROOT", "/geodata/Five-Billion-Pixels")).resolve()
+    started = time.time()
+    summary = train_t8(
+        Path(request.manifest_path),
+        scene_root,
+        checkpoint,
+        writer.run_dir / "t8",
+        epochs=epochs,
+        micro_batch=micro,
+        accumulation=1,
+        head_lr=protocol.learning_rate or 1e-3,
+        backbone_lr=protocol.backbone_learning_rate or 5e-5,
+        seed=request.seed,
+        workers=workers,
+        limit_scenes=limit_scenes,
+        limit_steps=limit_steps,
+        on_epoch=lambda epoch, miou: writer.add_curve("mean_iou", "validation", epoch, miou),
+    )
+    best_path = writer.run_dir / "t8" / "best.pt"
+    writer.attach_checkpoint(best_path)
+    writer.add_artifact("checkpoint", "best.pt", "validation-selected LIM T8 full fine-tune")
+    writer.add_metrics(
+        to_metric_records(
+            {"mean_iou": summary["best_mean_iou"]},
+            primary_name="mean_iou",
+            direction="maximize",
+            split="validation",
+        )
+    )
+    writer.update(
+        tags={
+            "selection": "best_validation_mean_iou",
+            "selected_epoch": str(summary["best_epoch"]),
+            "test_evaluated": "no",
+            "input_bands": "4",
+            "scene_root": str(scene_root),
+            "model_id": model_id,
+            "smoke": "yes" if smoke else "no",
+        }
+    )
+    writer.update_training(
+        epochs_completed=summary["epochs"],
+        optimizer_steps=summary["steps"],
+        wall_time_seconds=time.time() - started,
+        trainable_parameters=summary["trainable_parameters"],
+        total_parameters=summary["total_parameters"],
+    )
+    text = (
+        f"val_mean_iou={summary['best_mean_iou']:.4f} (lim_t8_finetune, {epochs} epochs, "
+        f"best epoch {summary['best_epoch']}; test not evaluated)"
+    )
+    if smoke:
+        text += " [SMOKE]"
+    writer.complete(text)
+    emit(run_id, "train.metrics", text)
+    return 0
