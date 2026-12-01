@@ -114,6 +114,12 @@ def main(argv: list[str] | None = None) -> int:
         "--limit-steps", type=int, default=0, help="smoke only: optimizer steps per epoch"
     )
     parser.add_argument("--formal", action="store_true", help="hash every SAR sheet first")
+    parser.add_argument(
+        "--weights",
+        type=Path,
+        default=None,
+        help="timm ResNeXt-50 state dict (model.safetensors) for both encoders",
+    )
     args = parser.parse_args(argv)
     if not torch.cuda.is_available():
         raise SystemExit("CUDA is required for training")
@@ -145,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
         pin_memory=True,
     )
 
-    model = M2Caps(input_size=INPUT_SIZE).cuda()
+    model = M2Caps(input_size=INPUT_SIZE, weights=args.weights).cuda()
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
     steps_per_epoch = math.ceil(len(train_loader) / ACCUMULATION)
     total = steps_per_epoch * args.epochs
