@@ -29,6 +29,20 @@ def dice_loss(logits: torch.Tensor, target: torch.Tensor, eps: float = 1.0) -> t
     return 1.0 - ((2.0 * inter + eps) / (denom + eps)).mean()
 
 
+def group_dice_loss(logits_list, targets, eps: float = 1.0) -> torch.Tensor:
+    """Dice over the labelled pixels of several micro-batches at once. The sums run over the
+    whole group, so the value equals one Dice over the concatenated batch."""
+    inter = torch.zeros(NUM_CLASSES, device=logits_list[0].device)
+    denom = torch.zeros_like(inter)
+    for logits, target in zip(logits_list, targets, strict=True):
+        valid = (target != CE_IGNORE).unsqueeze(1).float()
+        probs = logits.float().softmax(dim=1) * valid
+        onehot = F.one_hot(target.clamp_min(0), NUM_CLASSES).permute(0, 3, 1, 2).float() * valid
+        inter = inter + (probs * onehot).sum(dim=(0, 2, 3))
+        denom = denom + probs.sum(dim=(0, 2, 3)) + onehot.sum(dim=(0, 2, 3))
+    return 1.0 - ((2.0 * inter + eps) / (denom + eps)).mean()
+
+
 def total_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     """CE + DICE_WEIGHT * Dice. A batch with no labelled pixel gives a zero loss, not NaN."""
     if not (target != CE_IGNORE).any():

@@ -35,7 +35,7 @@ from .data import (
     sar_statistics,
 )
 from .model import M2Caps
-from .objective import DICE_WEIGHT, NUM_CLASSES, dice_loss, mean_iou
+from .objective import DICE_WEIGHT, NUM_CLASSES, group_dice_loss, mean_iou
 
 INPUT_SIZE = 512
 MICRO_BATCH = 4
@@ -79,14 +79,19 @@ def sheet_sizes(rows: list[dict]) -> dict[str, tuple[int, int]]:
 
 
 def _step_group(model, group, optimizer, scheduler, sar_stats, device):
-    """One optimizer step over a group of micro-batches. Returns (loss, stepped)."""
+    """One optimizer step over a group of micro-batches. Returns (loss, stepped).
+
+    Cross-entropy is summed over the labelled pixels of the group and divided by the group
+    total. Dice is taken once over the group's pixels. Every micro-batch graph stays alive
+    until a single backward, so the gradient is that of one batch of the whole group.
+    """
     labelled = [int((batch["target"] != CE_IGNORE).sum()) for batch in group]
     valid_total = sum(labelled)
     if valid_total == 0:
         return None, False  # AdamW would still move the weights, so take no step
-    micro_with_labels = sum(1 for count in labelled if count)
     optimizer.zero_grad(set_to_none=True)
-    value = 0.0
+    logits_list, targets = [], []
+    ce_total = 0.0
     for batch, count in zip(group, labelled, strict=True):
         if count == 0:
             continue
@@ -96,16 +101,19 @@ def _step_group(model, group, optimizer, scheduler, sar_stats, device):
             logits = model(rgb, sar).float()
         if not torch.isfinite(logits).all():
             raise RuntimeError("non-finite training logits; the run is stopped")
-        ce_sum = F.cross_entropy(logits, target, ignore_index=CE_IGNORE, reduction="sum")
-        loss = ce_sum / valid_total + DICE_WEIGHT * dice_loss(logits, target) / micro_with_labels
-        if not torch.isfinite(loss):
-            raise RuntimeError("non-finite training loss; the run is stopped")
-        loss.backward()
-        value += float(loss.detach())
+        ce_total = ce_total + F.cross_entropy(
+            logits, target, ignore_index=CE_IGNORE, reduction="sum"
+        )
+        logits_list.append(logits)
+        targets.append(target)
+    loss = ce_total / valid_total + DICE_WEIGHT * group_dice_loss(logits_list, targets)
+    if not torch.isfinite(loss):
+        raise RuntimeError("non-finite training loss; the run is stopped")
+    loss.backward()
     optimizer.step()
     scheduler.step()
     optimizer.zero_grad(set_to_none=True)
-    return value, True
+    return float(loss.detach()), True
 
 
 def train_epoch(model, loader, optimizer, scheduler, sar_stats, device, limit_steps=0):
@@ -135,29 +143,35 @@ def train_epoch(model, loader, optimizer, scheduler, sar_stats, device, limit_st
 def evaluate(model, loader, sar_stats, sizes, device) -> float:
     """Mean IoU with each labelled pixel scored once.
 
-    Tile predictions are pasted onto a canvas per sheet. Where tiles overlap, the later
-    tile overwrites the earlier one; both carry the same label, so the pixel is scored once.
-    Ignored and uncovered pixels are skipped. Validation only.
+    Tile logits are summed on a canvas per sheet and divided by the number of tiles that
+    cover each pixel, so an overlap takes the mean of its tiles' logits and then the
+    argmax, the same rule as the T13 baseline. Ignored and uncovered pixels are skipped.
+    Validation only.
     """
     model.eval()
     labels = {g: np.full(size, CE_IGNORE, np.int16) for g, size in sizes.items()}
-    preds = {g: np.zeros(size, np.int16) for g, size in sizes.items()}
+    sums = {g: np.zeros((NUM_CLASSES, *size), np.float32) for g, size in sizes.items()}
+    counts = {g: np.zeros(size, np.int16) for g, size in sizes.items()}
     for batch in loader:
         rgb, sar = normalise(batch["rgb"], batch["sar"], *sar_stats, device)
         with torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda"):
             logits = model(rgb, sar).float()
         if not torch.isfinite(logits).all():
             raise RuntimeError("non-finite validation logits; no checkpoint is selected")
-        pred = logits.argmax(dim=1).cpu().numpy().astype(np.int16)
+        logits_np = logits.cpu().numpy()
         target = batch["target"].numpy().astype(np.int16)
         for i, group in enumerate(batch["group"]):
             x, y, w, h = (int(v) for v in batch["window"][i].tolist())
             labels[group][y : y + h, x : x + w] = target[i]
-            preds[group][y : y + h, x : x + w] = pred[i]
+            sums[group][:, y : y + h, x : x + w] += logits_np[i]
+            counts[group][y : y + h, x : x + w] += 1
     matrix = torch.zeros(NUM_CLASSES * NUM_CLASSES, dtype=torch.long)
     for group, canvas in labels.items():
-        valid = canvas != CE_IGNORE
-        index = canvas[valid].astype(np.int64) * NUM_CLASSES + preds[group][valid].astype(np.int64)
+        covered = counts[group] > 0
+        mean_logits = sums[group] / np.maximum(counts[group], 1)
+        pred = mean_logits.argmax(axis=0).astype(np.int64)
+        valid = (canvas != CE_IGNORE) & covered
+        index = canvas[valid].astype(np.int64) * NUM_CLASSES + pred[valid]
         matrix += torch.bincount(torch.from_numpy(index), minlength=NUM_CLASSES * NUM_CLASSES)
     return mean_iou(matrix.reshape(NUM_CLASSES, NUM_CLASSES))
 
@@ -233,7 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     total = steps_per_epoch * args.epochs
     scheduler = LambdaLR(optimizer, lambda s: lr_factor(s, steps_per_epoch, total))
 
-    args.out.mkdir(parents=True)
+    args.out.mkdir(parents=True, exist_ok=True)
     best = -1.0
     for epoch in range(args.epochs):
         loss, steps = train_epoch(
