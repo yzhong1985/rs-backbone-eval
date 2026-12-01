@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 
 import numpy as np
@@ -139,6 +140,24 @@ def train_epoch(model, loader, optimizer, scheduler, sar_stats, device, limit_st
     return (sum(losses) / len(losses) if losses else 0.0), steps
 
 
+def _new_canvas(size: tuple[int, int]):
+    """Label, logit-sum and coverage canvases for one sheet."""
+    labels = np.full(size, CE_IGNORE, np.int16)
+    sums = np.zeros((NUM_CLASSES, *size), np.float32)
+    counts = np.zeros(size, np.int16)
+    return labels, sums, counts
+
+
+def _sheet_matrix(labels, sums, counts) -> torch.Tensor:
+    """Confusion counts of one finished sheet: argmax of the mean logits over covering tiles."""
+    covered = counts > 0
+    mean_logits = sums / np.maximum(counts, 1)
+    pred = mean_logits.argmax(axis=0).astype(np.int64)
+    valid = (labels != CE_IGNORE) & covered
+    index = labels[valid].astype(np.int64) * NUM_CLASSES + pred[valid]
+    return torch.bincount(torch.from_numpy(index), minlength=NUM_CLASSES * NUM_CLASSES)
+
+
 @torch.no_grad()
 def evaluate(model, loader, sar_stats, sizes, device) -> float:
     """Mean IoU with each labelled pixel scored once.
@@ -149,9 +168,8 @@ def evaluate(model, loader, sar_stats, sizes, device) -> float:
     Validation only.
     """
     model.eval()
-    labels = {g: np.full(size, CE_IGNORE, np.int16) for g, size in sizes.items()}
-    sums = {g: np.zeros((NUM_CLASSES, *size), np.float32) for g, size in sizes.items()}
-    counts = {g: np.zeros(size, np.int16) for g, size in sizes.items()}
+    matrix = torch.zeros(NUM_CLASSES * NUM_CLASSES, dtype=torch.long)
+    current, canvas, finished = None, None, set()
     for batch in loader:
         rgb, sar = normalise(batch["rgb"], batch["sar"], *sar_stats, device)
         with torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda"):
@@ -161,19 +179,40 @@ def evaluate(model, loader, sar_stats, sizes, device) -> float:
         logits_np = logits.cpu().numpy()
         target = batch["target"].numpy().astype(np.int16)
         for i, group in enumerate(batch["group"]):
+            if group != current:
+                if current is not None:
+                    matrix += _sheet_matrix(*canvas)
+                    finished.add(current)
+                if group in finished:
+                    raise ValueError(f"validation tiles of sheet {group} are not contiguous")
+                current, canvas = group, _new_canvas(sizes[group])
             x, y, w, h = (int(v) for v in batch["window"][i].tolist())
-            labels[group][y : y + h, x : x + w] = target[i]
-            sums[group][:, y : y + h, x : x + w] += logits_np[i]
-            counts[group][y : y + h, x : x + w] += 1
-    matrix = torch.zeros(NUM_CLASSES * NUM_CLASSES, dtype=torch.long)
-    for group, canvas in labels.items():
-        covered = counts[group] > 0
-        mean_logits = sums[group] / np.maximum(counts[group], 1)
-        pred = mean_logits.argmax(axis=0).astype(np.int64)
-        valid = (canvas != CE_IGNORE) & covered
-        index = canvas[valid].astype(np.int64) * NUM_CLASSES + pred[valid]
-        matrix += torch.bincount(torch.from_numpy(index), minlength=NUM_CLASSES * NUM_CLASSES)
+            labels, sums, counts = canvas
+            labels[y : y + h, x : x + w] = target[i]
+            sums[:, y : y + h, x : x + w] += logits_np[i]
+            counts[y : y + h, x : x + w] += 1
+    if current is not None:
+        matrix += _sheet_matrix(*canvas)
     return mean_iou(matrix.reshape(NUM_CLASSES, NUM_CLASSES))
+
+
+RUN_LOCK = "RUN.lock"
+
+
+def claim_run_dir(out: Path) -> None:
+    """Take the run directory for this process. An exclusive lock file makes the claim atomic,
+    so of two processes started together one is refused. A directory that holds any other
+    file is refused too."""
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(out / RUN_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError as exc:
+        raise SystemExit(f"{out} is claimed by another run") from exc
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()))
+    stray = sorted(p.name for p in out.iterdir() if p.name != RUN_LOCK)
+    if stray:
+        raise SystemExit(f"{out} already holds files {stray[:3]}; choose a new run directory")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -197,8 +236,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not torch.cuda.is_available():
         raise SystemExit("CUDA is required for training")
-    if args.out.exists() and any(args.out.iterdir()):
-        raise SystemExit(f"{args.out} is not empty; choose a new run directory")
+    claim_run_dir(args.out)
 
     # The file is read once. The hash and the loaded tensors come from the same bytes, so
     # a replacement on disk after this point cannot change what was loaded.
@@ -216,7 +254,8 @@ def main(argv: list[str] | None = None) -> int:
     device = "cuda"
 
     train_rows = load_rows(args.manifest, "train")
-    val_rows = load_rows(args.manifest, "validation")
+    # Tiles of one sheet must be adjacent: the evaluation paints one sheet at a time.
+    val_rows = sorted(load_rows(args.manifest, "validation"), key=lambda row: row["group_id"])
     if not train_rows or not val_rows:
         raise SystemExit("the manifest needs train and validation tiles")
     entries = load_sar_entries(args.data_root, train_rows + val_rows, formal=args.formal)
