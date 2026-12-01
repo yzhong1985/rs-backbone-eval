@@ -320,3 +320,70 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
     writer.complete(text)
     emit(run_id, "train.metrics", text)
     return 0
+
+
+def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> int:
+    """Locked test evaluate for lim_t8_finetune: scores the validation-selected ``best.pt`` of
+    one completed training run (``LIM_WORKER_TRAIN_RUN``) on the test split, once."""
+    if protocol.protocol_id != "lim_t8_finetune":
+        raise ValueError(f"no T8 evaluate for protocol {protocol.protocol_id}")
+    train_run = os.environ.get("LIM_WORKER_TRAIN_RUN", "")
+    if not train_run:
+        raise ValueError("set LIM_WORKER_TRAIN_RUN to the completed T8 training run")
+    runs_root = Path(request.runs_root)
+    record = json.loads((runs_root / train_run / "run.json").read_text(encoding="utf-8"))
+    if record.get("status") != "completed":
+        raise RuntimeError(f"{train_run} is {record.get('status')}, not completed")
+    if (record.get("tags") or {}).get("superseded"):
+        raise RuntimeError(f"{train_run} is superseded")
+    checkpoint = runs_root / train_run / "t8" / "best.pt"
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f"no best.pt for {train_run}")
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    encoder = mit_huge(in_chans=4)
+    encoder.load_state_dict(state["encoder"], strict=True)
+    model = ArmModel("B0", CHANNELS, NUM_CLASSES)
+    model.head.load_state_dict(state["head"], strict=True)
+    device = "cuda"
+    encoder, model = encoder.to(device), model.to(device)
+    mean = torch.tensor(state["mean"], device=device).view(1, 4, 1, 1)
+    std = torch.tensor(state["std"], device=device).view(1, 4, 1, 1)
+    scene_root = Path(os.environ.get("RS_EVAL_FBP_ROOT", "/geodata/Five-Billion-Pixels")).resolve()
+    test_ds = chips_for(
+        Path(request.manifest_path),
+        "test",
+        scene_root,
+        limit=_int_env("LIM_WORKER_LIMIT_SCENES", 0),
+    )
+    # The whole test split, every scene covered by its full chip grid, each chip scored once.
+    test_ds.set_chips(test_ds.full_grid())
+    loader = DataLoader(
+        test_ds,
+        batch_size=_int_env("LIM_WORKER_MICRO_BATCH", 2),
+        num_workers=_int_env("LIM_WORKER_NUM_WORKERS", 6),
+    )
+    started = time.time()
+    miou = _evaluate(encoder, model, loader, mean, std)
+    writer.attach_checkpoint(checkpoint)
+    writer.add_metrics(
+        to_metric_records(
+            {"mean_iou": miou}, primary_name="mean_iou", direction="maximize", split="test"
+        )
+    )
+    smoke = bool(os.environ.get("LIM_WORKER_LIMIT_SCENES"))
+    writer.update(
+        tags={
+            "test_evaluated": "yes",
+            "train_run": train_run,
+            "selected_epoch": str(state["epoch"]),
+            "test_chips": str(len(test_ds)),
+            "evaluate_seconds": f"{time.time() - started:.1f}",
+            "smoke": "yes" if smoke else "no",
+        }
+    )
+    summary = f"test mean_iou={miou:.4f} (lim_t8_finetune, training {train_run})"
+    if smoke:
+        summary += " [SMOKE]"
+    writer.complete(summary)
+    emit(request.run_id, "evaluate.metrics", summary)
+    return 0

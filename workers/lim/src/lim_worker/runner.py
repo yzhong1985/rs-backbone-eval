@@ -507,6 +507,20 @@ def evaluate_action(request: WorkerRequest, writer: RunWriter, event_log) -> int
     task_spec: TaskSpec = load_yaml_spec(Path(request.task_config_path), TaskSpec)
     model_spec: ModelSpec = load_yaml_spec(Path(request.model_config_path), ModelSpec)
     protocol: ProtocolSpec = load_yaml_spec(Path(request.protocol_config_path), ProtocolSpec)
+    if task_spec.task_id == "T8" and protocol.protocol_id == "lim_t8_finetune":
+        from lim_worker.t8 import evaluate_t8_run
+
+        try:
+            return evaluate_t8_run(
+                request,
+                writer,
+                event_log,
+                protocol=protocol,
+                task_spec=task_spec,
+                model_id=model_spec.model_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - the worker must record every failure
+            return _fail(writer, run_id, "evaluate.crash", f"{type(exc).__name__}: {exc}")
     if task_spec.task_id != "T13" or protocol.protocol_id not in EVALUATE_PROTOCOL_IDS:
         return _fail(
             writer,
