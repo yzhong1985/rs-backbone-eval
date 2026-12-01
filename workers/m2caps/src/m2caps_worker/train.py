@@ -1,9 +1,12 @@
 """M2Caps training on T13 WHU-OPT-SAR (plan section 4).
 
 AdamW at lr 8e-4 with weight decay 1e-4, one epoch of linear warm-up then cosine decay.
-Micro-batch 4 with 2 accumulation steps gives the effective batch of 8. The loss is
-CE + 1.4 * Dice. The best checkpoint is chosen by validation mean IoU. The test split is
-never read here.
+Micro-batch 4 and 2 accumulated micro-batches give the effective batch of 8. Each
+optimizer step covers one group of micro-batches and is weighted by labelled pixels:
+cross-entropy is summed over labelled pixels and divided by the group total, and Dice is
+averaged over the micro-batches that have labels. A group with no labelled pixel takes
+no step. Validation pastes tile predictions onto their sheet, so each labelled pixel is
+scored once. The best checkpoint is chosen by that mean IoU. The test split is never read.
 
 Run directly for smoke checks. Formal runs must go through ``rs-eval dispatch``; that
 step is not wired yet.
@@ -19,17 +22,24 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
+from safetensors.torch import load as safetensors_load
 from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader
 
-from .data import M2CapsTiles, load_rows, load_sar_entries, sar_statistics
+from .data import (
+    CE_IGNORE,
+    M2CapsTiles,
+    load_rows,
+    load_sar_entries,
+    sar_statistics,
+)
 from .model import M2Caps
-from .objective import NUM_CLASSES, confusion, mean_iou, total_loss
+from .objective import DICE_WEIGHT, NUM_CLASSES, dice_loss, mean_iou
 
 INPUT_SIZE = 512
 MICRO_BATCH = 4
-EFFECTIVE_BATCH = 8
-ACCUMULATION = EFFECTIVE_BATCH // MICRO_BATCH
+ACCUMULATION = 2
 LEARNING_RATE = 8e-4
 WEIGHT_DECAY = 1e-4
 # choice: ImageNet RGB statistics, since the encoders start from ImageNet-style stems.
@@ -38,14 +48,6 @@ RGB_STD = (0.229, 0.224, 0.225)
 # SHA-256 of timm/resnext50_32x4d.fb_swsl_ig1b_ft_in1k model.safetensors (the value the
 # mirror reports as its LFS hash; not re-checked against huggingface.co from this host).
 PRETRAINED_SHA256 = "0b4dde63ba53dea11e7ebd899ffea68d640289c7f18deebc7d97acc8840166bf"
-
-
-def file_sha256(path: Path, chunk: int = 1 << 20) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(chunk), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def lr_factor(step: int, warmup: int, total: int) -> float:
@@ -66,60 +68,98 @@ def normalise(
     return rgb, sar
 
 
-def train_epoch(model, loader, optimizer, scheduler, sar_stats, limit_steps: int = 0):
-    """One pass over the train loader. Returns the mean micro-batch loss and optimizer steps."""
-    model.train()
-    device = "cuda"
-    running, micro_count, steps = 0.0, 0, 0
+def sheet_sizes(rows: list[dict]) -> dict[str, tuple[int, int]]:
+    """(height, width) of each sheet's canvas, from the extent of its tile windows."""
+    sizes: dict[str, tuple[int, int]] = {}
+    for row in rows:
+        x, y, w, h = row["window"]
+        height, width = sizes.get(row["group_id"], (0, 0))
+        sizes[row["group_id"]] = (max(height, y + h), max(width, x + w))
+    return sizes
+
+
+def _step_group(model, group, optimizer, scheduler, sar_stats, device):
+    """One optimizer step over a group of micro-batches. Returns (loss, stepped)."""
+    labelled = [int((batch["target"] != CE_IGNORE).sum()) for batch in group]
+    valid_total = sum(labelled)
+    if valid_total == 0:
+        return None, False  # AdamW would still move the weights, so take no step
+    micro_with_labels = sum(1 for count in labelled if count)
     optimizer.zero_grad(set_to_none=True)
-    pending = 0
-    for batch in loader:
-        rgb, sar = normalise(batch["rgb"], batch["sar"], *sar_stats, device)
+    value = 0.0
+    for batch, count in zip(group, labelled, strict=True):
+        if count == 0:
+            continue
         target = batch["target"].to(device)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            logits = model(rgb, sar)
-        loss = total_loss(logits, target)
+        rgb, sar = normalise(batch["rgb"], batch["sar"], *sar_stats, device)
+        with torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda"):
+            logits = model(rgb, sar).float()
+        if not torch.isfinite(logits).all():
+            raise RuntimeError("non-finite training logits; the run is stopped")
+        ce_sum = F.cross_entropy(logits, target, ignore_index=CE_IGNORE, reduction="sum")
+        loss = ce_sum / valid_total + DICE_WEIGHT * dice_loss(logits, target) / micro_with_labels
         if not torch.isfinite(loss):
             raise RuntimeError("non-finite training loss; the run is stopped")
-        (loss / ACCUMULATION).backward()
-        running += float(loss.detach())
-        micro_count += 1
-        pending += 1
-        if pending == ACCUMULATION:
-            optimizer.step()
-            scheduler.step()
-            optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        value += float(loss.detach())
+    optimizer.step()
+    scheduler.step()
+    optimizer.zero_grad(set_to_none=True)
+    return value, True
+
+
+def train_epoch(model, loader, optimizer, scheduler, sar_stats, device, limit_steps=0):
+    """One pass over the train loader. Returns the mean group loss and optimizer steps."""
+    model.train()
+    losses, steps, group = [], 0, []
+    for batch in loader:
+        group.append(batch)
+        if len(group) < ACCUMULATION:
+            continue
+        value, stepped = _step_group(model, group, optimizer, scheduler, sar_stats, device)
+        group = []
+        if stepped:
+            losses.append(value)
             steps += 1
-            pending = 0
-            if limit_steps and steps >= limit_steps:
-                break
-    if pending:  # leftover micro-batches at the end of the epoch
-        # Each micro-batch was scaled by 1/ACCUMULATION; rescale so the step is their mean.
-        for param in model.parameters():
-            if param.grad is not None:
-                param.grad.mul_(ACCUMULATION / pending)
-        optimizer.step()
-        scheduler.step()
-        optimizer.zero_grad(set_to_none=True)
-        steps += 1
-    return running / max(micro_count, 1), steps
+        if limit_steps and steps >= limit_steps:
+            break
+    if group and not (limit_steps and steps >= limit_steps):
+        value, stepped = _step_group(model, group, optimizer, scheduler, sar_stats, device)
+        if stepped:
+            losses.append(value)
+            steps += 1
+    return (sum(losses) / len(losses) if losses else 0.0), steps
 
 
 @torch.no_grad()
-def evaluate(model, loader, sar_stats) -> float:
-    """Mean IoU over the seven classes on a loader. Used for validation only."""
+def evaluate(model, loader, sar_stats, sizes, device) -> float:
+    """Mean IoU with each labelled pixel scored once.
+
+    Tile predictions are pasted onto a canvas per sheet. Where tiles overlap, the later
+    tile overwrites the earlier one; both carry the same label, so the pixel is scored once.
+    Ignored and uncovered pixels are skipped. Validation only.
+    """
     model.eval()
-    device = "cuda"
-    matrix = torch.zeros(NUM_CLASSES, NUM_CLASSES, dtype=torch.long)
+    labels = {g: np.full(size, CE_IGNORE, np.int16) for g, size in sizes.items()}
+    preds = {g: np.zeros(size, np.int16) for g, size in sizes.items()}
     for batch in loader:
         rgb, sar = normalise(batch["rgb"], batch["sar"], *sar_stats, device)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            logits = model(rgb, sar)
+        with torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda"):
+            logits = model(rgb, sar).float()
         if not torch.isfinite(logits).all():
             raise RuntimeError("non-finite validation logits; no checkpoint is selected")
-        pred = logits.argmax(dim=1).cpu()
-        matrix += confusion(pred, batch["target"]).cpu()
-    return mean_iou(matrix)
+        pred = logits.argmax(dim=1).cpu().numpy().astype(np.int16)
+        target = batch["target"].numpy().astype(np.int16)
+        for i, group in enumerate(batch["group"]):
+            x, y, w, h = (int(v) for v in batch["window"][i].tolist())
+            labels[group][y : y + h, x : x + w] = target[i]
+            preds[group][y : y + h, x : x + w] = pred[i]
+    matrix = torch.zeros(NUM_CLASSES * NUM_CLASSES, dtype=torch.long)
+    for group, canvas in labels.items():
+        valid = canvas != CE_IGNORE
+        index = canvas[valid].astype(np.int64) * NUM_CLASSES + preds[group][valid].astype(np.int64)
+        matrix += torch.bincount(torch.from_numpy(index), minlength=NUM_CLASSES * NUM_CLASSES)
+    return mean_iou(matrix.reshape(NUM_CLASSES, NUM_CLASSES))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -143,16 +183,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not torch.cuda.is_available():
         raise SystemExit("CUDA is required for training")
-    if (args.out / "log.jsonl").exists():
-        raise SystemExit(f"{args.out} already holds a run; choose a new directory")
-    init_weights = None
+    if args.out.exists() and any(args.out.iterdir()):
+        raise SystemExit(f"{args.out} is not empty; choose a new run directory")
+
+    # The file is read once. The hash and the loaded tensors come from the same bytes, so
+    # a replacement on disk after this point cannot change what was loaded.
+    init_weights, state = None, None
     if args.weights is not None:
-        digest = file_sha256(args.weights)
+        raw = args.weights.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
         if digest != PRETRAINED_SHA256:
             raise SystemExit(f"{args.weights}: SHA-256 {digest} is not the pinned weight file")
+        state = safetensors_load(raw)
         init_weights = {"path": str(args.weights), "sha256": digest}
+
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
+    device = "cuda"
 
     train_rows = load_rows(args.manifest, "train")
     val_rows = load_rows(args.manifest, "validation")
@@ -161,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
     entries = load_sar_entries(args.data_root, train_rows + val_rows, formal=args.formal)
     mean, std = sar_statistics(train_rows, args.data_root, entries, samples=256, seed=args.seed)
     sar_stats = (float(mean), float(std))
+    sizes = sheet_sizes(val_rows)
 
     generator = torch.Generator().manual_seed(args.seed)
     train_loader = DataLoader(
@@ -179,19 +227,19 @@ def main(argv: list[str] | None = None) -> int:
         pin_memory=True,
     )
 
-    model = M2Caps(input_size=INPUT_SIZE, weights=args.weights).cuda()
+    model = M2Caps(input_size=INPUT_SIZE, weights=state).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
     steps_per_epoch = math.ceil(len(train_loader) / ACCUMULATION)
     total = steps_per_epoch * args.epochs
     scheduler = LambdaLR(optimizer, lambda s: lr_factor(s, steps_per_epoch, total))
 
-    args.out.mkdir(parents=True, exist_ok=True)
+    args.out.mkdir(parents=True)
     best = -1.0
     for epoch in range(args.epochs):
         loss, steps = train_epoch(
-            model, train_loader, optimizer, scheduler, sar_stats, args.limit_steps
+            model, train_loader, optimizer, scheduler, sar_stats, device, args.limit_steps
         )
-        miou = evaluate(model, val_loader, sar_stats)
+        miou = evaluate(model, val_loader, sar_stats, sizes, device)
         record = {
             "epoch": epoch + 1,
             "train_loss": loss,
@@ -201,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         }
         with (args.out / "log.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record) + "\n")
-        state = {
+        checkpoint = {
             "epoch": epoch + 1,
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
@@ -211,10 +259,10 @@ def main(argv: list[str] | None = None) -> int:
             "val_mean_iou": miou,
             "init_weights": init_weights,
         }
-        torch.save(state, args.out / "last.pt")
+        torch.save(checkpoint, args.out / "last.pt")
         if miou > best:
             best = miou
-            torch.save(state, args.out / "best.pt")
+            torch.save(checkpoint, args.out / "best.pt")
     return 0
 
 

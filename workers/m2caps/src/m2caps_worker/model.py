@@ -10,8 +10,6 @@ a choice open, the code says ``choice:``.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import timm
 import torch
 import torch.nn.functional as F
@@ -23,20 +21,28 @@ ROUTING_ITERATIONS = 2
 ATTENTION_HEADS = 8
 
 
-def resnext_encoder(in_chans: int = 3, weights: Path | None = None) -> nn.Module:
+def resnext_encoder(in_chans: int = 3, state: dict | None = None) -> nn.Module:
     """timm ResNeXt-50 returning F1..F4.
 
-    ``weights`` is a local file with the full timm state dict (for example the pinned
-    ``model.safetensors``). When it is None the encoder keeps random weights.
+    ``state`` is a full timm state dict already read into memory (the caller hashes the same
+    bytes it loads, so the file cannot change in between). Without it the encoder keeps
+    random weights. A state dict that does not match the architecture raises.
     """
-    return timm.create_model(
+    encoder = timm.create_model(
         ENCODER,
-        pretrained=weights is not None,
-        pretrained_cfg_overlay={"file": str(weights)} if weights is not None else None,
+        pretrained=False,
         features_only=True,
         out_indices=(1, 2, 3, 4),  # timm index 1 is layer1 (stride 4) ... index 4 is layer4
         in_chans=in_chans,
     )
+    if state is not None:
+        missing, unexpected = encoder.load_state_dict(state, strict=False)
+        extra = [key for key in unexpected if not key.startswith("fc.")]
+        if missing or extra:
+            raise ValueError(
+                f"state dict is not ResNeXt-50: missing {missing[:3]}, extra {extra[:3]}"
+            )
+    return encoder
 
 
 def squash(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
@@ -131,7 +137,7 @@ class M2Caps(nn.Module):
         input_size: int = 512,
         groups: int = 8,
         dropout: float = 0.1,
-        weights: Path | None = None,
+        weights: dict | None = None,
     ):
         super().__init__()
         if input_size % 32:
@@ -139,7 +145,7 @@ class M2Caps(nn.Module):
         self.input_size = input_size
         f4 = input_size // 32
         c = STAGE_CHANNELS
-        self.rgb_encoder = resnext_encoder(3, weights)
+        self.rgb_encoder = resnext_encoder(3, weights)  # weights: state dict or None
         # choice: SAR is a single band copied to 3 channels, so the same stem loads.
         self.sar_encoder = resnext_encoder(3, weights)
         self.cross = CrossFusion(c[3], ATTENTION_HEADS, (f4, f4))

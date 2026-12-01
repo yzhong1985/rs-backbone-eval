@@ -136,4 +136,7 @@ class M2CapsTiles(Dataset):
             "sar": torch.from_numpy(np.repeat(sar, 3, axis=0)),
             "target": to_target(read_label(self.data_root, row)),
             "sample_id": row["sample_id"],
+            # Window and sheet let the evaluation paste tiles onto their sheet.
+            "window": torch.tensor(row["window"], dtype=torch.long),
+            "group": row["group_id"],
         }
