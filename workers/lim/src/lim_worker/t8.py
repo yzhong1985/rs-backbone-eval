@@ -39,6 +39,15 @@ from .mit import load_encoder, mit_huge
 from .t13 import CHANNELS, expand_patch_embed
 
 NUM_CLASSES = 25  # 0 (unused, ignored) and 1..24 land-cover classes
+# Protocols that train T8: the formal recipe and the learning-rate screen points.
+T8_TRAIN_PROTOCOLS = frozenset(
+    {
+        "lim_t8_finetune",
+        "lim_t8_sweep_bb1e5_e20",
+        "lim_t8_sweep_bb5e5_e20",
+        "lim_t8_sweep_bb1e4_e20",
+    }
+)
 # Column order of the BLUE, GREEN, RED, NIR_BROAD release bands fed to the RGB-trained stem.
 RGBN_ORDER = (2, 1, 0, 3)
 
@@ -254,7 +263,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
     ``LIM_WORKER_LIMIT_STEPS`` are smoke-only overrides; a run that sets any of them is
     tagged SMOKE and is not a formal result.
     """
-    if protocol.protocol_id != "lim_t8_finetune":
+    if protocol.protocol_id not in T8_TRAIN_PROTOCOLS:
         raise ValueError(f"no T8 training for protocol {protocol.protocol_id}")
     run_id = request.run_id
     smoke_epochs = os.environ.get("LIM_WORKER_EPOCHS", "")
