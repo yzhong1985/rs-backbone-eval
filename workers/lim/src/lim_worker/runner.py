@@ -53,7 +53,12 @@ EVALUATE_PROTOCOL_IDS = FUSION_PROTOCOL_IDS | {"whu_ft_nir4", "whu_ft_dofa_head"
 # run be recorded under a detection protocol id (and vice versa).
 TASK_PROTOCOLS = {
     # T8 (Five-Billion-Pixels, GF-2 out of domain): LIM full fine-tune with a UPerNet head.
-    "T8": {"lim_t8_finetune"},
+    "T8": {
+        "lim_t8_finetune",
+        "lim_t8_sweep_bb1e5_e20",
+        "lim_t8_sweep_bb5e5_e20",
+        "lim_t8_sweep_bb1e4_e20",
+    },
     "T9": {"upernet_frozen", "upernet_finetune"},
     "T10": {"rotated_frozen", "rotated_finetune"},
     # T11 LIM variants: each protocol is its own temporal-aggregation recipe,
