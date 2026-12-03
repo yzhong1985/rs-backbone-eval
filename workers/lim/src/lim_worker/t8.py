@@ -13,6 +13,7 @@ has 25 outputs.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import time
@@ -124,7 +125,11 @@ def _train_epoch(
     for batch in loader:
         target = batch["label"].cuda()
         if int((target != IGNORE_INDEX).sum()) == 0:
-            continue  # nothing to learn from this micro-batch
+            # Nothing to learn from this micro-batch, but it still counts toward the schedule
+            # horizon, which is sized from the loader's batch count.
+            if scheduler is not None:
+                scheduler.step()
+            continue
         image = normalise(batch["image"].cuda().float(), mean, std)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             logits = forward(encoder, model, image)
@@ -390,19 +395,23 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         )
     if (record.get("tags") or {}).get("smoke") != "no":
         raise RuntimeError(f"{train_run} is not a formal training run (smoke or unknown)")
+    if record.get("seed") != request.seed:
+        raise RuntimeError(
+            f"{train_run} was trained with seed {record.get('seed')}, not {request.seed}"
+        )
     if (record.get("training") or {}).get("epochs_completed") != protocol.epochs:
         raise RuntimeError(f"{train_run} did not complete the {protocol.epochs} declared epochs")
     if (record.get("dataset") or {}).get("manifest_sha256") != manifest_sha256(
         Path(request.manifest_path)
     ):
         raise RuntimeError(f"{train_run} was trained on a different manifest")
-    digest = hashlib.sha256()
-    with checkpoint.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    if digest.hexdigest() != record.get("model_checkpoint_sha256"):
+    # Read the bytes once: the hash and the load use the same bytes, so the file cannot be
+    # swapped between the check and the load.
+    blob = checkpoint.read_bytes()
+    if hashlib.sha256(blob).hexdigest() != record.get("model_checkpoint_sha256"):
         raise RuntimeError(f"best.pt of {train_run} does not match its recorded checkpoint hash")
-    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    state = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
+    del blob
     encoder = mit_huge(in_chans=4)
     encoder.load_state_dict(state["encoder"], strict=True)
     model = ArmModel("B0", CHANNELS, NUM_CLASSES)
@@ -420,6 +429,8 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     )
     # The whole test split, every scene covered by its full chip grid, each chip scored once.
     test_ds.set_chips(test_ds.full_grid())
+    if len(test_ds) == 0:
+        raise RuntimeError("the test split has no chips; nothing would be scored")
     loader = DataLoader(
         test_ds,
         batch_size=_int_env("LIM_WORKER_MICRO_BATCH", 2),
