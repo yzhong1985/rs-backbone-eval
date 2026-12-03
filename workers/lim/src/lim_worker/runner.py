@@ -81,6 +81,7 @@ TASK_PROTOCOLS = {
         "whu_b0_lr1e4",
         "whu_b0_lr3e3",
         "whu_r",
+        "whu_r_aef2025",
         "whu_r_null_zero",
         "whu_r_null_shuffle",
         "whu_d",

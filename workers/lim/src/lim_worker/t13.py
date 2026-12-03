@@ -74,6 +74,7 @@ from .t13_data import (
     IGNORE_INDEX,
     NUM_CLASSES,
     T13Tiles,
+    aef_dir_name,
     band_statistics,
     donor_rows,
     load_rows,
@@ -92,6 +93,7 @@ PROTOCOLS: dict[str, dict] = {
     "whu_b0_lr1e4": {"arm": "B0"},
     "whu_b0_lr3e3": {"arm": "B0"},
     "whu_r": {"arm": "R", "aef": "real"},
+    "whu_r_aef2025": {"arm": "R", "aef": "real"},
     "whu_r_null_zero": {"arm": "R", "aef": "zero"},
     "whu_r_null_shuffle": {"arm": "R", "aef": "shuffle"},
     "whu_d": {"arm": "D", "teacher": "whu_r", "kd_beta": 1.0, "kd_tau": 4.0},
@@ -291,6 +293,7 @@ def score_sheets(
     galileo_dir: Path | None = None,
     sar_entries: dict | None = None,
     sar_stats: tuple[float, float] | None = None,
+    aef_dir: str = AEF_DIR,
 ) -> tuple[dict, dict]:
     """Average overlapping tile logits per sheet; confusion over labelled pixels.
 
@@ -317,7 +320,11 @@ def score_sheets(
                 torch.from_numpy(
                     np.stack(
                         [
-                            read_aef(data_root, aef_source[r["sample_id"]] if aef_source else r)
+                            read_aef(
+                                data_root,
+                                aef_source[r["sample_id"]] if aef_source else r,
+                                aef_dir,
+                            )
                             for r in chunk
                         ]
                     )
@@ -583,13 +590,16 @@ def train_t13(
     if not (train_rows and val_rows and test_rows):
         raise ValueError("T13 manifest needs train, validation and test tiles")
     needs_aef = arm in ("R", "D", "P")
+    # The AEF year is part of the protocol; None keeps the historical 2019 grid.
+    aef_year = protocol.aef_year or AEF_YEAR
+    aef_dir = aef_dir_name(aef_year)
     plugin_arm = arm in ("Bcap", "P")
     if needs_aef or arm == "Bcap":
         missing = sorted(
             {
                 r["group_id"]
                 for r in train_rows + val_rows + test_rows
-                if not (data_root / "derived" / AEF_DIR / f"{r['group_id']}.tif").is_file()
+                if not (data_root / "derived" / aef_dir / f"{r['group_id']}.tif").is_file()
             }
         )
         if needs_aef and missing:
@@ -645,7 +655,7 @@ def train_t13(
         "micro_batch": str(micro),
         "grad_accum": str(accumulation),
         "effective_batch": str(EFFECTIVE_BATCH),
-        "teacher_product": f"AEF {AEF_YEAR} annual (int8, warped to sheet grid)"
+        "teacher_product": f"AEF {aef_year} annual (int8, warped to sheet grid)"
         if needs_aef
         else "none",
         "deploy_inputs": "image + AEF (reference)" if arm == "R" else "image only",
@@ -772,6 +782,7 @@ def train_t13(
                 data_root,
                 lambda image, codes: forward(image, codes, bands)["logits"],
                 with_aef=arm == "R",
+                aef_dir=aef_dir,
                 batch=micro,
                 limit=eval_sheets,
                 aef_source=donor_rows(rows) if shuffled else None,
@@ -788,6 +799,7 @@ def train_t13(
         augment=True,
         seed=seed,
         aef_source=donor_rows(train_rows) if shuffled else None,
+        aef_dir=aef_dir,
     )
     loader = train_loader(dataset, micro, workers, seed)
     optimizer = make_optimizer(trainable, backbone_params, head_lr=lr, backbone_lr=backbone_lr)

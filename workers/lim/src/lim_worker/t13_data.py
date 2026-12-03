@@ -68,17 +68,22 @@ def read_label(data_root: Path, row: dict) -> np.ndarray:
     return label
 
 
-def aef_path(data_root: Path, row: dict) -> Path:
-    return data_root / "derived" / AEF_DIR / f"{row['group_id']}.tif"
+def aef_dir_name(year: int) -> str:
+    """Name of the sheet-grid AEF directory under ``data_root/derived`` for one year."""
+    return f"whu-aef{year}"
 
 
-def read_aef(data_root: Path, row: dict) -> np.ndarray:
+def aef_path(data_root: Path, row: dict, aef_dir: str = AEF_DIR) -> Path:
+    return data_root / "derived" / aef_dir / f"{row['group_id']}.tif"
+
+
+def read_aef(data_root: Path, row: dict, aef_dir: str = AEF_DIR) -> np.ndarray:
     """``[64, H/2, W/2]`` int8 AEF codes for the tile (``-128`` = NoData)."""
     x, y, w, h = (int(v) for v in row["window"])
     if x % AEF_FACTOR or y % AEF_FACTOR or w % AEF_FACTOR or h % AEF_FACTOR:
         raise ValueError(f"{row['sample_id']}: window {row['window']} not on the AEF grid")
     window = Window(x // AEF_FACTOR, y // AEF_FACTOR, w // AEF_FACTOR, h // AEF_FACTOR)
-    with rasterio.open(aef_path(data_root, row)) as src:
+    with rasterio.open(aef_path(data_root, row, aef_dir)) as src:
         if src.count != 64:
             raise ValueError(f"{src.name}: expected 64 AEF bands, got {src.count}")
         return src.read(window=window)
@@ -151,6 +156,7 @@ class T13Tiles(Dataset):
         sar_entries: dict | None = None,
         sar_stats: tuple[float, float] | None = None,
         galileo_dir: Path | None = None,
+        aef_dir: str = AEF_DIR,
     ):
         self.rows = rows
         self.data_root = data_root
@@ -158,6 +164,7 @@ class T13Tiles(Dataset):
         self.augment = augment
         self.seed = seed
         self.aef_source = aef_source
+        self.aef_dir = aef_dir
         # SAR is optional. When on, every item carries a normalised SAR plane and a
         # float validity plane; ``sar_stats`` must come from the train split only.
         if (sar_entries is None) != (sar_stats is None):
@@ -183,7 +190,7 @@ class T13Tiles(Dataset):
         aef = None
         if self.with_aef:
             source = self.aef_source[row["sample_id"]] if self.aef_source else row
-            aef = read_aef(self.data_root, source)
+            aef = read_aef(self.data_root, source, self.aef_dir)
         flips = self._flips(index) if self.augment else (False, False)
         if self.augment:
             image, label, aef = flip(image, label, aef, flips)

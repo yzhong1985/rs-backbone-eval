@@ -1,0 +1,15 @@
+protocol_id: whu_r_aef2025
+# R with the newest annual AEF (2025) in place of 2019. Same frozen LIM, budget, schedule and
+# seeds as whu_r; only the teacher year differs, so this is its own experimental condition.
+# Plan: docs/design/实验执行方案_v3.4.md, review 实验执行方案_v3.4_复核意见_2026-11-17.md.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+seeds: [17, 42, 73]
+learning_rate: 0.001
+epochs: 20
+lr_schedule: warmup1-cosine
+aef_year: 2025
+workers: [lim]
+tasks: [T13]

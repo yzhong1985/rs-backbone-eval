@@ -51,6 +51,7 @@ def test_registry_contains_expected_matrix() -> None:
         "whu_r",
         "whu_r_null_zero",
         "whu_r_null_shuffle",
+        "whu_r_aef2025",
         "whu_d",
         "whu_bcap",
         "whu_p",
