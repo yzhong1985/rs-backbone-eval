@@ -68,6 +68,7 @@ def test_registry_contains_expected_matrix() -> None:
         "whu_ft_dofa_head",
         "whu_ft_nir4",
         "lim_t8_finetune",
+        "lim_t8_finetune_cos",
         "lim_t8_sweep_bb1e5_e20",
         "lim_t8_sweep_bb5e5_e20",
         "lim_t8_sweep_bb1e4_e20",

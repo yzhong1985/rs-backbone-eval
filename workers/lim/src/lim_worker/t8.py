@@ -33,6 +33,7 @@ from rs_backbone_eval.gf2_chips import (
     epoch_seed,
     load_split,
 )
+from rs_backbone_eval.schedule import build_scheduler
 
 from .arms import ArmModel
 from .mit import load_encoder, mit_huge
@@ -43,11 +44,14 @@ NUM_CLASSES = 25  # 0 (unused, ignored) and 1..24 land-cover classes
 T8_TRAIN_PROTOCOLS = frozenset(
     {
         "lim_t8_finetune",
+        "lim_t8_finetune_cos",
         "lim_t8_sweep_bb1e5_e20",
         "lim_t8_sweep_bb5e5_e20",
         "lim_t8_sweep_bb1e4_e20",
     }
 )
+# Protocols whose validation-selected checkpoint may be scored on the locked test split.
+T8_EVALUATE_PROTOCOLS = frozenset({"lim_t8_finetune", "lim_t8_finetune_cos"})
 # Column order of the BLUE, GREEN, RED, NIR_BROAD release bands fed to the RGB-trained stem.
 RGBN_ORDER = (2, 1, 0, 3)
 
@@ -106,8 +110,11 @@ def forward(encoder: torch.nn.Module, model: ArmModel, image: torch.Tensor) -> t
     return model.head(feats, output_size=tuple(image.shape[-2:]))
 
 
-def _train_epoch(encoder, model, loader, optimizer, mean, std, accumulation, limit_steps):
-    """One pass over the train loader. Micro-batches are summed into one optimizer step."""
+def _train_epoch(
+    encoder, model, loader, optimizer, mean, std, accumulation, limit_steps, scheduler=None
+):
+    """One pass over the train loader. Micro-batches are summed into one optimizer step.
+    ``scheduler`` (if given) steps once per optimizer step."""
     encoder.train()
     model.head.train()
     total, micro, pending, steps = 0.0, 0, 0, 0
@@ -128,6 +135,8 @@ def _train_epoch(encoder, model, loader, optimizer, mean, std, accumulation, lim
         pending += 1
         if pending == accumulation:
             optimizer.step()
+            if scheduler is not None:
+                scheduler.step()
             optimizer.zero_grad(set_to_none=True)
             steps += 1
             pending = 0
@@ -135,6 +144,8 @@ def _train_epoch(encoder, model, loader, optimizer, mean, std, accumulation, lim
                 break
     if pending:
         optimizer.step()
+        if scheduler is not None:
+            scheduler.step()
         optimizer.zero_grad(set_to_none=True)
         steps += 1
     return total / max(micro, 1), steps
@@ -172,6 +183,7 @@ def train_t8(
     workers: int = 6,
     limit_scenes: int = 0,
     limit_steps: int = 0,
+    lr_schedule: str | None = None,
     on_epoch=None,
 ) -> dict:
     """Full fine-tune of the four-band LIM encoder and UPerNet head on T8.
@@ -205,6 +217,17 @@ def train_t8(
         ],
         weight_decay=weight_decay,
     )
+    if lr_schedule not in (None, "warmup1-cosine"):
+        raise ValueError(f"unknown lr_schedule {lr_schedule!r}")
+    # One epoch of linear warm-up, then cosine decay to zero over the whole declared budget.
+    # Steps per epoch come from the micro-batch count; a micro-batch without labels is skipped,
+    # so the last few steps can end slightly above zero.
+    steps_per_epoch = -(-len(train_ds) // micro_batch)
+    scheduler = (
+        build_scheduler(optimizer, epochs * steps_per_epoch, steps_per_epoch)
+        if lr_schedule == "warmup1-cosine"
+        else None
+    )
     out.mkdir(parents=True, exist_ok=True)
     best, best_epoch, total_steps = -1.0, 0, 0
     for epoch in range(epochs):
@@ -212,7 +235,7 @@ def train_t8(
         loader = DataLoader(train_ds, batch_size=micro_batch, shuffle=True, num_workers=workers)
         val_loader = DataLoader(val_ds, batch_size=micro_batch, num_workers=workers)
         loss, steps = _train_epoch(
-            encoder, model, loader, optimizer, mean, std, accumulation, limit_steps
+            encoder, model, loader, optimizer, mean, std, accumulation, limit_steps, scheduler
         )
         miou = _evaluate(encoder, model, val_loader, mean, std)
         total_steps += steps
@@ -289,6 +312,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         workers=workers,
         limit_scenes=limit_scenes,
         limit_steps=limit_steps,
+        lr_schedule=protocol.lr_schedule,
         on_epoch=lambda epoch, miou: writer.add_curve("mean_iou", "validation", epoch, miou),
     )
     best_path = writer.run_dir / "t8" / "best.pt"
@@ -306,6 +330,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         tags={
             "selection": "best_validation_mean_iou",
             "selected_epoch": str(summary["best_epoch"]),
+            "lr_schedule": protocol.lr_schedule or "constant",
             "test_evaluated": "no",
             "input_bands": "4",
             "scene_root": str(scene_root),
@@ -334,7 +359,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
 def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> int:
     """Locked test evaluate for lim_t8_finetune: scores the validation-selected ``best.pt`` of
     one completed training run (``LIM_WORKER_TRAIN_RUN``) on the test split, once."""
-    if protocol.protocol_id != "lim_t8_finetune":
+    if protocol.protocol_id not in T8_EVALUATE_PROTOCOLS:
         raise ValueError(f"no T8 evaluate for protocol {protocol.protocol_id}")
     train_run = os.environ.get("LIM_WORKER_TRAIN_RUN", "")
     if not train_run:

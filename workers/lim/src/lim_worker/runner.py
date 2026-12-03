@@ -55,6 +55,7 @@ TASK_PROTOCOLS = {
     # T8 (Five-Billion-Pixels, GF-2 out of domain): LIM full fine-tune with a UPerNet head.
     "T8": {
         "lim_t8_finetune",
+        "lim_t8_finetune_cos",
         "lim_t8_sweep_bb1e5_e20",
         "lim_t8_sweep_bb5e5_e20",
         "lim_t8_sweep_bb1e4_e20",
@@ -512,7 +513,10 @@ def evaluate_action(request: WorkerRequest, writer: RunWriter, event_log) -> int
     task_spec: TaskSpec = load_yaml_spec(Path(request.task_config_path), TaskSpec)
     model_spec: ModelSpec = load_yaml_spec(Path(request.model_config_path), ModelSpec)
     protocol: ProtocolSpec = load_yaml_spec(Path(request.protocol_config_path), ProtocolSpec)
-    if task_spec.task_id == "T8" and protocol.protocol_id == "lim_t8_finetune":
+    if task_spec.task_id == "T8" and protocol.protocol_id in {
+        "lim_t8_finetune",
+        "lim_t8_finetune_cos",
+    }:
         from lim_worker.t8 import evaluate_t8_run
 
         try:

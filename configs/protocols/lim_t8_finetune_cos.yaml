@@ -1,0 +1,17 @@
+protocol_id: lim_t8_finetune_cos
+# LIM MiT-Huge full fine-tune on T8 with a warm-up then cosine learning-rate decay. Same rates and
+# budget as lim_t8_finetune (head 1e-3, backbone 5e-5, 50 epochs); only the schedule differs, so
+# this is a separate protocol and a separate variant. The constant-rate run was unstable after
+# epoch 9 (validation mIoU went 0.370 -> 0.304 -> 0.360 -> 0.353 -> 0.348).
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+seeds: [17]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 50
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T8]
