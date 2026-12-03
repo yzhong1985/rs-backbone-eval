@@ -204,7 +204,8 @@ def train_t8(
     val_ds = chips_for(manifest, "validation", scene_root, limit=limit_scenes)
     val_ds.set_chips(val_ds.draw(VALIDATION_CHIPS_PER_SCENE, VALIDATION_DRAW_SEED))
     # Statistics from one fixed draw of training chips, in release band order.
-    mean_np, std_np = channel_statistics(train_ds, train_ds.draw(TRAIN_CHIPS_PER_SCENE, seed))
+    first_draw = train_ds.draw(TRAIN_CHIPS_PER_SCENE, seed)
+    mean_np, std_np = channel_statistics(train_ds, first_draw)
     mean = torch.tensor(mean_np, device=device).view(1, 4, 1, 1)
     std = torch.tensor(std_np, device=device).view(1, 4, 1, 1)
 
@@ -222,7 +223,9 @@ def train_t8(
     # One epoch of linear warm-up, then cosine decay to zero over the whole declared budget.
     # Steps per epoch come from the micro-batch count; a micro-batch without labels is skipped,
     # so the last few steps can end slightly above zero.
-    steps_per_epoch = -(-len(train_ds) // micro_batch)
+    # Each epoch trains on one draw of TRAIN_CHIPS_PER_SCENE chips per scene, the same size as
+    # first_draw. len(train_ds) before set_chips is the whole split, not one epoch.
+    steps_per_epoch = -(-len(first_draw) // micro_batch)
     scheduler = (
         build_scheduler(optimizer, epochs * steps_per_epoch, steps_per_epoch)
         if lr_schedule == "warmup1-cosine"
