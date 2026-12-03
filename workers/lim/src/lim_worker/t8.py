@@ -12,6 +12,7 @@ has 25 outputs.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -21,6 +22,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
+from rs_backbone_eval.data.manifest import manifest_sha256
 from rs_backbone_eval.evaluation import to_metric_records
 from rs_backbone_eval.evaluation.confusion import ConfusionMatrix
 from rs_backbone_eval.gf2_chips import (
@@ -226,6 +228,9 @@ def train_t8(
     # Each epoch trains on one draw of TRAIN_CHIPS_PER_SCENE chips per scene, the same size as
     # first_draw. len(train_ds) before set_chips is the whole split, not one epoch.
     steps_per_epoch = -(-len(first_draw) // micro_batch)
+    if limit_steps:
+        # A step limit ends each epoch early, so the schedule must span the steps that run.
+        steps_per_epoch = min(steps_per_epoch, limit_steps)
     scheduler = (
         build_scheduler(optimizer, epochs * steps_per_epoch, steps_per_epoch)
         if lr_schedule == "warmup1-cosine"
@@ -376,6 +381,27 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     checkpoint = runs_root / train_run / "t8" / "best.pt"
     if not checkpoint.is_file():
         raise FileNotFoundError(f"no best.pt for {train_run}")
+    # The test score must come from the same recipe that the protocol declares. A run of
+    # another protocol (for example the constant-rate one), a smoke run, a run with another
+    # budget or manifest, or a checkpoint whose bytes differ from the recorded hash is refused.
+    if record.get("protocol_id") != protocol.protocol_id:
+        raise RuntimeError(
+            f"{train_run} trained {record.get('protocol_id')}, not {protocol.protocol_id}"
+        )
+    if (record.get("tags") or {}).get("smoke") != "no":
+        raise RuntimeError(f"{train_run} is not a formal training run (smoke or unknown)")
+    if (record.get("training") or {}).get("epochs_completed") != protocol.epochs:
+        raise RuntimeError(f"{train_run} did not complete the {protocol.epochs} declared epochs")
+    if (record.get("dataset") or {}).get("manifest_sha256") != manifest_sha256(
+        Path(request.manifest_path)
+    ):
+        raise RuntimeError(f"{train_run} was trained on a different manifest")
+    digest = hashlib.sha256()
+    with checkpoint.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != record.get("model_checkpoint_sha256"):
+        raise RuntimeError(f"best.pt of {train_run} does not match its recorded checkpoint hash")
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     encoder = mit_huge(in_chans=4)
     encoder.load_state_dict(state["encoder"], strict=True)
