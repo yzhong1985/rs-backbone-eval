@@ -11,5 +11,7 @@ learning_rate: 0.001
 epochs: 20
 lr_schedule: warmup1-cosine
 aef_year: 2025
+# Diagnostic track: a different teacher year is a control, not a new primary result.
+panel: diagnostic
 workers: [lim]
 tasks: [T13]
