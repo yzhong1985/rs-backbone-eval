@@ -48,13 +48,14 @@ T8_TRAIN_PROTOCOLS = frozenset(
     {
         "lim_t8_finetune",
         "lim_t8_finetune_cos",
+        "lim_t8_frozen",
         "lim_t8_sweep_bb1e5_e20",
         "lim_t8_sweep_bb5e5_e20",
         "lim_t8_sweep_bb1e4_e20",
     }
 )
 # Protocols whose validation-selected checkpoint may be scored on the locked test split.
-T8_EVALUATE_PROTOCOLS = frozenset({"lim_t8_finetune", "lim_t8_finetune_cos"})
+T8_EVALUATE_PROTOCOLS = frozenset({"lim_t8_finetune", "lim_t8_finetune_cos", "lim_t8_frozen"})
 # Column order of the BLUE, GREEN, RED, NIR_BROAD release bands fed to the RGB-trained stem.
 RGBN_ORDER = (2, 1, 0, 3)
 
@@ -114,11 +115,20 @@ def forward(encoder: torch.nn.Module, model: ArmModel, image: torch.Tensor) -> t
 
 
 def _train_epoch(
-    encoder, model, loader, optimizer, mean, std, accumulation, limit_steps, scheduler=None
+    encoder,
+    model,
+    loader,
+    optimizer,
+    mean,
+    std,
+    accumulation,
+    limit_steps,
+    scheduler=None,
+    train_backbone=True,
 ):
     """One pass over the train loader. Micro-batches are summed into one optimizer step.
-    ``scheduler`` (if given) steps once per optimizer step."""
-    encoder.train()
+    ``scheduler`` (if given) steps once per optimizer step. A frozen backbone stays in eval mode."""
+    encoder.train(train_backbone)
     model.head.train()
     total, micro, pending, steps = 0.0, 0, 0, 0
     optimizer.zero_grad(set_to_none=True)
@@ -191,6 +201,7 @@ def train_t8(
     limit_scenes: int = 0,
     limit_steps: int = 0,
     lr_schedule: str | None = None,
+    train_backbone: bool = True,
     on_epoch=None,
 ) -> dict:
     """Full fine-tune of the four-band LIM encoder and UPerNet head on T8.
@@ -218,13 +229,12 @@ def train_t8(
 
     encoder, model = build_model(checkpoint)
     encoder, model = encoder.to(device), model.to(device)
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": encoder.parameters(), "lr": backbone_lr},
-            {"params": model.head.parameters(), "lr": head_lr},
-        ],
-        weight_decay=weight_decay,
-    )
+    # A frozen backbone gets no gradients and no optimizer state; only the head is trained.
+    encoder.requires_grad_(train_backbone)
+    groups = [{"params": model.head.parameters(), "lr": head_lr}]
+    if train_backbone:
+        groups.append({"params": encoder.parameters(), "lr": backbone_lr})
+    optimizer = torch.optim.AdamW(groups, weight_decay=weight_decay)
     if lr_schedule not in (None, "warmup1-cosine"):
         raise ValueError(f"unknown lr_schedule {lr_schedule!r}")
     # One epoch of linear warm-up, then cosine decay to zero over the whole declared budget.
@@ -248,7 +258,16 @@ def train_t8(
         loader = DataLoader(train_ds, batch_size=micro_batch, shuffle=True, num_workers=workers)
         val_loader = DataLoader(val_ds, batch_size=micro_batch, num_workers=workers)
         loss, steps = _train_epoch(
-            encoder, model, loader, optimizer, mean, std, accumulation, limit_steps, scheduler
+            encoder,
+            model,
+            loader,
+            optimizer,
+            mean,
+            std,
+            accumulation,
+            limit_steps,
+            scheduler,
+            train_backbone,
         )
         miou = _evaluate(encoder, model, val_loader, mean, std)
         total_steps += steps
@@ -279,7 +298,7 @@ def train_t8(
         "best_epoch": best_epoch,
         "epochs": epochs,
         "steps": total_steps,
-        "trainable_parameters": sum(p.numel() for p in encoder.parameters())
+        "trainable_parameters": sum(p.numel() for p in encoder.parameters() if p.requires_grad)
         + sum(p.numel() for p in model.head.parameters()),
         "total_parameters": sum(p.numel() for p in encoder.parameters())
         + sum(p.numel() for p in model.head.parameters()),
@@ -326,6 +345,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         limit_scenes=limit_scenes,
         limit_steps=limit_steps,
         lr_schedule=protocol.lr_schedule,
+        train_backbone=protocol.train_backbone,
         on_epoch=lambda epoch, miou: writer.add_curve("mean_iou", "validation", epoch, miou),
     )
     best_path = writer.run_dir / "t8" / "best.pt"

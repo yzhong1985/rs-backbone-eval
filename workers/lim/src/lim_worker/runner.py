@@ -517,6 +517,7 @@ def evaluate_action(request: WorkerRequest, writer: RunWriter, event_log) -> int
     if task_spec.task_id == "T8" and protocol.protocol_id in {
         "lim_t8_finetune",
         "lim_t8_finetune_cos",
+        "lim_t8_frozen",
     }:
         from lim_worker.t8 import evaluate_t8_run
 
