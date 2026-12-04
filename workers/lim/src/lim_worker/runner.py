@@ -56,6 +56,7 @@ TASK_PROTOCOLS = {
     "T8": {
         "lim_t8_finetune",
         "lim_t8_finetune_cos",
+        "lim_t8_frozen",
         "lim_t8_sweep_bb1e5_e20",
         "lim_t8_sweep_bb5e5_e20",
         "lim_t8_sweep_bb1e4_e20",
