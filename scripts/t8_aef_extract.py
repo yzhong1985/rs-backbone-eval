@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+"""T8 (FBP) x AEF production extraction: per-scene 10 m grids + chip windows + offsets.
+
+R1 deliverable of ``docs/design/T8_LIM_AEF2017注入实验方案_2026-12-07.md`` (v1.4).
+For one scene this script produces, under ``<out>/<scene>/``:
+
+* ``aef10.tif``     - the AEF annual embedding on the scene's 10 m grid (int8, deflate);
+* ``label10.tif``   - the 24-class label resampled by the M0 policy (uint8, 0 = ignore);
+* ``coverage.tif``  - the fraction of each 10 m cell covered by valid 4 m data;
+* ``chips.npz``     - per-chip windows into the 10 m grids, one row per 224 px chip
+  (raw and offset-corrected), plus the chip origins on the raw image;
+* ``summary.json``  - the per-scene R1 record (measured fields, offsets, SHAs).
+
+Pipeline per scene (GDAL CLI + numpy; rasterio/sklearn imported lazily):
+
+1. grid: the raw GF-2 image is warped with RPC + Copernicus GLO-30 DEM onto a
+   ``-tap`` 10 m grid - the AEF source COGs are 10 m aligned, so the label, the
+   AEF and the chips all share one grid (the old probe grids and the val sample
+   used scene-bbox origins; production standardises on ``-tap``);
+2. label: per-class one-hot masks warped with ``-r average`` -> coverage and
+   ``combine`` (the reviewed ``fbp_label_resample`` policy);
+3. AEF: the local 2017 tiles covering the scene are mosaicked (VRT) and cropped
+   onto the grid with ``-r nearest`` - both grids are 10 m aligned, so this is a
+   pure crop and the int8 values pass through unchanged;
+4. chips: every 224 px chip of the raw-image grid is mapped through the RPC
+   transformer (with DEM) to its UTM footprint and to an axis-aligned window on
+   the 10 m grid (the rotated footprint's bbox, ~90x90 cells);
+5. offset: train/val scenes estimate a per-scene RPC geolocation bias with the
+   validated fixed-model probe (one logistic fit at nominal + prediction over a
+   +/-300 m grid, ~1 min/scene; margin < 0.01 -> no correction). Test scenes are
+   never corrected with their labels - the offset stays (0, 0) and is recorded.
+
+Sign convention: an offset ``(dc, dr)`` means the AEF for a cell is read from
+``(row + dr, col + dc)``; a corrected chip window is the raw window shifted by
+``(dr, dc)``. Offsets are integer grid cells (10 m).
+
+Run with the runtime extras (root env has numpy only)::
+
+    uv run --with rasterio --with scikit-learn python scripts/t8_aef_extract.py \
+        --scene GF2_PMS1__L1A0000564539-MSS1 \
+        --manifest /geodata/rs-eval/data/manifests/T8/<sha>.jsonl \
+        --fbp-root /geodata/Five-Billion-Pixels \
+        --tiles ~/rs-eval-cache/t8-aef2017/tiles \
+        --dem-dir ~/rs-eval/data-dem/copernicus-glo30 \
+        --out ~/rs-eval-cache/t8-aef2017/extract
+
+``--all`` walks the manifest in order, skips scenes whose summary matches the
+input checksums (resumable) and refreshes ``<out>/extract_rollup.json`` with the
+rolling per-scene ``disk_bytes`` totals (R1 acceptance: extrapolate by sum, never
+a single scene x 150).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fbp_label_resample import combine  # noqa: E402
+from fbp_rpc_vrt import build_vrt, parse_rpb, rpc_metadata  # noqa: E402
+
+CHIP = 224
+CLASSES = 24
+OFFSET_RADIUS_CELLS = 30  # +/-300 m at 10 m
+OFFSET_STEP_CELLS = 10  # probe grid step (100 m)
+OFFSET_MARGIN_GATE = 0.01
+ESTIMATE_STRIDE = 4
+MIN_ESTIMATE_POINTS = 20000
+DEM_MARGIN_DEG = 0.3
+EXTRACT_VERSION = "t8-aef-extract-2026-12-07a"
+
+
+def utm_zone(lon: float) -> int:
+    """The WGS84 UTM zone of a longitude (3-degree tongue exceptions ignored)."""
+    return int(math.floor((lon + 180.0) / 6.0) + 1)
+
+
+def select_tiles(
+    bounds: tuple[float, float, float, float], tile_bounds: dict[str, tuple]
+) -> list[str]:
+    """Tile names intersecting ``bounds`` (west, south, east, north)."""
+    west, south, east, north = bounds
+    hits = [
+        name
+        for name, tb in tile_bounds.items()
+        if tb[0] < east and tb[2] > west and tb[1] < north and tb[3] > south
+    ]
+    if not hits:
+        raise RuntimeError(f"no local AEF tiles cover bounds {bounds}")
+    return sorted(hits)
+
+
+def offset_grid(
+    radius: int = OFFSET_RADIUS_CELLS, step: int = OFFSET_STEP_CELLS
+) -> list[tuple[int, int]]:
+    """Candidate sampling offsets (dc, dr) in grid cells, nominal first."""
+    cells = list(range(-radius, radius + 1, step))
+    grid = [(dc, dr) for dr in cells for dc in cells]
+    grid.remove((0, 0))
+    return [(0, 0)] + grid
+
+
+def windows_from_corners(
+    corners: np.ndarray,
+    transform: tuple[float, float, float, float, float, float],
+    shape: tuple[int, int],
+) -> np.ndarray:
+    """Axis-aligned grid windows (r0, c0, r1, c1) of per-chip corner coordinates.
+
+    ``corners`` is (n_chips, 4, 2) UTM easting/northing; ``transform`` is the
+    north-up 10 m affine (a, b, x0, d, e, y0) with a=e=10 by construction.
+    Windows are clamped to the grid; a fully outside chip yields a clamped
+    window whose validity flag the caller must check.
+    """
+    a, _, x0, _, _, y0 = transform
+    heights, widths = shape
+    cols = np.floor((corners[:, :, 0] - x0) / a).astype(int)
+    rows = np.floor((y0 - corners[:, :, 1]) / a).astype(int)
+    r0 = np.maximum(rows.min(axis=1), 0)
+    c0 = np.maximum(cols.min(axis=1), 0)
+    r1 = np.clip(rows.max(axis=1) + 1, 1, heights)
+    c1 = np.clip(cols.max(axis=1) + 1, 1, widths)
+    windows = np.stack([r0, c0, np.maximum(r1, r0 + 1), np.maximum(c1, c0 + 1)], axis=1)
+    return windows
+
+
+def apply_offset(windows: np.ndarray, dc: int, dr: int, shape: tuple[int, int]) -> np.ndarray:
+    """Chip windows shifted by ``(dr, dc)`` cells and clamped back onto the grid."""
+    heights, widths = shape
+    shifted = windows.astype(int).copy()
+    shifted[:, 0] += dr
+    shifted[:, 1] += dc
+    shifted[:, 2] += dr
+    shifted[:, 3] += dc
+    shifted[:, 0] = np.clip(shifted[:, 0], 0, heights)
+    shifted[:, 1] = np.clip(shifted[:, 1], 0, widths)
+    shifted[:, 2] = np.clip(shifted[:, 2], 0, heights)
+    shifted[:, 3] = np.clip(shifted[:, 3], 0, widths)
+    bad = shifted[:, 2] <= shifted[:, 0]
+    shifted[bad, 2] = np.clip(shifted[bad, 0] + 1, 0, heights)
+    bad = shifted[:, 3] <= shifted[:, 1]
+    shifted[bad, 3] = np.clip(shifted[bad, 1] + 1, 0, widths)
+    return shifted
+
+
+def estimate_offset(
+    features: np.ndarray,
+    labels: np.ndarray,
+    valid: np.ndarray,
+    fit_fn,
+    eval_fn,
+    offsets: list[tuple[int, int]] | None = None,
+    stride: int = ESTIMATE_STRIDE,
+    min_points: int = MIN_ESTIMATE_POINTS,
+) -> dict:
+    """The validated fixed-model offset probe on in-memory grids.
+
+    ``features`` is (C, H, W), ``labels`` (H, W) int with 0 = ignore, ``valid``
+    (H, W) bool. ``fit_fn(train_X, train_y) -> model`` is called **once** with
+    features sampled at the nominal position on the western half; ``eval_fn(model,
+    X, y) -> float`` scores the same model on the eastern half with features
+    sampled at each candidate offset (higher = better aligned).
+
+    Returns the peak offset ``(dc, dr)`` in cells, its score, the nominal score
+    and the margin (peak - nominal).
+    """
+    h, w = labels.shape
+    rr, cc = np.meshgrid(np.arange(0, h, stride), np.arange(0, w, stride), indexing="ij")
+    rr, cc = rr.ravel(), cc.ravel()
+    keep = valid[rr, cc] & (labels[rr, cc] > 0)
+    none = {
+        "dc": 0,
+        "dr": 0,
+        "f_peak": None,
+        "f_nominal": None,
+        "margin": 0.0,
+        "n": int(keep.sum()),
+    }
+    if keep.sum() < min_points:
+        return none
+    y = labels[rr[keep], cc[keep]]
+    west = cc[keep] < w // 2
+    if west.sum() < min_points // 4 or (~west).sum() < min_points // 4:
+        return none
+
+    def sampled_at(dc: int, dr: int):
+        r2, c2 = rr[keep] + dr, cc[keep] + dc
+        idx = np.where((r2 >= 0) & (r2 < h) & (c2 >= 0) & (c2 < w))[0]
+        if idx.size < min_points:
+            return None
+        return features[:, r2[idx], c2[idx]].T.astype(np.float32), idx
+
+    base = sampled_at(0, 0)
+    if base is None:
+        return none
+    x_base, _ = base
+    model = fit_fn(x_base[west], y[west])
+
+    scores: dict[tuple[int, int], float] = {}
+    for dc, dr in offsets or offset_grid():
+        got = sampled_at(dc, dr)
+        if got is None:
+            continue
+        x_off, idx = got
+        east = ~west[idx]
+        if east.sum() == 0:
+            continue
+        scores[(dc, dr)] = eval_fn(model, x_off[east], y[idx][east])
+    if (0, 0) not in scores:
+        return none
+    f_nominal = scores[(0, 0)]
+    (dc_p, dr_p), f_peak = max(scores.items(), key=lambda kv: kv[1])
+    return {
+        "dc": int(dc_p),
+        "dr": int(dr_p),
+        "f_peak": float(f_peak),
+        "f_nominal": float(f_nominal),
+        "margin": float(f_peak - f_nominal),
+        "n": int(keep.sum()),
+    }
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _run(cmd: list[str], stdin: str | None = None) -> str:
+    proc = subprocess.run(cmd, input=stdin, capture_output=True, text=True, check=True)
+    return proc.stdout
+
+
+def _lr_fit(max_iter: int = 1000):
+    """The validated probe's fit/eval pair (sklearn, lazy import)."""
+    from sklearn.linear_model import LogisticRegression
+
+    def fit(train_x, train_y):
+        clf = LogisticRegression(max_iter=max_iter, class_weight="balanced")
+        clf.fit(train_x, train_y)
+        return clf
+
+    return fit
+
+
+def _lr_eval(model, x, y):
+    """Macro-F1 of a fitted model on shifted features (sklearn, lazy import)."""
+    from sklearn.metrics import f1_score
+
+    return float(f1_score(y, model.predict(x), average="macro", zero_division=0))
+
+
+def extract_scene(
+    scene: str,
+    *,
+    manifest_row: dict,
+    fbp_root: Path,
+    tiles: Path,
+    dem_dir: Path,
+    out: Path,
+    year: int,
+    work_root: Path,
+    force: bool = False,
+) -> dict:
+    """Extract one scene; returns the summary record (also written to disk)."""
+    import rasterio
+
+    scene_dir = out / scene
+    scene_dir.mkdir(parents=True, exist_ok=True)
+    work = work_root / scene
+    work.mkdir(parents=True, exist_ok=True)
+
+    image = fbp_root / manifest_row["image_paths"][0]
+    label_png = fbp_root / manifest_row["label_path"]
+    rpb = fbp_root / "Coordinate_files" / f"{scene}.rpb"
+    values = parse_rpb(rpb.read_text(encoding="utf-8", errors="ignore"))
+    meta = rpc_metadata(values)
+    lon = values["longOffset"][0]
+    zone = utm_zone(lon)
+    srs = f"EPSG:326{zone:02d}"
+
+    # ---- 1) the scene's own -tap 10 m grid (RPC + DEM) --------------------
+    with rasterio.open(image) as ds:
+        img_w, img_h, img_bands = ds.width, ds.height, ds.count
+        img_dtype = ds.dtypes[0]
+    scene_vrt = work / "scene.vrt"
+    scene_vrt.write_text(
+        build_vrt(meta, image.resolve(), img_w, img_h, img_bands, img_dtype), encoding="utf-8"
+    )
+
+    def dem_vrt_for(te: tuple[float, float, float, float]) -> Path:
+        from rasterio.warp import transform_bounds
+
+        bounds4326 = transform_bounds(f"EPSG:326{zone:02d}", "EPSG:4326", *te, densify_pts=21)
+        names, files = set(), []
+        for la in range(
+            math.floor(bounds4326[1] - DEM_MARGIN_DEG),
+            math.floor(bounds4326[3] + DEM_MARGIN_DEG) + 1,
+        ):
+            for lo in range(
+                math.floor(bounds4326[0] - DEM_MARGIN_DEG),
+                math.floor(bounds4326[2] + DEM_MARGIN_DEG) + 1,
+            ):
+                names.add(
+                    f"N{abs(la):02d}_00_E{abs(lo):03d}_00"
+                    if la >= 0
+                    else f"S{abs(la):02d}_00_W{abs(lo):03d}_00"
+                )
+        for n in sorted(names):
+            f = dem_dir / f"Copernicus_DSM_COG_10_{n}_DEM.tif"
+            if not f.exists():
+                raise RuntimeError(f"missing DEM tile {n} ({f})")
+            files.append(str(f))
+        vrt = work / "dem.vrt"
+        _run(["gdalbuildvrt", "-q", str(vrt), *files])
+        return vrt
+
+    # first pass: a coarse grid warp just to learn the scene's UTM extent
+    probe = work / "probe_utm.tif"
+    _run(
+        [
+            "gdalwarp",
+            "-q",
+            "-overwrite",
+            "-rpc",
+            "-t_srs",
+            srs,
+            "-tr",
+            "10",
+            "10",
+            "-tap",
+            "-r",
+            "average",
+            str(scene_vrt),
+            str(probe),
+        ]
+    )
+    with rasterio.open(probe) as ds:
+        te = (ds.bounds.left, ds.bounds.bottom, ds.bounds.right, ds.bounds.top)
+        ts = (ds.width, ds.height)
+    dem_vrt = dem_vrt_for(te)
+    scene_utm = work / "scene_utm.tif"
+    _run(
+        [
+            "gdalwarp",
+            "-q",
+            "-overwrite",
+            "-rpc",
+            "-t_srs",
+            srs,
+            "-tr",
+            "10",
+            "10",
+            "-tap",
+            "-r",
+            "average",
+            "-to",
+            f"RPC_DEM={dem_vrt}",
+            str(scene_vrt),
+            str(scene_utm),
+        ]
+    )
+    with rasterio.open(scene_utm) as ds:
+        te = (ds.bounds.left, ds.bounds.bottom, ds.bounds.right, ds.bounds.top)
+        ts = (ds.width, ds.height)
+        transform = tuple(ds.transform)[:6]
+        crs = ds.crs
+    te_args = [f"{v:.3f}" for v in te]
+    ts_args = [str(v) for v in ts]
+
+    # ---- 2) label by the M0 policy, on the same grid ---------------------
+    with rasterio.open(label_png) as ds:
+        label = ds.read(1)
+        pw, ph = ds.width, ds.height
+    mask_profile = dict(driver="GTiff", width=pw, height=ph, count=1, dtype="uint8", nodata=255)
+
+    def warp_mask(arr: np.ndarray, name: str) -> np.ndarray:
+        m = work / f"{name}.tif"
+        with rasterio.open(m, "w", **mask_profile) as ds:
+            ds.write(arr.astype("uint8"), 1)
+        v = work / f"{name}.vrt"
+        v.write_text(build_vrt(meta, m.resolve(), pw, ph, 1, "Byte"), encoding="utf-8")
+        o = work / f"{name}_w.tif"
+        _run(
+            [
+                "gdalwarp",
+                "-q",
+                "-overwrite",
+                "-rpc",
+                "-t_srs",
+                srs,
+                "-te",
+                *te_args,
+                "-ts",
+                *ts_args,
+                "-r",
+                "average",
+                "-of",
+                "GTiff",
+                "-ot",
+                "Float32",
+                "-to",
+                f"RPC_DEM={dem_vrt}",
+                str(v),
+                str(o),
+            ]
+        )
+        with rasterio.open(o) as ds:
+            return ds.read(1)
+
+    fractions = [warp_mask((label == c).astype("uint8"), f"c{c}") for c in range(1, CLASSES + 1)]
+    coverage = warp_mask((label >= 0).astype("uint8"), "cov")
+    labels10, unlabeled = combine(np.stack(fractions), coverage)
+
+    # ---- 3) AEF onto the grid (10 m aligned on both sides -> pure crop) ---
+    tile_bounds: dict[str, tuple[float, float, float, float]] = {}
+    for f in sorted(tiles.glob(f"{zone:02d}N_*.tiff")):
+        with rasterio.open(f) as ds:
+            b = ds.bounds
+            # AEF COGs are stored south-up (transform.e = +10): rasterio's
+            # bottom/top come out swapped, so normalise them here.
+            tile_bounds[f.name] = (b.left, min(b.bottom, b.top), b.right, max(b.bottom, b.top))
+    aef_tiles = select_tiles(te, tile_bounds)
+    aef_tif = scene_dir / "aef10.tif"
+    # gdalbuildvrt refuses south-up sources (positive NS), so each selected
+    # tile is warped onto the grid on its own and merged in numpy; tile and
+    # grid are both 10 m aligned, so each warp is a pure crop.
+    aef_nodata = -128
+    merged: np.ndarray | None = None
+    for i, name in enumerate(aef_tiles):
+        warped = work / f"aef_tile{i}.tif"
+        _run(
+            [
+                "gdalwarp",
+                "-q",
+                "-overwrite",
+                "-t_srs",
+                srs,
+                "-te",
+                *te_args,
+                "-ts",
+                *ts_args,
+                "-r",
+                "nearest",
+                "-ot",
+                "Int8",
+                "-dstnodata",
+                str(aef_nodata),
+                str(tiles / name),
+                str(warped),
+            ]
+        )
+        with rasterio.open(warped) as ds:
+            block = ds.read()
+        if merged is None:
+            merged = np.full_like(block, aef_nodata, dtype=np.int8)
+        empty = (merged == aef_nodata).all(axis=0) & ~(block == aef_nodata).all(axis=0)
+        merged[:, empty] = block[:, empty]
+    assert merged is not None
+    aef = merged
+    with rasterio.open(
+        aef_tif,
+        "w",
+        driver="GTiff",
+        width=ts[0],
+        height=ts[1],
+        count=aef.shape[0],
+        dtype="int8",
+        crs=crs,
+        transform=rasterio.Affine(*transform),
+        nodata=aef_nodata,
+        compress="deflate",
+    ) as ds:
+        ds.write(aef)
+
+    # ---- 4) chip windows on the 10 m grid --------------------------------
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from rs_backbone_eval.gf2_chips import grid  # noqa: E402
+
+    chips = grid(img_w, img_h)
+    corner_lines = []
+    for c0, r0 in chips:
+        for dc, dr in ((0, 0), (CHIP, 0), (0, CHIP), (CHIP, CHIP)):
+            corner_lines.append(f"{c0 + dc} {r0 + dr}")
+    # forward -rpc is pixel -> georef; -t_srs converts to the scene's UTM
+    out_xy = _run(
+        ["gdaltransform", "-rpc", "-to", f"RPC_DEM={dem_vrt}", "-t_srs", srs, str(scene_vrt)],
+        stdin="\n".join(corner_lines),
+    )
+    corners = np.array(
+        [[float(v) for v in line.split()[:2]] for line in out_xy.strip().splitlines()]
+    )
+    corners = corners.reshape(len(chips), 4, 2)
+    windows = windows_from_corners(corners, transform, ts)
+
+    # ---- 5) per-scene offset (train/val only; test stays uncorrected) -----
+    anynd = (aef == (aef_nodata if aef_nodata is not None else -128)).any(axis=0)
+    valid = (coverage > 0.99) & ~anynd
+    split = manifest_row["split"]
+    if split in ("train", "validation"):
+        est = estimate_offset(aef, labels10, valid, _lr_fit(), _lr_eval)
+        corrected = est["f_peak"] is not None and (
+            (est["dc"] == 0 and est["dr"] == 0) or est["margin"] >= OFFSET_MARGIN_GATE
+        )
+    else:
+        est = {"dc": 0, "dr": 0, "f_peak": None, "f_nominal": None, "margin": 0.0, "n": 0}
+        corrected = False
+    if corrected:
+        windows_corr = apply_offset(windows, est["dc"], est["dr"], ts)
+    else:
+        est = {**est, "dc": 0, "dr": 0}
+        windows_corr = windows.copy()
+
+    # ---- write products ----------------------------------------------------
+    with rasterio.open(
+        scene_dir / "label10.tif",
+        "w",
+        driver="GTiff",
+        width=ts[0],
+        height=ts[1],
+        count=1,
+        dtype="uint8",
+        crs=crs,
+        transform=rasterio.Affine(*transform),
+        nodata=0,
+        compress="deflate",
+    ) as ds:
+        ds.write(labels10, 1)
+    with rasterio.open(
+        scene_dir / "coverage.tif",
+        "w",
+        driver="GTiff",
+        width=ts[0],
+        height=ts[1],
+        count=1,
+        dtype="float32",
+        crs=crs,
+        transform=rasterio.Affine(*transform),
+        compress="deflate",
+    ) as ds:
+        ds.write(coverage.astype(np.float32), 1)
+    np.savez_compressed(
+        scene_dir / "chips.npz",
+        origins=np.array(chips, dtype=np.int32),
+        windows_raw=windows.astype(np.int32),
+        windows_corr=windows_corr.astype(np.int32),
+    )
+    inside = coverage > 0.99
+    summary = {
+        "scene": scene,
+        "split": split,
+        "extract_version": EXTRACT_VERSION,
+        "manifest_checksum": manifest_row["checksum"],
+        "aef_year": year,
+        "grid": {
+            "width": int(ts[0]),
+            "height": int(ts[1]),
+            "res_m": 10.0,
+            "srs": srs,
+            "origin": [float(transform[2]), float(transform[5])],
+            "convention": "-tap (aligned to the AEF source grid edges)",
+        },
+        "bands": int(aef.shape[0]),
+        "raw_bytes": int(aef.nbytes),
+        "disk_bytes": int(
+            aef_tif.stat().st_size
+            + (scene_dir / "label10.tif").stat().st_size
+            + (scene_dir / "coverage.tif").stat().st_size
+            + (scene_dir / "chips.npz").stat().st_size
+        ),
+        "windows": len(chips),
+        "coverage": round(float(inside.mean()), 4),
+        "unlabeled_inside": round(float(unlabeled[inside].mean()), 4),
+        "aef_nodata_frac": round(float(anynd.mean()), 4),
+        "source_tiles": aef_tiles,
+        "dem": "copernicus-glo30",
+        "rpc_height_offset": round(values["heightOffset"][0], 3),
+        "offset": {
+            "dc": int(est["dc"]),
+            "dr": int(est["dr"]),
+            "margin": None if est["margin"] is None else round(float(est["margin"]), 4),
+            "f_peak": None if est["f_peak"] is None else round(float(est["f_peak"]), 4),
+            "f_nominal": None if est["f_nominal"] is None else round(float(est["f_nominal"]), 4),
+            "estimated": bool(est["f_peak"] is not None),
+            "corrected": bool(corrected and (est["dc"] or est["dr"])),
+            "gate": OFFSET_MARGIN_GATE,
+            "n": int(est.get("n", 0)),
+            # review 2026-12-07 round 2, P1: label-driven windows_corr is for
+            # diagnostic arms only; the main arms (and epoch selection) read
+            # windows_raw so every split shares one preprocessing.
+            "usage": "diagnostic-only; main arms read windows_raw",
+        },
+        "extract_params_sha": _sha(Path(__file__))[:16],
+    }
+    (scene_dir / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    return summary
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--scene", help="one scene id (sample_id)")
+    ap.add_argument("--all", action="store_true", help="every scene in the manifest, in order")
+    ap.add_argument("--manifest", type=Path, required=True)
+    ap.add_argument("--fbp-root", type=Path, default=Path("/geodata/Five-Billion-Pixels"))
+    ap.add_argument("--tiles", type=Path, required=True, help="local AEF 2017 tile dir")
+    ap.add_argument("--dem-dir", type=Path, required=True, help="local Copernicus GLO-30 dir")
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--year", type=int, default=2017)
+    ap.add_argument("--work", type=Path, default=Path("/tmp/opencode/t8-extract-work"))
+    ap.add_argument("--force", action="store_true")
+    args = ap.parse_args()
+    if not args.scene and not args.all:
+        ap.error("give --scene or --all")
+
+    rows = {}
+    with args.manifest.open(encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                row = json.loads(line)
+                rows[row["sample_id"]] = row
+    scenes = [args.scene] if args.scene else sorted(rows)
+    args.out.mkdir(parents=True, exist_ok=True)
+    args.work.mkdir(parents=True, exist_ok=True)
+
+    done = skipped = 0
+    total_disk = 0
+    records = []
+    for scene in scenes:
+        summary_path = args.out / scene / "summary.json"
+        if summary_path.exists() and not args.force:
+            existing = json.loads(summary_path.read_text(encoding="utf-8"))
+            if (
+                existing.get("manifest_checksum") == rows[scene]["checksum"]
+                and existing.get("extract_version") == EXTRACT_VERSION
+            ):
+                print(f"skip {scene} (summary matches)")
+                total_disk += existing["disk_bytes"]
+                records.append(existing)
+                skipped += 1
+                continue
+        print(f"extract {scene} ({rows[scene]['split']}) ...", flush=True)
+        summary = extract_scene(
+            scene,
+            manifest_row=rows[scene],
+            fbp_root=args.fbp_root,
+            tiles=args.tiles,
+            dem_dir=args.dem_dir,
+            out=args.out,
+            year=args.year,
+            work_root=args.work,
+            force=args.force,
+        )
+        total_disk += summary["disk_bytes"]
+        records.append(summary)
+        done += 1
+        off = summary["offset"]
+        print(
+            f"  grid {summary['grid']['width']}x{summary['grid']['height']}, "
+            f"aef {summary['raw_bytes'] / 1e9:.2f} GB raw, "
+            f"disk {summary['disk_bytes'] / 1e9:.2f} GB, "
+            f"offset ({off['dc']},{off['dr']}) margin {off['margin']} "
+            f"corrected={off['corrected']}"
+        )
+    rollup = {
+        "scenes": len(records),
+        "done": done,
+        "skipped": skipped,
+        "total_disk_bytes": total_disk,
+        "total_disk_gb": round(total_disk / 1e9, 1),
+        "corrected": sum(1 for r in records if r["offset"]["corrected"]),
+    }
+    (args.out / "extract_rollup.json").write_text(json.dumps(rollup, indent=1), encoding="utf-8")
+    print(f"rollup: {rollup}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
