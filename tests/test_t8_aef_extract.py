@@ -74,33 +74,40 @@ def test_windows_from_corners_matches_affine_math() -> None:
         [
             # exact 9x9-cell square
             [[1000.0, 5000.0], [1090.0, 5000.0], [1000.0, 4910.0], [1090.0, 4910.0]],
-            # fully outside to the south-west -> clamped, repaired, non-empty
-            [[900.0, 5100.0], [950.0, 5100.0], [900.0, 5050.0], [950.0, 5050.0]],
             # rotated chip: spans rows 0..7 and cols 0..9 -> [0, 0, 8, 10)
             [[1005.0, 4995.0], [1080.0, 4980.0], [1010.0, 4930.0], [1090.0, 4950.0]],
             # review 2026-12-08 P1 repro: a 92-column span that collapses if
             # width/height are ever swapped again (clipped to height 87)
             [[1000.0, 5000.0], [1910.0, 5000.0], [1000.0, 4920.0], [1910.0, 4920.0]],
+            # review round-4 P2: chips fully outside the grid get an EMPTY
+            # window, not a manufactured edge pixel (east overflow)
+            [[2200.0, 5000.0], [2290.0, 5000.0], [2200.0, 4910.0], [2290.0, 4910.0]],
+            # ... and the north-west overflow case
+            [[900.0, 5100.0], [950.0, 5100.0], [900.0, 5050.0], [950.0, 5050.0]],
         ]
     )
     windows = module.windows_from_corners(corners, transform, 100, 87)
     assert windows[0].tolist() == [0, 0, 10, 10]
-    assert windows[1].tolist() == [0, 0, 1, 1]
-    assert windows[2].tolist() == [0, 0, 8, 10]
-    assert windows[3].tolist() == [0, 0, 9, 92]
-    # windows stay inside the grid and are non-degenerate
+    assert windows[1].tolist() == [0, 0, 8, 10]
+    assert windows[2].tolist() == [0, 0, 9, 92]
+    assert windows[3].tolist() == [0, 0, 0, 0]
+    assert windows[4].tolist() == [0, 0, 0, 0]
+    # in-grid windows stay inside the grid and are non-degenerate
     assert (windows[:, 0] >= 0).all() and (windows[:, 2] <= 87).all()
     assert (windows[:, 1] >= 0).all() and (windows[:, 3] <= 100).all()
-    assert (windows[:, 2] > windows[:, 0]).all() and (windows[:, 3] > windows[:, 1]).all()
+    valid = (windows[:, 2] > windows[:, 0]) & (windows[:, 3] > windows[:, 1])
+    assert valid.tolist() == [True, True, True, False, False]
 
 
 def test_apply_offset_shifts_and_clamps() -> None:
     module = load_module()
-    windows = np.array([[10, 20, 30, 40], [0, 0, 5, 5]])
+    windows = np.array([[10, 20, 30, 40], [0, 0, 5, 5], [0, 0, 0, 0]])
     shifted = module.apply_offset(windows, -5, 7, 100, 87)
     assert shifted[0].tolist() == [17, 15, 37, 35]
     # the collapsed column pair is repaired to one cell wide
     assert shifted[1].tolist() == [7, 0, 12, 1]
+    # review round-4 P2: empty (out-of-grid) windows stay empty, not repaired
+    assert shifted[2].tolist() == [0, 0, 0, 0]
 
 
 def test_estimate_offset_recovers_a_planted_shift() -> None:
@@ -220,3 +227,45 @@ def test_estimate_offset_records_margin_vs_runnerup() -> None:
     assert est["margin_vs_runnerup"] is not None
     assert est["margin_vs_runnerup"] > 0
     assert est["margin_vs_runnerup"] < est["margin"]
+
+
+def test_estimate_offset_scores_all_offsets_on_one_point_set() -> None:
+    """review round-4 P2: a shift that drops hard points into NoData used to
+    read as a registration gain (macro-F1 0.43 -> 1.0 from sample loss alone).
+
+    The scene is aligned at the nominal position; a "hard" strip carries
+    label-independent features, and a NoData strip sits right after it. The
+    +10-column offset pushes the hard strip's sampling into the NoData, so
+    per-offset survivor scoring would lose exactly those points. With every
+    candidate scored on one fixed point set, no offset gains anything and the
+    probe must peak at (0, 0).
+    """
+    module = load_module()
+    rng = np.random.default_rng(23)
+    h, w = 320, 320
+    patch = 16
+    codes = rng.integers(1, 4, size=(h // patch, w // patch))
+    labels = np.kron(codes, np.ones((patch, patch), dtype=int))
+    features = np.stack(
+        [labels.astype(np.float32) * (k + 1) + rng.normal(0, 0.02, (h, w)) for k in range(3)]
+    )
+    # hard strip: label-independent features, east half only
+    features[:, 40:280, 160:210] = rng.normal(0, 1.0, (3, 240, 50)).astype(np.float32)
+    # NoData strip right after it: the +10-col offset of the hard strip
+    feature_invalid = np.zeros((h, w), dtype=bool)
+    feature_invalid[:, 170:250] = True
+    fit, eval_ = nearest_centroid()
+
+    est = module.estimate_offset(
+        features,
+        labels,
+        np.ones((h, w), dtype=bool),
+        fit,
+        eval_,
+        feature_invalid=feature_invalid,
+        stride=8,
+        min_points=200,
+    )
+    assert est["f_peak"] is not None
+    assert (est["dc"], est["dr"]) == (0, 0)
+    assert est["margin"] < 0.05

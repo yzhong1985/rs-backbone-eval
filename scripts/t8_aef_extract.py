@@ -75,7 +75,7 @@ OFFSET_MARGIN_GATE = 0.01
 ESTIMATE_STRIDE = 4
 MIN_ESTIMATE_POINTS = 20000
 DEM_MARGIN_DEG = 0.3
-EXTRACT_VERSION = "t8-aef-extract-2026-12-07a"
+EXTRACT_VERSION = "t8-aef-extract-2026-12-08b"
 
 
 def utm_zone(lon: float) -> int:
@@ -128,11 +128,18 @@ def windows_from_corners(
     a, _, x0, _, _, y0 = transform
     cols = np.floor((corners[:, :, 0] - x0) / a).astype(int)
     rows = np.floor((y0 - corners[:, :, 1]) / a).astype(int)
+    # intersection of the chip's cell span with the grid; a chip whose span
+    # misses the grid entirely gets an EMPTY window [0, 0, 0, 0] and the caller
+    # treats it as invalid (review 2026-12-08 round 4 P2: clamping used to
+    # manufacture a wrong edge pixel for out-of-grid chips)
     r0 = np.maximum(rows.min(axis=1), 0)
+    r1 = np.minimum(rows.max(axis=1) + 1, height)
     c0 = np.maximum(cols.min(axis=1), 0)
-    r1 = np.clip(rows.max(axis=1) + 1, 1, height)
-    c1 = np.clip(cols.max(axis=1) + 1, 1, width)
-    windows = np.stack([r0, c0, np.maximum(r1, r0 + 1), np.maximum(c1, c0 + 1)], axis=1)
+    c1 = np.minimum(cols.max(axis=1) + 1, width)
+    empty = (r1 <= r0) | (c1 <= c0)
+    r0, r1 = np.where(empty, 0, r0), np.where(empty, 0, r1)
+    c0, c1 = np.where(empty, 0, c0), np.where(empty, 0, c1)
+    windows = np.stack([r0, c0, r1, c1], axis=1)
     return windows
 
 
@@ -140,21 +147,24 @@ def apply_offset(windows: np.ndarray, dc: int, dr: int, width: int, height: int)
     """Chip windows shifted by ``(dr, dc)`` cells and clamped back onto the grid.
 
     ``width``/``height`` are grid extents in rasterio order, matching
-    :func:`windows_from_corners` (review 2026-12-08 P1).
+    :func:`windows_from_corners` (review 2026-12-08 P1). EMPTY windows (fully
+    outside the grid) stay empty instead of being repaired into a fake cell
+    (review 2026-12-08 round 4 P2).
     """
     shifted = windows.astype(int).copy()
-    shifted[:, 0] += dr
-    shifted[:, 1] += dc
-    shifted[:, 2] += dr
-    shifted[:, 3] += dc
-    shifted[:, 0] = np.clip(shifted[:, 0], 0, height)
-    shifted[:, 1] = np.clip(shifted[:, 1], 0, width)
-    shifted[:, 2] = np.clip(shifted[:, 2], 0, height)
-    shifted[:, 3] = np.clip(shifted[:, 3], 0, width)
-    bad = shifted[:, 2] <= shifted[:, 0]
-    shifted[bad, 2] = np.clip(shifted[bad, 0] + 1, 0, height)
-    bad = shifted[:, 3] <= shifted[:, 1]
-    shifted[bad, 3] = np.clip(shifted[bad, 1] + 1, 0, width)
+    empty = (shifted[:, 2] <= shifted[:, 0]) | (shifted[:, 3] <= shifted[:, 1])
+    shifted[:, 0] = np.clip(shifted[:, 0] + dr, 0, height)
+    shifted[:, 1] = np.clip(shifted[:, 1] + dc, 0, width)
+    shifted[:, 2] = np.clip(shifted[:, 2] + dr, 0, height)
+    shifted[:, 3] = np.clip(shifted[:, 3] + dc, 0, width)
+    # repair the row and column pairs independently: a collapsed column pair
+    # must not clobber a healthy row span (or vice versa)
+    row_collapsed = (shifted[:, 2] <= shifted[:, 0]) & ~empty
+    col_collapsed = (shifted[:, 3] <= shifted[:, 1]) & ~empty
+    shifted[row_collapsed, 2] = np.clip(shifted[row_collapsed, 0] + 1, 0, height)
+    shifted[col_collapsed, 3] = np.clip(shifted[col_collapsed, 1] + 1, 0, width)
+    still = (shifted[:, 2] <= shifted[:, 0]) | (shifted[:, 3] <= shifted[:, 1])
+    shifted[still] = 0
     return shifted
 
 
@@ -211,32 +221,38 @@ def estimate_offset(
     if west.sum() < min_points // 4 or (~west).sum() < min_points // 4:
         return none
 
-    def sampled_at(dc: int, dr: int):
-        r2, c2 = rr[keep] + dr, cc[keep] + dc
-        idx = np.where((r2 >= 0) & (r2 < h) & (c2 >= 0) & (c2 < w))[0]
-        if idx.size == 0:
-            return None
-        idx = idx[~feature_invalid[r2[idx], c2[idx]]]
-        if idx.size < min_points:
-            return None
-        return features[:, r2[idx], c2[idx]].T.astype(np.float32), idx
+    candidates = offsets or offset_grid()
 
-    base = sampled_at(0, 0)
-    if base is None:
+    # review 2026-12-08 round 4 P2: every candidate must be scored on the SAME
+    # point set. Scoring each offset on its own survivors lets a shift that
+    # drops hard points (NoData) look like a registration gain (macro-F1 0.43
+    # -> 1.0 on nothing but sample loss). Restrict to points that stay
+    # in-bounds and AEF-valid at EVERY candidate offset.
+    r_base, c_base = rr[keep], cc[keep]
+    scores_ok = np.ones(r_base.size, dtype=bool)
+    for dc, dr in candidates:
+        r2, c2 = r_base + dr, c_base + dc
+        inb = (r2 >= 0) & (r2 < h) & (c2 >= 0) & (c2 < w)
+        ok = np.zeros(r_base.size, dtype=bool)
+        ok[inb] = ~feature_invalid[r2[inb], c2[inb]]
+        scores_ok &= ok
+    if scores_ok.sum() < min_points:
         return none
-    x_base, _ = base
+    r_base, c_base = r_base[scores_ok], c_base[scores_ok]
+    y = y[scores_ok]
+    west = west[scores_ok]
+    none["n"] = int(scores_ok.sum())
+
+    def sampled_at(dc: int, dr: int):
+        return features[:, r_base + dr, c_base + dc].T.astype(np.float32)
+
+    x_base = sampled_at(0, 0)
     model = fit_fn(x_base[west], y[west])
 
     scores: dict[tuple[int, int], float] = {}
-    for dc, dr in offsets or offset_grid():
-        got = sampled_at(dc, dr)
-        if got is None:
-            continue
-        x_off, idx = got
-        east = ~west[idx]
-        if east.sum() == 0:
-            continue
-        scores[(dc, dr)] = eval_fn(model, x_off[east], y[idx][east])
+    for dc, dr in candidates:
+        x_off = sampled_at(dc, dr)
+        scores[(dc, dr)] = eval_fn(model, x_off[~west], y[~west])
     if (0, 0) not in scores:
         return none
     f_nominal = scores[(0, 0)]
@@ -300,6 +316,10 @@ def extract_scene(
     scene_dir = out / scene
     scene_dir.mkdir(parents=True, exist_ok=True)
     work = work_root / scene
+    # review 2026-12-08 round 4 P1: never let the scratch dir be the product
+    # dir - the success cleanup would delete the freshly written products.
+    if work.resolve() == scene_dir.resolve():
+        raise RuntimeError(f"work dir {work} must differ from the product dir {scene_dir}")
     work.mkdir(parents=True, exist_ok=True)
 
     image = fbp_root / manifest_row["image_paths"][0]
@@ -579,7 +599,14 @@ def extract_scene(
         windows_raw=windows.astype(np.int32),
         windows_corr=windows_corr.astype(np.int32),
     )
+    products_bytes = {
+        "aef10.tif": aef_tif.stat().st_size,
+        "label10.tif": (scene_dir / "label10.tif").stat().st_size,
+        "coverage.tif": (scene_dir / "coverage.tif").stat().st_size,
+        "chips.npz": (scene_dir / "chips.npz").stat().st_size,
+    }
     inside = coverage > 0.99
+    empty_windows = int(((windows[:, 2] <= windows[:, 0]) | (windows[:, 3] <= windows[:, 1])).sum())
     summary = {
         "scene": scene,
         "split": split,
@@ -596,13 +623,10 @@ def extract_scene(
         },
         "bands": int(aef.shape[0]),
         "raw_bytes": int(aef.nbytes),
-        "disk_bytes": int(
-            aef_tif.stat().st_size
-            + (scene_dir / "label10.tif").stat().st_size
-            + (scene_dir / "coverage.tif").stat().st_size
-            + (scene_dir / "chips.npz").stat().st_size
-        ),
+        "disk_bytes": int(sum(products_bytes.values())),
+        "products_bytes": products_bytes,
         "windows": len(chips),
+        "empty_windows": empty_windows,
         "coverage": round(float(inside.mean()), 4),
         "unlabeled_inside": round(float(unlabeled[inside].mean()), 4),
         "aef_nodata_frac": round(float(anynd.mean()), 4),
@@ -658,6 +682,11 @@ def main() -> int:
     args = ap.parse_args()
     if not args.scene and not args.all:
         ap.error("give --scene or --all")
+    # review 2026-12-08 round 4 P1: a work root equal to the output root makes
+    # the per-scene work dir BE the product dir; the success cleanup would
+    # then delete the freshly written products.
+    if args.work.resolve() == args.out.resolve():
+        ap.error("--work must be a different directory from --out")
 
     rows = {}
     with args.manifest.open(encoding="utf-8") as handle:
@@ -677,24 +706,36 @@ def main() -> int:
         summary_path = args.out / scene / "summary.json"
         if summary_path.exists() and not args.force:
             existing = json.loads(summary_path.read_text(encoding="utf-8"))
+            recorded = existing.get("products_bytes", {})
+            # review 2026-12-08 round 4 P1: verify byte-exact products (a
+            # 1-byte file passed the old size>0 check), and fail the skip on a
+            # script fingerprint, split or version change so old broken
+            # products can never pass as fresh.
             missing = [
                 p
                 for p in products
-                if not (args.out / scene / p).is_file()
-                or (args.out / scene / p).stat().st_size == 0
+                if p not in recorded
+                or not (args.out / scene / p).is_file()
+                or (args.out / scene / p).stat().st_size != recorded[p]
             ]
             if (
                 not missing
                 and existing.get("manifest_checksum") == rows[scene]["checksum"]
+                and existing.get("split") == rows[scene]["split"]
                 and existing.get("extract_version") == EXTRACT_VERSION
                 and existing.get("aef_year") == args.year
+                and existing.get("extract_params_sha") == _sha(Path(__file__))[:16]
             ):
-                print(f"skip {scene} (summary matches, products present)")
+                print(f"skip {scene} (summary matches, products verified)")
                 total_disk += existing["disk_bytes"]
                 records.append(existing)
                 skipped += 1
                 continue
-            why = f"missing products {missing}" if missing else "year/version/checksum changed"
+            why = (
+                f"product mismatch {missing}"
+                if missing
+                else "script/version/split/year/checksum changed"
+            )
             print(f"stale {scene}: re-extracting ({why})", flush=True)
         print(f"extract {scene} ({rows[scene]['split']}) ...", flush=True)
         summary = extract_scene(
