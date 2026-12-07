@@ -60,6 +60,7 @@ import os
 import shutil
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -278,12 +279,45 @@ def estimate_offset(
         "f_nominal": float(f_nominal),
         "margin": float(f_peak - f_nominal),
         "margin_vs_runnerup": None if runnerup is None else float(f_peak - runnerup),
-        "n": int(keep.sum()),
+        # review round-6 P3: report the points actually used, not the
+        # pre-intersection count (the guards above already restrict the set)
+        "n": int(west.sum() + (~west).sum()),
+        "n_fit": int(west.sum()),
+        "n_eval": int((~west).sum()),
     }
 
 
 def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+# review round-6 P2: the extraction fingerprint must cover the dependency
+# modules, not just the entry script - a fix to the label aggregation, the RPC
+# VRT builder or the chip grid has to invalidate old products too.
+EXTRACT_DEPS = (
+    Path(__file__).resolve().parent / "fbp_label_resample.py",
+    Path(__file__).resolve().parent / "fbp_rpc_vrt.py",
+    Path(__file__).resolve().parents[1] / "src" / "rs_backbone_eval" / "gf2_chips.py",
+)
+
+
+def _extract_fingerprint(entry: Path = Path(__file__), deps: tuple = EXTRACT_DEPS) -> str:
+    digest = hashlib.sha256()
+    for f in (entry, *deps):
+        digest.update(str(f.name).encode())
+        digest.update(b"\0")
+        digest.update(f.read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def _sha_cached(path: Path, cache: dict) -> str:
+    """sha256 with an in-run cache keyed by (path, size, mtime) - the AEF
+    tiles are GB-sized and shared across scenes, so re-hashing them per scene
+    would dominate the resume scan."""
+    key = (str(path), path.stat().st_size, path.stat().st_mtime_ns)
+    if key not in cache:
+        cache[key] = _sha(path)
+    return cache[key]
 
 
 def _run(cmd: list[str], stdin: str | None = None) -> str:
@@ -322,22 +356,23 @@ def extract_scene(
     work_root: Path,
     force: bool = False,
     keep_work: bool = False,
+    hash_cache: dict | None = None,
 ) -> dict:
     """Extract one scene; returns the summary record (also written to disk)."""
     import rasterio
 
+    cache = {} if hash_cache is None else hash_cache
     scene_dir = out / scene
     scene_dir.mkdir(parents=True, exist_ok=True)
-    # review round-5 P2: the scratch dir is a .work-<scene> subdir (exclusive
-    # name), never the product dir or an old product layout, so the success
-    # cleanup can only ever delete files this run wrote.
-    work = work_root / f".work-{scene}"
-    if work.resolve() == scene_dir.resolve() or str(work.resolve()).startswith(
-        str(scene_dir.resolve()) + "/"
+    # review round-6 P2: a unique scratch dir per invocation - two processes
+    # sharing a work root (even with different --out) used to collide on the
+    # same .work-<scene> and delete each other's intermediates. The name can
+    # never match a product dir; crash leftovers are inert and swept by hand.
+    work = work_root / f".work-{scene}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    if str(work.resolve()).startswith(str(scene_dir.resolve()) + "/") or work.resolve() == (
+        scene_dir.resolve()
     ):
         raise RuntimeError(f"work dir {work} overlaps the product dir {scene_dir}")
-    if work.exists():
-        shutil.rmtree(work)  # leftovers from a crashed run are safe to clear
     work.mkdir(parents=True, exist_ok=True)
 
     image = fbp_root / manifest_row["image_paths"][0]
@@ -406,9 +441,12 @@ def extract_scene(
         ]
     )
     with rasterio.open(probe) as ds:
-        te = (ds.bounds.left, ds.bounds.bottom, ds.bounds.right, ds.bounds.top)
-        ts = (ds.width, ds.height)
-    dem_vrt, dem_files = dem_vrt_for(te)
+        te_probe = (ds.bounds.left, ds.bounds.bottom, ds.bounds.right, ds.bounds.top)
+    # the DEM warp itself needs a DEM, so bootstrap with the probe extent and
+    # rebuild from the final extent afterwards: the recorded grid (and the
+    # resume re-derivation) is the FINAL extent, and the probe extent differs
+    # by edge tiles (caught by the round-6 resume re-derivation).
+    dem_vrt_probe, _ = dem_vrt_for(te_probe)
     scene_utm = work / "scene_utm.tif"
     _run(
         [
@@ -425,7 +463,7 @@ def extract_scene(
             "-r",
             "average",
             "-to",
-            f"RPC_DEM={dem_vrt}",
+            f"RPC_DEM={dem_vrt_probe}",
             str(scene_vrt),
             str(scene_utm),
         ]
@@ -435,6 +473,7 @@ def extract_scene(
         ts = (ds.width, ds.height)
         transform = tuple(ds.transform)[:6]
         crs = ds.crs
+    dem_vrt, dem_files = dem_vrt_for(te)
     te_args = [f"{v:.3f}" for v in te]
     ts_args = [str(v) for v in ts]
 
@@ -666,12 +705,16 @@ def extract_scene(
             "corrected": bool(corrected and (est["dc"] or est["dr"])),
             "gate": OFFSET_MARGIN_GATE,
             "n": int(est.get("n", 0)),
+            # review round-6 P3: the points the probe actually fitted and
+            # scored, not the pre-intersection count
+            "n_fit": int(est.get("n_fit", 0)),
+            "n_eval": int(est.get("n_eval", 0)),
             # review 2026-12-07 round 2, P1: label-driven windows_corr is for
             # diagnostic arms only; the main arms (and epoch selection) read
             # windows_raw so every split shares one preprocessing.
             "usage": "diagnostic-only; main arms read windows_raw",
         },
-        "extract_params_sha": _sha(Path(__file__))[:16],
+        "extract_params_sha": _extract_fingerprint(),
         # review round-5 P1: fingerprints of every input the products depend
         # on, so swapping the label, the RPC, the DEM/tile directories or the
         # tile set can never reuse stale products.
@@ -683,8 +726,13 @@ def extract_scene(
             "dem_dir": str(dem_dir.resolve()),
             "source_tiles": sorted(aef_tiles),
             "source_tile_bytes": {n: (tiles / n).stat().st_size for n in aef_tiles},
+            # review round-6 P1: content hashes of the selected source tiles,
+            # so an in-place same-length swap of an AEF or DEM file can never
+            # pass as the original.
+            "source_tile_sha256": {n: _sha_cached(tiles / n, cache) for n in aef_tiles},
             "dem_tiles": sorted(f.name for f in dem_files),
             "dem_tile_bytes": {f.name: f.stat().st_size for f in dem_files},
+            "dem_tile_sha256": {f.name: _sha_cached(f, cache) for f in dem_files},
         },
         # review round-5 P2: byte sizes alone let a same-length swap through;
         # the resume check verifies content hashes.
@@ -713,20 +761,28 @@ def _resume_state(
     fbp_root: Path,
     tiles_dir: Path,
     dem_dir: Path,
+    tile_bounds_fn=None,
+    dem_names_fn=None,
+    hash_cache: dict | None = None,
 ) -> tuple[bool, str]:
     """(fresh, reason) describing whether a finished scene can be skipped.
 
-    review round-5 P1/P2: the check covers the whole input and output chain -
-    per-product byte sizes AND content hashes (a same-length swap passes a
-    size check), the image/label/RPC fingerprints, the DEM and AEF directories
-    plus their tile sets (swapping source data must never reuse old products),
+    review round-5 P1/P2: the check covers per-product byte sizes AND content
+    hashes, the image/label/RPC fingerprints, the DEM and AEF directories,
     the split, the year, the extract version and the script fingerprint.
-    A corrupt summary.json is a stale scene, not a crash.
+    review round-6 P1: the tile sets are RE-DERIVED for the scene's recorded
+    grid - filling in a neighbouring tile after the fact changes what a fresh
+    extraction would select, and the old cache must not survive that.
+    ``tile_bounds_fn(tiles_dir, zone) -> {name: (w, s, e, n)}`` and
+    ``dem_names_fn(srs, te) -> [names]`` are injected so this function stays
+    GDAL-free and testable; when either is None that half of the re-derivation
+    is skipped. A corrupt summary.json is a stale scene, not a crash.
     """
     try:
         existing = json.loads(summary_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, ValueError):
         return False, "summary unreadable"
+    cache = {} if hash_cache is None else hash_cache
     products = ("aef10.tif", "label10.tif", "coverage.tif", "chips.npz")
     recorded = existing.get("products_bytes", {})
     hashes = existing.get("products_sha256", {})
@@ -759,14 +815,52 @@ def _resume_state(
     rpb = fbp_root / "Coordinate_files" / f"{row['sample_id']}.rpb"
     if not rpb.is_file() or inputs.get("rpb_sha256") != _sha(rpb):
         return False, "rpc changed"
-    for name, size in inputs.get("source_tile_bytes", {}).items():
+
+    # ---- AEF tiles: re-derive the selection for the recorded grid ---------
+    grid = existing.get("grid", {})
+    srs = grid.get("srs", "")
+    origin = grid.get("origin", [0.0, 0.0])
+    te = (
+        float(origin[0]),
+        float(origin[1]) - 10.0 * int(grid.get("height", 0)),
+        float(origin[0]) + 10.0 * int(grid.get("width", 0)),
+        float(origin[1]),
+    )
+    if tile_bounds_fn is not None:
+        zone = int(str(srs)[-2:])
+        try:
+            derived = set(select_tiles(te, tile_bounds_fn(tiles_dir, zone)))
+        except RuntimeError:
+            return False, "aef tile selection no longer covers the grid"
+        if derived != set(inputs.get("source_tiles", [])):
+            return False, "aef tile selection changed (tiles added or removed)"
+    tile_sha = inputs.get("source_tile_sha256", {})
+    for name in inputs.get("source_tiles", []):
         f = tiles_dir / name
-        if not f.is_file() or f.stat().st_size != size:
+        if not f.is_file():
+            return False, f"aef tile missing {name}"
+        if f.stat().st_size != inputs.get("source_tile_bytes", {}).get(name):
             return False, f"aef tile changed {name}"
-    for name, size in inputs.get("dem_tile_bytes", {}).items():
+        if name not in tile_sha or _sha_cached(f, cache) != tile_sha[name]:
+            return False, f"aef tile content mismatch {name}"
+
+    # ---- DEM tiles: re-derive the selection, verify content ----------------
+    if dem_names_fn is not None:
+        try:
+            derived_dem = set(dem_names_fn(srs, te))
+        except Exception:  # noqa: BLE001 - a failing derivation is staleness
+            return False, "dem tile selection no longer derivable"
+        if derived_dem != set(inputs.get("dem_tiles", [])):
+            return False, "dem tile selection changed (tiles added or removed)"
+    dem_sha = inputs.get("dem_tile_sha256", {})
+    for name in inputs.get("dem_tiles", []):
         f = dem_dir / name
-        if not f.is_file() or f.stat().st_size != size:
+        if not f.is_file():
+            return False, f"dem tile missing {name}"
+        if f.stat().st_size != inputs.get("dem_tile_bytes", {}).get(name):
             return False, f"dem tile changed {name}"
+        if name not in dem_sha or _sha_cached(f, cache) != dem_sha[name]:
+            return False, f"dem tile content mismatch {name}"
     return True, "verified"
 
 
@@ -804,6 +898,47 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     args.work.mkdir(parents=True, exist_ok=True)
 
+    def tile_bounds_fn(tiles_dir: Path, zone: int) -> dict:
+        """Bounds of the zone's local AEF tiles (south-up normalised)."""
+        import rasterio
+
+        bounds = {}
+        for f in sorted(Path(tiles_dir).glob(f"{zone:02d}N_*.tiff")):
+            with rasterio.open(f) as ds:
+                b = ds.bounds
+                bounds[f.name] = (
+                    b.left,
+                    min(b.bottom, b.top),
+                    b.right,
+                    max(b.bottom, b.top),
+                )
+        return bounds
+
+    def dem_names_fn(srs: str, te) -> list[str]:
+        """The DEM tile names covering the scene extent (+margin), mirroring
+        the selection in extract_scene."""
+        from rasterio.warp import transform_bounds
+
+        b = transform_bounds(srs, "EPSG:4326", *te, densify_pts=21)
+        names = set()
+        lat_lo = math.floor(b[1] - DEM_MARGIN_DEG)
+        lat_hi = math.floor(b[3] + DEM_MARGIN_DEG) + 1
+        lon_lo = math.floor(b[0] - DEM_MARGIN_DEG)
+        lon_hi = math.floor(b[2] + DEM_MARGIN_DEG) + 1
+        for la in range(lat_lo, lat_hi):
+            for lo in range(lon_lo, lon_hi):
+                code = (
+                    f"N{abs(la):02d}_00_E{abs(lo):03d}_00"
+                    if la >= 0
+                    else f"S{abs(la):02d}_00_W{abs(lo):03d}_00"
+                )
+                # full file names, matching what extract_scene records
+                names.add(f"Copernicus_DSM_COG_10_{code}_DEM.tif")
+        return sorted(names)
+
+    run_hash_cache: dict = {}
+    fingerprint = _extract_fingerprint()
+
     done = skipped = 0
     total_disk = 0
     records = []
@@ -815,10 +950,13 @@ def main() -> int:
                 args.out / scene,
                 rows[scene],
                 year=args.year,
-                script_sha=_sha(Path(__file__))[:16],
+                script_sha=fingerprint,
                 fbp_root=args.fbp_root,
                 tiles_dir=args.tiles,
                 dem_dir=args.dem_dir,
+                tile_bounds_fn=tile_bounds_fn,
+                dem_names_fn=dem_names_fn,
+                hash_cache=run_hash_cache,
             )
             if fresh:
                 existing = json.loads(summary_path.read_text(encoding="utf-8"))
@@ -840,6 +978,7 @@ def main() -> int:
             work_root=args.work,
             force=args.force,
             keep_work=args.keep_work,
+            hash_cache=run_hash_cache,
         )
         total_disk += summary["disk_bytes"]
         records.append(summary)

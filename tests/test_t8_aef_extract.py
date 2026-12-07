@@ -367,13 +367,20 @@ def _fake_finished_scene(module, root, *, split="train"):
         "checksum": "img-sha",
         "label_path": f"Annotation__index/{scene}_24label.png",
     }
+    entry = Path(__file__).resolve().parents[1] / "scripts" / "t8_aef_extract.py"
     summary = {
         "split": split,
         "aef_year": 2017,
         "extract_version": module.EXTRACT_VERSION,
-        "extract_params_sha": _hashlib.sha256(
-            (Path(__file__).resolve().parents[1] / "scripts" / "t8_aef_extract.py").read_bytes()
-        ).hexdigest()[:16],
+        "extract_params_sha": module._extract_fingerprint(entry),
+        "grid": {
+            "width": 10,
+            "height": 10,
+            "srs": "EPSG:32648",
+            "origin": [0.0, 100.0],
+            "res_m": 10.0,
+            "convention": "-tap",
+        },
         "disk_bytes": sum(sizes.values()),
         "products_bytes": sizes,
         "products_sha256": hashes,
@@ -385,8 +392,10 @@ def _fake_finished_scene(module, root, *, split="train"):
             "dem_dir": str(dem.resolve()),
             "source_tiles": ["48N_a.tif"],
             "source_tile_bytes": {"48N_a.tif": 6},
+            "source_tile_sha256": {"48N_a.tif": _hashlib.sha256(b"tile-a").hexdigest()},
             "dem_tiles": ["N24_DEM.tif"],
             "dem_tile_bytes": {"N24_DEM.tif": 5},
+            "dem_tile_sha256": {"N24_DEM.tif": _hashlib.sha256(b"dem-a").hexdigest()},
         },
     }
     (scene_dir / "summary.json").write_text(
@@ -403,7 +412,7 @@ def test_resume_state_accepts_a_fresh_scene(tmp_path) -> None:
         scene_dir,
         row,
         year=2017,
-        script_sha=module._sha(Path(module.__file__))[:16],
+        script_sha=module._extract_fingerprint(),
         fbp_root=fbp,
         tiles_dir=tiles,
         dem_dir=dem,
@@ -421,7 +430,7 @@ def test_resume_state_rejects_a_same_length_swap(tmp_path) -> None:
         scene_dir,
         row,
         year=2017,
-        script_sha=module._sha(Path(module.__file__))[:16],
+        script_sha=module._extract_fingerprint(),
         fbp_root=fbp,
         tiles_dir=tiles,
         dem_dir=dem,
@@ -439,7 +448,7 @@ def test_resume_state_rejects_a_truncated_summary(tmp_path) -> None:
         scene_dir,
         row,
         year=2017,
-        script_sha=module._sha(Path(module.__file__))[:16],
+        script_sha=module._extract_fingerprint(),
         fbp_root=fbp,
         tiles_dir=tiles,
         dem_dir=dem,
@@ -458,7 +467,7 @@ def test_resume_state_rejects_swapped_source_dirs(tmp_path) -> None:
         scene_dir,
         row,
         year=2017,
-        script_sha=module._sha(Path(module.__file__))[:16],
+        script_sha=module._extract_fingerprint(),
         fbp_root=fbp,
         tiles_dir=tiles,
         dem_dir=other_dem,
@@ -475,9 +484,144 @@ def test_resume_state_rejects_a_changed_label(tmp_path) -> None:
         scene_dir,
         row,
         year=2017,
-        script_sha=module._sha(Path(module.__file__))[:16],
+        script_sha=module._extract_fingerprint(),
         fbp_root=fbp,
         tiles_dir=tiles,
         dem_dir=dem,
     )
     assert not fresh and "label changed" in why
+
+
+def test_resume_state_rejects_a_newly_intersecting_tile(tmp_path) -> None:
+    """review round-6 P1: tile B is added after the cache was built with A
+    only. A fresh extraction would now select A+B, so the old cache whose
+    B-region stays NoData must not pass as verified."""
+    module = load_module()
+    scene_dir, row, fbp, tiles, dem, _ = _fake_finished_scene(module, tmp_path)
+    (tiles / "48N_b.tif").write_bytes(b"tile-b")
+
+    def bounds_fn(tiles_dir, zone):
+        return {"48N_a.tif": (0.0, 0.0, 100.0, 100.0), "48N_b.tif": (50.0, 50.0, 150.0, 150.0)}
+
+    fresh, why = module._resume_state(
+        scene_dir / "summary.json",
+        scene_dir,
+        row,
+        year=2017,
+        script_sha=module._extract_fingerprint(),
+        fbp_root=fbp,
+        tiles_dir=tiles,
+        dem_dir=dem,
+        tile_bounds_fn=bounds_fn,
+    )
+    assert not fresh and "aef tile selection changed" in why
+
+
+def test_resume_state_accepts_a_fresh_scene_with_rederivation(tmp_path) -> None:
+    module = load_module()
+    scene_dir, row, fbp, tiles, dem, _ = _fake_finished_scene(module, tmp_path)
+
+    def bounds_fn(tiles_dir, zone):
+        return {"48N_a.tif": (0.0, 0.0, 100.0, 100.0)}
+
+    def dem_fn(srs, te):
+        return ["N24_DEM.tif"]
+
+    fresh, why = module._resume_state(
+        scene_dir / "summary.json",
+        scene_dir,
+        row,
+        year=2017,
+        script_sha=module._extract_fingerprint(),
+        fbp_root=fbp,
+        tiles_dir=tiles,
+        dem_dir=dem,
+        tile_bounds_fn=bounds_fn,
+        dem_names_fn=dem_fn,
+    )
+    assert fresh, why
+
+
+def test_resume_state_rejects_a_same_length_tile_swap(tmp_path) -> None:
+    module = load_module()
+    scene_dir, row, fbp, tiles, dem, _ = _fake_finished_scene(module, tmp_path)
+    (tiles / "48N_a.tif").write_bytes(b"tile-X")  # same length, other pixels
+    fresh, why = module._resume_state(
+        scene_dir / "summary.json",
+        scene_dir,
+        row,
+        year=2017,
+        script_sha=module._extract_fingerprint(),
+        fbp_root=fbp,
+        tiles_dir=tiles,
+        dem_dir=dem,
+    )
+    assert not fresh and "aef tile content mismatch" in why
+
+
+def test_resume_state_rejects_a_same_length_dem_swap(tmp_path) -> None:
+    module = load_module()
+    scene_dir, row, fbp, tiles, dem, _ = _fake_finished_scene(module, tmp_path)
+    (dem / "N24_DEM.tif").write_bytes(b"dem-X")
+    fresh, why = module._resume_state(
+        scene_dir / "summary.json",
+        scene_dir,
+        row,
+        year=2017,
+        script_sha=module._extract_fingerprint(),
+        fbp_root=fbp,
+        tiles_dir=tiles,
+        dem_dir=dem,
+    )
+    assert not fresh and "dem tile content mismatch" in why
+
+
+def test_extract_fingerprint_covers_dependency_modules(tmp_path) -> None:
+    """review round-6 P2: editing fbp_label_resample / fbp_rpc_vrt / gf2_chips
+    must change the fingerprint, not just edits to the entry script."""
+    module = load_module()
+    entry = tmp_path / "entry.py"
+    entry.write_text("print('entry')\n")
+    dep = tmp_path / "dep.py"
+    dep.write_text("VALUE = 1\n")
+    before = module._extract_fingerprint(entry, (dep,))
+    dep.write_text("VALUE = 2\n")
+    after = module._extract_fingerprint(entry, (dep,))
+    assert before != after
+    # the production fingerprint includes the three dependency modules
+    for d in module.EXTRACT_DEPS:
+        assert d.is_file(), d
+
+
+def test_estimate_offset_reports_the_points_it_actually_used() -> None:
+    """review round-6 P3: n / n_fit / n_eval must describe the intersection
+    subset that was fitted and scored, not the pre-intersection sample."""
+    module = load_module()
+    rng = np.random.default_rng(41)
+    h, w = 320, 320
+    patch = 16
+    codes = rng.integers(1, 4, size=(h // patch, w // patch))
+    labels = np.kron(codes, np.ones((patch, patch), dtype=int))
+    features = np.stack(
+        [labels.astype(np.float32) * (k + 1) + rng.normal(0, 0.02, (h, w)) for k in range(3)]
+    )
+    feature_invalid = np.zeros((h, w), dtype=bool)
+    feature_invalid[:, -40:] = True  # the far-east strip falls off candidates
+    fit, eval_ = nearest_centroid()
+
+    est = module.estimate_offset(
+        features,
+        labels,
+        np.ones((h, w), dtype=bool),
+        fit,
+        eval_,
+        feature_invalid=feature_invalid,
+        stride=8,
+        min_points=200,
+    )
+    assert est["f_peak"] is not None
+    assert est["n_fit"] > 0 and est["n_eval"] > 0
+    assert est["n"] == est["n_fit"] + est["n_eval"]
+    # every point kept at nominal is inside the valid west+east area, and the
+    # score-time points are fewer than the nominal grid samples (1600)
+    assert est["n"] < (h // 8) * (w // 8)
