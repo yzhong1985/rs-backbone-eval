@@ -67,9 +67,9 @@ def test_select_tiles_requires_intersection_and_sorts() -> None:
 
 def test_windows_from_corners_matches_affine_math() -> None:
     module = load_module()
-    # north-up 10 m grid with origin (1000.0, 5000.0), 100 rows x 80 cols
+    # north-up 10 m grid with origin (1000.0, 5000.0); extents are given in
+    # rasterio order (width=100, height=87) and are non-square on purpose
     transform = (10.0, 0.0, 1000.0, 0.0, -10.0, 5000.0)
-    shape = (100, 80)
     corners = np.array(
         [
             # exact 9x9-cell square
@@ -78,21 +78,26 @@ def test_windows_from_corners_matches_affine_math() -> None:
             [[900.0, 5100.0], [950.0, 5100.0], [900.0, 5050.0], [950.0, 5050.0]],
             # rotated chip: spans rows 0..7 and cols 0..9 -> [0, 0, 8, 10)
             [[1005.0, 4995.0], [1080.0, 4980.0], [1010.0, 4930.0], [1090.0, 4950.0]],
+            # review 2026-12-08 P1 repro: a 92-column span that collapses if
+            # width/height are ever swapped again (clipped to height 87)
+            [[1000.0, 5000.0], [1910.0, 5000.0], [1000.0, 4920.0], [1910.0, 4920.0]],
         ]
     )
-    windows = module.windows_from_corners(corners, transform, shape)
+    windows = module.windows_from_corners(corners, transform, 100, 87)
     assert windows[0].tolist() == [0, 0, 10, 10]
     assert windows[1].tolist() == [0, 0, 1, 1]
     assert windows[2].tolist() == [0, 0, 8, 10]
-    # windows are always non-degenerate
+    assert windows[3].tolist() == [0, 0, 9, 92]
+    # windows stay inside the grid and are non-degenerate
+    assert (windows[:, 0] >= 0).all() and (windows[:, 2] <= 87).all()
+    assert (windows[:, 1] >= 0).all() and (windows[:, 3] <= 100).all()
     assert (windows[:, 2] > windows[:, 0]).all() and (windows[:, 3] > windows[:, 1]).all()
 
 
 def test_apply_offset_shifts_and_clamps() -> None:
     module = load_module()
     windows = np.array([[10, 20, 30, 40], [0, 0, 5, 5]])
-    shape = (100, 80)
-    shifted = module.apply_offset(windows, -5, 7, shape)
+    shifted = module.apply_offset(windows, -5, 7, 100, 87)
     assert shifted[0].tolist() == [17, 15, 37, 35]
     # the collapsed column pair is repaired to one cell wide
     assert shifted[1].tolist() == [7, 0, 12, 1]
@@ -157,3 +162,61 @@ def test_estimate_offset_returns_unestimated_below_min_points() -> None:
         features, labels, np.ones((60, 60), bool), fit, eval_, stride=4, min_points=10_000
     )
     assert est["f_peak"] is None and est["margin"] == 0.0
+
+
+def test_estimate_offset_refilters_aef_nodata_at_every_offset() -> None:
+    """review 2026-12-08 P2: without per-offset NoData filtering, a shift that
+    moves sampling out of a NoData region reads as a registration gain."""
+    module = load_module()
+    rng = np.random.default_rng(11)
+    h, w = 320, 320
+    patch = 16
+    codes = rng.integers(1, 4, size=(h // patch, w // patch))
+    labels = np.kron(codes, np.ones((patch, patch), dtype=int))
+    features = np.stack(
+        [labels.astype(np.float32) * (k + 1) + rng.normal(0, 0.02, (h, w)) for k in range(3)]
+    )
+    # a NoData blob covering the eastern third; a probe that ignores it would
+    # prefer offsets pushing east sampling into valid cells
+    feature_invalid = np.zeros((h, w), dtype=bool)
+    feature_invalid[:, 2 * w // 3 :] = True
+    valid = np.ones((h, w), dtype=bool)
+    fit, eval_ = nearest_centroid()
+
+    est = module.estimate_offset(
+        features,
+        labels,
+        valid,
+        fit,
+        eval_,
+        feature_invalid=feature_invalid,
+        stride=8,
+        min_points=200,
+    )
+    assert est["f_peak"] is not None
+    assert (est["dc"], est["dr"]) == (0, 0)
+
+
+def test_estimate_offset_records_margin_vs_runnerup() -> None:
+    module = load_module()
+    rng = np.random.default_rng(5)
+    h, w = 320, 320
+    patch = 16
+    codes = rng.integers(1, 4, size=(h // patch, w // patch))
+    labels = np.kron(codes, np.ones((patch, patch), dtype=int))
+    drow, dcol = -10, 10
+    planted = np.roll(np.roll(labels, drow, axis=0), dcol, axis=1)
+    features = np.stack(
+        [planted.astype(np.float32) * (k + 1) + rng.normal(0, 0.02, (h, w)) for k in range(3)]
+    )
+    fit, eval_ = nearest_centroid()
+
+    est = module.estimate_offset(
+        features, labels, np.ones((h, w), dtype=bool), fit, eval_, stride=8, min_points=200
+    )
+    assert est["f_peak"] is not None
+    assert est["margin"] > 0
+    # the planted scene has one sharp peak: the runner-up margin is positive too
+    assert est["margin_vs_runnerup"] is not None
+    assert est["margin_vs_runnerup"] > 0
+    assert est["margin_vs_runnerup"] < est["margin"]

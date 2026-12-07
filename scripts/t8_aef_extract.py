@@ -56,6 +56,7 @@ import argparse
 import hashlib
 import json
 import math
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -110,43 +111,50 @@ def offset_grid(
 def windows_from_corners(
     corners: np.ndarray,
     transform: tuple[float, float, float, float, float, float],
-    shape: tuple[int, int],
+    width: int,
+    height: int,
 ) -> np.ndarray:
     """Axis-aligned grid windows (r0, c0, r1, c1) of per-chip corner coordinates.
 
     ``corners`` is (n_chips, 4, 2) UTM easting/northing; ``transform`` is the
     north-up 10 m affine (a, b, x0, d, e, y0) with a=e=10 by construction.
-    Windows are clamped to the grid; a fully outside chip yields a clamped
-    window whose validity flag the caller must check.
+    ``width``/``height`` are the grid extents in the rasterio order, so the
+    caller can pass ``(ds.width, ds.height)`` without transposing (review
+    2026-12-08 P1: the earlier (rows, cols) tuple was passed (width, height)
+    and silently swapped every window on non-square grids). Windows are
+    clamped to the grid; a fully outside chip yields a clamped window whose
+    validity flag the caller must check.
     """
     a, _, x0, _, _, y0 = transform
-    heights, widths = shape
     cols = np.floor((corners[:, :, 0] - x0) / a).astype(int)
     rows = np.floor((y0 - corners[:, :, 1]) / a).astype(int)
     r0 = np.maximum(rows.min(axis=1), 0)
     c0 = np.maximum(cols.min(axis=1), 0)
-    r1 = np.clip(rows.max(axis=1) + 1, 1, heights)
-    c1 = np.clip(cols.max(axis=1) + 1, 1, widths)
+    r1 = np.clip(rows.max(axis=1) + 1, 1, height)
+    c1 = np.clip(cols.max(axis=1) + 1, 1, width)
     windows = np.stack([r0, c0, np.maximum(r1, r0 + 1), np.maximum(c1, c0 + 1)], axis=1)
     return windows
 
 
-def apply_offset(windows: np.ndarray, dc: int, dr: int, shape: tuple[int, int]) -> np.ndarray:
-    """Chip windows shifted by ``(dr, dc)`` cells and clamped back onto the grid."""
-    heights, widths = shape
+def apply_offset(windows: np.ndarray, dc: int, dr: int, width: int, height: int) -> np.ndarray:
+    """Chip windows shifted by ``(dr, dc)`` cells and clamped back onto the grid.
+
+    ``width``/``height`` are grid extents in rasterio order, matching
+    :func:`windows_from_corners` (review 2026-12-08 P1).
+    """
     shifted = windows.astype(int).copy()
     shifted[:, 0] += dr
     shifted[:, 1] += dc
     shifted[:, 2] += dr
     shifted[:, 3] += dc
-    shifted[:, 0] = np.clip(shifted[:, 0], 0, heights)
-    shifted[:, 1] = np.clip(shifted[:, 1], 0, widths)
-    shifted[:, 2] = np.clip(shifted[:, 2], 0, heights)
-    shifted[:, 3] = np.clip(shifted[:, 3], 0, widths)
+    shifted[:, 0] = np.clip(shifted[:, 0], 0, height)
+    shifted[:, 1] = np.clip(shifted[:, 1], 0, width)
+    shifted[:, 2] = np.clip(shifted[:, 2], 0, height)
+    shifted[:, 3] = np.clip(shifted[:, 3], 0, width)
     bad = shifted[:, 2] <= shifted[:, 0]
-    shifted[bad, 2] = np.clip(shifted[bad, 0] + 1, 0, heights)
+    shifted[bad, 2] = np.clip(shifted[bad, 0] + 1, 0, height)
     bad = shifted[:, 3] <= shifted[:, 1]
-    shifted[bad, 3] = np.clip(shifted[bad, 1] + 1, 0, widths)
+    shifted[bad, 3] = np.clip(shifted[bad, 1] + 1, 0, width)
     return shifted
 
 
@@ -156,6 +164,7 @@ def estimate_offset(
     valid: np.ndarray,
     fit_fn,
     eval_fn,
+    feature_invalid: np.ndarray | None = None,
     offsets: list[tuple[int, int]] | None = None,
     stride: int = ESTIMATE_STRIDE,
     min_points: int = MIN_ESTIMATE_POINTS,
@@ -163,13 +172,21 @@ def estimate_offset(
     """The validated fixed-model offset probe on in-memory grids.
 
     ``features`` is (C, H, W), ``labels`` (H, W) int with 0 = ignore, ``valid``
-    (H, W) bool. ``fit_fn(train_X, train_y) -> model`` is called **once** with
-    features sampled at the nominal position on the western half; ``eval_fn(model,
+    (H, W) bool (label-side validity, e.g. the coverage mask).
+    ``feature_invalid`` (H, W) bool marks AEF NoData cells; it is re-applied at
+    every candidate offset (review 2026-12-08 P2: without this, a shift that
+    moves sampling into valid AEF coverage raises the score for coverage
+    reasons and reads as a registration gain).
+
+    ``fit_fn(train_X, train_y) -> model`` is called **once** with features
+    sampled at the nominal position on the western half; ``eval_fn(model,
     X, y) -> float`` scores the same model on the eastern half with features
     sampled at each candidate offset (higher = better aligned).
 
-    Returns the peak offset ``(dc, dr)`` in cells, its score, the nominal score
-    and the margin (peak - nominal).
+    Returns the peak offset ``(dc, dr)`` in cells, its score, the nominal
+    score, ``margin`` (peak minus nominal, the correction gate) and
+    ``margin_vs_runnerup`` (peak minus the best non-peak offset, the
+    stability of the estimate).
     """
     h, w = labels.shape
     rr, cc = np.meshgrid(np.arange(0, h, stride), np.arange(0, w, stride), indexing="ij")
@@ -181,8 +198,12 @@ def estimate_offset(
         "f_peak": None,
         "f_nominal": None,
         "margin": 0.0,
+        "margin_vs_runnerup": None,
         "n": int(keep.sum()),
     }
+    if feature_invalid is None:
+        feature_invalid = np.zeros((h, w), dtype=bool)
+    keep = keep & ~feature_invalid[rr, cc]
     if keep.sum() < min_points:
         return none
     y = labels[rr[keep], cc[keep]]
@@ -193,6 +214,9 @@ def estimate_offset(
     def sampled_at(dc: int, dr: int):
         r2, c2 = rr[keep] + dr, cc[keep] + dc
         idx = np.where((r2 >= 0) & (r2 < h) & (c2 >= 0) & (c2 < w))[0]
+        if idx.size == 0:
+            return None
+        idx = idx[~feature_invalid[r2[idx], c2[idx]]]
         if idx.size < min_points:
             return None
         return features[:, r2[idx], c2[idx]].T.astype(np.float32), idx
@@ -217,12 +241,14 @@ def estimate_offset(
         return none
     f_nominal = scores[(0, 0)]
     (dc_p, dr_p), f_peak = max(scores.items(), key=lambda kv: kv[1])
+    runnerup = max((v for k, v in scores.items() if k != (dc_p, dr_p)), default=None)
     return {
         "dc": int(dc_p),
         "dr": int(dr_p),
         "f_peak": float(f_peak),
         "f_nominal": float(f_nominal),
         "margin": float(f_peak - f_nominal),
+        "margin_vs_runnerup": None if runnerup is None else float(f_peak - runnerup),
         "n": int(keep.sum()),
     }
 
@@ -266,6 +292,7 @@ def extract_scene(
     year: int,
     work_root: Path,
     force: bool = False,
+    keep_work: bool = False,
 ) -> dict:
     """Extract one scene; returns the summary record (also written to disk)."""
     import rasterio
@@ -496,14 +523,16 @@ def extract_scene(
         [[float(v) for v in line.split()[:2]] for line in out_xy.strip().splitlines()]
     )
     corners = corners.reshape(len(chips), 4, 2)
-    windows = windows_from_corners(corners, transform, ts)
+    windows = windows_from_corners(corners, transform, ts[0], ts[1])
 
     # ---- 5) per-scene offset (train/val only; test stays uncorrected) -----
     anynd = (aef == (aef_nodata if aef_nodata is not None else -128)).any(axis=0)
-    valid = (coverage > 0.99) & ~anynd
+    # label-side validity only; the AEF NoData mask is passed separately so the
+    # probe can re-filter at every candidate offset (review 2026-12-08 P2)
+    valid = coverage > 0.99
     split = manifest_row["split"]
     if split in ("train", "validation"):
-        est = estimate_offset(aef, labels10, valid, _lr_fit(), _lr_eval)
+        est = estimate_offset(aef, labels10, valid, _lr_fit(), _lr_eval, feature_invalid=anynd)
         corrected = est["f_peak"] is not None and (
             (est["dc"] == 0 and est["dr"] == 0) or est["margin"] >= OFFSET_MARGIN_GATE
         )
@@ -511,7 +540,7 @@ def extract_scene(
         est = {"dc": 0, "dr": 0, "f_peak": None, "f_nominal": None, "margin": 0.0, "n": 0}
         corrected = False
     if corrected:
-        windows_corr = apply_offset(windows, est["dc"], est["dr"], ts)
+        windows_corr = apply_offset(windows, est["dc"], est["dr"], ts[0], ts[1])
     else:
         est = {**est, "dc": 0, "dr": 0}
         windows_corr = windows.copy()
@@ -586,6 +615,11 @@ def extract_scene(
             "margin": None if est["margin"] is None else round(float(est["margin"]), 4),
             "f_peak": None if est["f_peak"] is None else round(float(est["f_peak"]), 4),
             "f_nominal": None if est["f_nominal"] is None else round(float(est["f_nominal"]), 4),
+            "margin_vs_runnerup": (
+                None
+                if est.get("margin_vs_runnerup") is None
+                else round(float(est["margin_vs_runnerup"]), 4)
+            ),
             "estimated": bool(est["f_peak"] is not None),
             "corrected": bool(corrected and (est["dc"] or est["dr"])),
             "gate": OFFSET_MARGIN_GATE,
@@ -598,6 +632,11 @@ def extract_scene(
         "extract_params_sha": _sha(Path(__file__))[:16],
     }
     (scene_dir / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    if not keep_work:
+        # review 2026-12-08 P2: one scene leaves ~0.9 GB of Float32 label
+        # intermediates plus per-tile AEF warps in the work dir; keep them only
+        # on failure (for debugging) or when --keep-work is given.
+        shutil.rmtree(work, ignore_errors=True)
     return summary
 
 
@@ -613,6 +652,9 @@ def main() -> int:
     ap.add_argument("--year", type=int, default=2017)
     ap.add_argument("--work", type=Path, default=Path("/tmp/opencode/t8-extract-work"))
     ap.add_argument("--force", action="store_true")
+    ap.add_argument(
+        "--keep-work", action="store_true", help="keep per-scene intermediate rasters (debugging)"
+    )
     args = ap.parse_args()
     if not args.scene and not args.all:
         ap.error("give --scene or --all")
@@ -630,19 +672,30 @@ def main() -> int:
     done = skipped = 0
     total_disk = 0
     records = []
+    products = ("aef10.tif", "label10.tif", "coverage.tif", "chips.npz")
     for scene in scenes:
         summary_path = args.out / scene / "summary.json"
         if summary_path.exists() and not args.force:
             existing = json.loads(summary_path.read_text(encoding="utf-8"))
+            missing = [
+                p
+                for p in products
+                if not (args.out / scene / p).is_file()
+                or (args.out / scene / p).stat().st_size == 0
+            ]
             if (
-                existing.get("manifest_checksum") == rows[scene]["checksum"]
+                not missing
+                and existing.get("manifest_checksum") == rows[scene]["checksum"]
                 and existing.get("extract_version") == EXTRACT_VERSION
+                and existing.get("aef_year") == args.year
             ):
-                print(f"skip {scene} (summary matches)")
+                print(f"skip {scene} (summary matches, products present)")
                 total_disk += existing["disk_bytes"]
                 records.append(existing)
                 skipped += 1
                 continue
+            why = f"missing products {missing}" if missing else "year/version/checksum changed"
+            print(f"stale {scene}: re-extracting ({why})", flush=True)
         print(f"extract {scene} ({rows[scene]['split']}) ...", flush=True)
         summary = extract_scene(
             scene,
@@ -654,6 +707,7 @@ def main() -> int:
             year=args.year,
             work_root=args.work,
             force=args.force,
+            keep_work=args.keep_work,
         )
         total_disk += summary["disk_bytes"]
         records.append(summary)
