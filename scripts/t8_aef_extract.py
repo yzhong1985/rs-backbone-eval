@@ -56,6 +56,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -126,16 +127,22 @@ def windows_from_corners(
     validity flag the caller must check.
     """
     a, _, x0, _, _, y0 = transform
+    # cell indices of the corner span; the MAX side uses ceil so a corner that
+    # lands exactly on a cell edge does not claim a zero-width column/row
+    # (review round-5 P2: a chip merely touching the grid from outside used
+    # to get one fake column)
     cols = np.floor((corners[:, :, 0] - x0) / a).astype(int)
     rows = np.floor((y0 - corners[:, :, 1]) / a).astype(int)
+    c_max = np.ceil((corners[:, :, 0].max(axis=1) - x0) / a).astype(int)
+    r_max = np.ceil((y0 - corners[:, :, 1].min(axis=1)) / a).astype(int)
     # intersection of the chip's cell span with the grid; a chip whose span
     # misses the grid entirely gets an EMPTY window [0, 0, 0, 0] and the caller
     # treats it as invalid (review 2026-12-08 round 4 P2: clamping used to
     # manufacture a wrong edge pixel for out-of-grid chips)
     r0 = np.maximum(rows.min(axis=1), 0)
-    r1 = np.minimum(rows.max(axis=1) + 1, height)
+    r1 = np.minimum(r_max, height)
     c0 = np.maximum(cols.min(axis=1), 0)
-    c1 = np.minimum(cols.max(axis=1) + 1, width)
+    c1 = np.minimum(c_max, width)
     empty = (r1 <= r0) | (c1 <= c0)
     r0, r1 = np.where(empty, 0, r0), np.where(empty, 0, r1)
     c0, c1 = np.where(empty, 0, c0), np.where(empty, 0, c1)
@@ -147,24 +154,22 @@ def apply_offset(windows: np.ndarray, dc: int, dr: int, width: int, height: int)
     """Chip windows shifted by ``(dr, dc)`` cells and clamped back onto the grid.
 
     ``width``/``height`` are grid extents in rasterio order, matching
-    :func:`windows_from_corners` (review 2026-12-08 P1). EMPTY windows (fully
-    outside the grid) stay empty instead of being repaired into a fake cell
-    (review 2026-12-08 round 4 P2).
+    :func:`windows_from_corners` (review 2026-12-08 P1). The shifted span is
+    intersected with the grid: an empty intersection yields an EMPTY window
+    (review round-5 P2: a window pushed fully off the grid used to be repaired
+    into a fake 1-cell edge window); a non-empty intersection is never
+    degenerate, so no repair is needed.
     """
     shifted = windows.astype(int).copy()
-    empty = (shifted[:, 2] <= shifted[:, 0]) | (shifted[:, 3] <= shifted[:, 1])
-    shifted[:, 0] = np.clip(shifted[:, 0] + dr, 0, height)
-    shifted[:, 1] = np.clip(shifted[:, 1] + dc, 0, width)
-    shifted[:, 2] = np.clip(shifted[:, 2] + dr, 0, height)
-    shifted[:, 3] = np.clip(shifted[:, 3] + dc, 0, width)
-    # repair the row and column pairs independently: a collapsed column pair
-    # must not clobber a healthy row span (or vice versa)
-    row_collapsed = (shifted[:, 2] <= shifted[:, 0]) & ~empty
-    col_collapsed = (shifted[:, 3] <= shifted[:, 1]) & ~empty
-    shifted[row_collapsed, 2] = np.clip(shifted[row_collapsed, 0] + 1, 0, height)
-    shifted[col_collapsed, 3] = np.clip(shifted[col_collapsed, 1] + 1, 0, width)
-    still = (shifted[:, 2] <= shifted[:, 0]) | (shifted[:, 3] <= shifted[:, 1])
-    shifted[still] = 0
+    r0 = np.clip(shifted[:, 0] + dr, 0, height)
+    r1 = np.clip(shifted[:, 2] + dr, 0, height)
+    c0 = np.clip(shifted[:, 1] + dc, 0, width)
+    c1 = np.clip(shifted[:, 3] + dc, 0, width)
+    gone = (r1 <= r0) | (c1 <= c0)  # empty after shift, or empty to begin with
+    shifted[:, 0] = np.where(gone, 0, r0)
+    shifted[:, 1] = np.where(gone, 0, c0)
+    shifted[:, 2] = np.where(gone, 0, r1)
+    shifted[:, 3] = np.where(gone, 0, c1)
     return shifted
 
 
@@ -242,6 +247,14 @@ def estimate_offset(
     y = y[scores_ok]
     west = west[scores_ok]
     none["n"] = int(scores_ok.sum())
+    # review 2026-12-08 round 5 P1: the intersection can empty out one half
+    # (striped NoData) even though both halves passed the pre-checks; fitting
+    # on an empty or single-class west would crash the whole extraction.
+    # Record "not estimated" instead and let the caller continue.
+    if west.sum() < min_points // 4 or (~west).sum() < min_points // 4:
+        return none
+    if np.unique(y[west]).size < 2:
+        return none
 
     def sampled_at(dc: int, dr: int):
         return features[:, r_base + dr, c_base + dc].T.astype(np.float32)
@@ -315,11 +328,16 @@ def extract_scene(
 
     scene_dir = out / scene
     scene_dir.mkdir(parents=True, exist_ok=True)
-    work = work_root / scene
-    # review 2026-12-08 round 4 P1: never let the scratch dir be the product
-    # dir - the success cleanup would delete the freshly written products.
-    if work.resolve() == scene_dir.resolve():
-        raise RuntimeError(f"work dir {work} must differ from the product dir {scene_dir}")
+    # review round-5 P2: the scratch dir is a .work-<scene> subdir (exclusive
+    # name), never the product dir or an old product layout, so the success
+    # cleanup can only ever delete files this run wrote.
+    work = work_root / f".work-{scene}"
+    if work.resolve() == scene_dir.resolve() or str(work.resolve()).startswith(
+        str(scene_dir.resolve()) + "/"
+    ):
+        raise RuntimeError(f"work dir {work} overlaps the product dir {scene_dir}")
+    if work.exists():
+        shutil.rmtree(work)  # leftovers from a crashed run are safe to clear
     work.mkdir(parents=True, exist_ok=True)
 
     image = fbp_root / manifest_row["image_paths"][0]
@@ -340,7 +358,7 @@ def extract_scene(
         build_vrt(meta, image.resolve(), img_w, img_h, img_bands, img_dtype), encoding="utf-8"
     )
 
-    def dem_vrt_for(te: tuple[float, float, float, float]) -> Path:
+    def dem_vrt_for(te: tuple[float, float, float, float]) -> tuple[Path, list[Path]]:
         from rasterio.warp import transform_bounds
 
         bounds4326 = transform_bounds(f"EPSG:326{zone:02d}", "EPSG:4326", *te, densify_pts=21)
@@ -362,10 +380,10 @@ def extract_scene(
             f = dem_dir / f"Copernicus_DSM_COG_10_{n}_DEM.tif"
             if not f.exists():
                 raise RuntimeError(f"missing DEM tile {n} ({f})")
-            files.append(str(f))
+            files.append(f)
         vrt = work / "dem.vrt"
-        _run(["gdalbuildvrt", "-q", str(vrt), *files])
-        return vrt
+        _run(["gdalbuildvrt", "-q", str(vrt), *[str(f) for f in files]])
+        return vrt, files
 
     # first pass: a coarse grid warp just to learn the scene's UTM extent
     probe = work / "probe_utm.tif"
@@ -390,7 +408,7 @@ def extract_scene(
     with rasterio.open(probe) as ds:
         te = (ds.bounds.left, ds.bounds.bottom, ds.bounds.right, ds.bounds.top)
         ts = (ds.width, ds.height)
-    dem_vrt = dem_vrt_for(te)
+    dem_vrt, dem_files = dem_vrt_for(te)
     scene_utm = work / "scene_utm.tif"
     _run(
         [
@@ -654,14 +672,102 @@ def extract_scene(
             "usage": "diagnostic-only; main arms read windows_raw",
         },
         "extract_params_sha": _sha(Path(__file__))[:16],
+        # review round-5 P1: fingerprints of every input the products depend
+        # on, so swapping the label, the RPC, the DEM/tile directories or the
+        # tile set can never reuse stale products.
+        "inputs": {
+            "image_checksum": manifest_row["checksum"],
+            "label_sha256": _sha(label_png),
+            "rpb_sha256": _sha(rpb),
+            "tiles_dir": str(tiles.resolve()),
+            "dem_dir": str(dem_dir.resolve()),
+            "source_tiles": sorted(aef_tiles),
+            "source_tile_bytes": {n: (tiles / n).stat().st_size for n in aef_tiles},
+            "dem_tiles": sorted(f.name for f in dem_files),
+            "dem_tile_bytes": {f.name: f.stat().st_size for f in dem_files},
+        },
+        # review round-5 P2: byte sizes alone let a same-length swap through;
+        # the resume check verifies content hashes.
+        "products_sha256": {p: _sha(scene_dir / p) for p in products_bytes},
     }
-    (scene_dir / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    # review round-5 P2: publish the completion record atomically, only after
+    # every product is on disk.
+    tmp = scene_dir / "summary.json.tmp"
+    tmp.write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    os.replace(tmp, scene_dir / "summary.json")
     if not keep_work:
         # review 2026-12-08 P2: one scene leaves ~0.9 GB of Float32 label
         # intermediates plus per-tile AEF warps in the work dir; keep them only
         # on failure (for debugging) or when --keep-work is given.
         shutil.rmtree(work, ignore_errors=True)
     return summary
+
+
+def _resume_state(
+    summary_path: Path,
+    scene_dir: Path,
+    row: dict,
+    *,
+    year: int,
+    script_sha: str,
+    fbp_root: Path,
+    tiles_dir: Path,
+    dem_dir: Path,
+) -> tuple[bool, str]:
+    """(fresh, reason) describing whether a finished scene can be skipped.
+
+    review round-5 P1/P2: the check covers the whole input and output chain -
+    per-product byte sizes AND content hashes (a same-length swap passes a
+    size check), the image/label/RPC fingerprints, the DEM and AEF directories
+    plus their tile sets (swapping source data must never reuse old products),
+    the split, the year, the extract version and the script fingerprint.
+    A corrupt summary.json is a stale scene, not a crash.
+    """
+    try:
+        existing = json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return False, "summary unreadable"
+    products = ("aef10.tif", "label10.tif", "coverage.tif", "chips.npz")
+    recorded = existing.get("products_bytes", {})
+    hashes = existing.get("products_sha256", {})
+    for p in products:
+        if p not in recorded or p not in hashes:
+            return False, f"summary lacks product record {p}"
+        f = scene_dir / p
+        if not f.is_file() or f.stat().st_size != recorded[p]:
+            return False, f"product size mismatch {p}"
+        if _sha(f) != hashes[p]:
+            return False, f"product content mismatch {p}"
+    inputs = existing.get("inputs", {})
+    if existing.get("split") != row["split"]:
+        return False, "split changed"
+    if existing.get("aef_year") != year:
+        return False, "year changed"
+    if existing.get("extract_version") != EXTRACT_VERSION:
+        return False, "extract version changed"
+    if existing.get("extract_params_sha") != script_sha:
+        return False, "script changed"
+    if inputs.get("image_checksum") != row["checksum"]:
+        return False, "image checksum changed"
+    if inputs.get("tiles_dir") != str(tiles_dir.resolve()):
+        return False, "tiles directory changed"
+    if inputs.get("dem_dir") != str(dem_dir.resolve()):
+        return False, "dem directory changed"
+    label = fbp_root / row["label_path"]
+    if not label.is_file() or inputs.get("label_sha256") != _sha(label):
+        return False, "label changed"
+    rpb = fbp_root / "Coordinate_files" / f"{row['sample_id']}.rpb"
+    if not rpb.is_file() or inputs.get("rpb_sha256") != _sha(rpb):
+        return False, "rpc changed"
+    for name, size in inputs.get("source_tile_bytes", {}).items():
+        f = tiles_dir / name
+        if not f.is_file() or f.stat().st_size != size:
+            return False, f"aef tile changed {name}"
+    for name, size in inputs.get("dem_tile_bytes", {}).items():
+        f = dem_dir / name
+        if not f.is_file() or f.stat().st_size != size:
+            return False, f"dem tile changed {name}"
+    return True, "verified"
 
 
 def main() -> int:
@@ -701,41 +807,26 @@ def main() -> int:
     done = skipped = 0
     total_disk = 0
     records = []
-    products = ("aef10.tif", "label10.tif", "coverage.tif", "chips.npz")
     for scene in scenes:
         summary_path = args.out / scene / "summary.json"
         if summary_path.exists() and not args.force:
-            existing = json.loads(summary_path.read_text(encoding="utf-8"))
-            recorded = existing.get("products_bytes", {})
-            # review 2026-12-08 round 4 P1: verify byte-exact products (a
-            # 1-byte file passed the old size>0 check), and fail the skip on a
-            # script fingerprint, split or version change so old broken
-            # products can never pass as fresh.
-            missing = [
-                p
-                for p in products
-                if p not in recorded
-                or not (args.out / scene / p).is_file()
-                or (args.out / scene / p).stat().st_size != recorded[p]
-            ]
-            if (
-                not missing
-                and existing.get("manifest_checksum") == rows[scene]["checksum"]
-                and existing.get("split") == rows[scene]["split"]
-                and existing.get("extract_version") == EXTRACT_VERSION
-                and existing.get("aef_year") == args.year
-                and existing.get("extract_params_sha") == _sha(Path(__file__))[:16]
-            ):
-                print(f"skip {scene} (summary matches, products verified)")
+            fresh, why = _resume_state(
+                summary_path,
+                args.out / scene,
+                rows[scene],
+                year=args.year,
+                script_sha=_sha(Path(__file__))[:16],
+                fbp_root=args.fbp_root,
+                tiles_dir=args.tiles,
+                dem_dir=args.dem_dir,
+            )
+            if fresh:
+                existing = json.loads(summary_path.read_text(encoding="utf-8"))
+                print(f"skip {scene} (summary matches, {why})")
                 total_disk += existing["disk_bytes"]
                 records.append(existing)
                 skipped += 1
                 continue
-            why = (
-                f"product mismatch {missing}"
-                if missing
-                else "script/version/split/year/checksum changed"
-            )
             print(f"stale {scene}: re-extracting ({why})", flush=True)
         print(f"extract {scene} ({rows[scene]['split']}) ...", flush=True)
         summary = extract_scene(

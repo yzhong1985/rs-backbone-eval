@@ -84,30 +84,38 @@ def test_windows_from_corners_matches_affine_math() -> None:
             [[2200.0, 5000.0], [2290.0, 5000.0], [2200.0, 4910.0], [2290.0, 4910.0]],
             # ... and the north-west overflow case
             [[900.0, 5100.0], [950.0, 5100.0], [900.0, 5050.0], [950.0, 5050.0]],
+            # review round-5 P2: a chip merely TOUCHING the grid edge from
+            # outside (east corner exactly on x0) has zero overlap -> empty
+            [[930.0, 5000.0], [1000.0, 5000.0], [930.0, 4910.0], [1000.0, 4910.0]],
         ]
     )
     windows = module.windows_from_corners(corners, transform, 100, 87)
-    assert windows[0].tolist() == [0, 0, 10, 10]
-    assert windows[1].tolist() == [0, 0, 8, 10]
-    assert windows[2].tolist() == [0, 0, 9, 92]
+    # a 90 m chip covers nine full 10 m cells: the corner that lands exactly
+    # on a cell edge claims no zero-width sliver (round-5 semantics)
+    assert windows[0].tolist() == [0, 0, 9, 9]
+    assert windows[1].tolist() == [0, 0, 7, 9]
+    assert windows[2].tolist() == [0, 0, 8, 91]
     assert windows[3].tolist() == [0, 0, 0, 0]
     assert windows[4].tolist() == [0, 0, 0, 0]
+    assert windows[5].tolist() == [0, 0, 0, 0]
     # in-grid windows stay inside the grid and are non-degenerate
     assert (windows[:, 0] >= 0).all() and (windows[:, 2] <= 87).all()
     assert (windows[:, 1] >= 0).all() and (windows[:, 3] <= 100).all()
     valid = (windows[:, 2] > windows[:, 0]) & (windows[:, 3] > windows[:, 1])
-    assert valid.tolist() == [True, True, True, False, False]
+    assert valid.tolist() == [True, True, True, False, False, False]
 
 
 def test_apply_offset_shifts_and_clamps() -> None:
     module = load_module()
-    windows = np.array([[10, 20, 30, 40], [0, 0, 5, 5], [0, 0, 0, 0]])
-    shifted = module.apply_offset(windows, -5, 7, 100, 87)
-    assert shifted[0].tolist() == [17, 15, 37, 35]
-    # the collapsed column pair is repaired to one cell wide
-    assert shifted[1].tolist() == [7, 0, 12, 1]
-    # review round-4 P2: empty (out-of-grid) windows stay empty, not repaired
+    windows = np.array([[10, 20, 30, 40], [0, 0, 5, 5], [0, 0, 0, 0], [10, 2, 15, 7]])
+    shifted = module.apply_offset(windows, -10, 7, 100, 87)
+    assert shifted[0].tolist() == [17, 10, 37, 30]
+    # review round-5 P2: a window pushed fully off the grid is empty, not a
+    # repaired 1-cell edge window (the old repair returned [7, 0, 12, 1] and
+    # [10, 0, 15, 1] for these two)
+    assert shifted[1].tolist() == [0, 0, 0, 0]
     assert shifted[2].tolist() == [0, 0, 0, 0]
+    assert shifted[3].tolist() == [0, 0, 0, 0]
 
 
 def test_estimate_offset_recovers_a_planted_shift() -> None:
@@ -269,3 +277,207 @@ def test_estimate_offset_scores_all_offsets_on_one_point_set() -> None:
     assert est["f_peak"] is not None
     assert (est["dc"], est["dr"]) == (0, 0)
     assert est["margin"] < 0.05
+
+
+def test_estimate_offset_survives_a_half_emptied_by_the_intersection() -> None:
+    """review round-5 P1: striped NoData can empty out the west half at the
+    candidate intersection while the pre-checks still passed. The probe must
+    report "not estimated" instead of crashing the whole extraction."""
+    module = load_module()
+    rng = np.random.default_rng(31)
+    h, w = 320, 320
+    patch = 16
+    codes = rng.integers(1, 4, size=(h // patch, w // patch))
+    labels = np.kron(codes, np.ones((patch, patch), dtype=int))
+    features = np.stack(
+        [labels.astype(np.float32) * (k + 1) + rng.normal(0, 0.02, (h, w)) for k in range(3)]
+    )
+    # 10-column NoData stripes every 25 cells over the WEST half only: the
+    # candidate grid has step 10, so a stripe as wide as the step catches at
+    # least one candidate of every west point, and the intersection empties
+    # the west half; the east half stays clean.
+    feature_invalid = np.zeros((h, w), dtype=bool)
+    for c in range(0, w // 2, 25):
+        feature_invalid[:, c : c + 10] = True
+    fit, eval_ = nearest_centroid()
+
+    est = module.estimate_offset(
+        features,
+        labels,
+        np.ones((h, w), dtype=bool),
+        fit,
+        eval_,
+        feature_invalid=feature_invalid,
+        stride=8,
+        min_points=200,
+    )
+    assert est["f_peak"] is None
+    assert est["margin"] == 0.0
+
+
+def test_estimate_offset_survives_a_single_class_train_half() -> None:
+    module = load_module()
+    rng = np.random.default_rng(17)
+    h, w = 320, 320
+    patch = 16
+    codes = rng.integers(1, 4, size=(h // patch, w // patch))
+    labels = np.kron(codes, np.ones((patch, patch), dtype=int))
+    labels[:, : w // 2] = 1  # the west half trains on a single class
+    features = np.stack(
+        [labels.astype(np.float32) * (k + 1) + rng.normal(0, 0.02, (h, w)) for k in range(3)]
+    )
+    fit, eval_ = nearest_centroid()
+
+    est = module.estimate_offset(
+        features, labels, np.ones((h, w), dtype=bool), fit, eval_, stride=8, min_points=200
+    )
+    assert est["f_peak"] is None
+
+
+def _fake_finished_scene(module, root, *, split="train"):
+    """Build a minimal finished scene for _resume_state tests."""
+    import hashlib as _hashlib
+
+    scene = "SCENE_A"
+    scene_dir = root / "out" / scene
+    scene_dir.mkdir(parents=True)
+    products = ("aef10.tif", "label10.tif", "coverage.tif", "chips.npz")
+    sizes, hashes = {}, {}
+    for p in products:
+        data = f"payload-{p}".encode() * 10
+        (scene_dir / p).write_bytes(data)
+        sizes[p] = len(data)
+        hashes[p] = _hashlib.sha256(data).hexdigest()
+    fbp = root / "fbp"
+    (fbp / "Annotation__index").mkdir(parents=True)
+    (fbp / "Coordinate_files").mkdir(parents=True)
+    label = fbp / "Annotation__index" / f"{scene}_24label.png"
+    label.write_bytes(b"label-bytes")
+    rpb = fbp / "Coordinate_files" / f"{scene}.rpb"
+    rpb.write_bytes(b"rpb-bytes")
+    tiles = root / "tiles"
+    tiles.mkdir()
+    (tiles / "48N_a.tif").write_bytes(b"tile-a")
+    dem = root / "dem"
+    dem.mkdir()
+    (dem / "N24_DEM.tif").write_bytes(b"dem-a")
+    row = {
+        "sample_id": scene,
+        "split": split,
+        "checksum": "img-sha",
+        "label_path": f"Annotation__index/{scene}_24label.png",
+    }
+    summary = {
+        "split": split,
+        "aef_year": 2017,
+        "extract_version": module.EXTRACT_VERSION,
+        "extract_params_sha": _hashlib.sha256(
+            (Path(__file__).resolve().parents[1] / "scripts" / "t8_aef_extract.py").read_bytes()
+        ).hexdigest()[:16],
+        "disk_bytes": sum(sizes.values()),
+        "products_bytes": sizes,
+        "products_sha256": hashes,
+        "inputs": {
+            "image_checksum": "img-sha",
+            "label_sha256": _hashlib.sha256(b"label-bytes").hexdigest(),
+            "rpb_sha256": _hashlib.sha256(b"rpb-bytes").hexdigest(),
+            "tiles_dir": str(tiles.resolve()),
+            "dem_dir": str(dem.resolve()),
+            "source_tiles": ["48N_a.tif"],
+            "source_tile_bytes": {"48N_a.tif": 6},
+            "dem_tiles": ["N24_DEM.tif"],
+            "dem_tile_bytes": {"N24_DEM.tif": 5},
+        },
+    }
+    (scene_dir / "summary.json").write_text(
+        __import__("json").dumps(summary, indent=1), encoding="utf-8"
+    )
+    return scene_dir, row, fbp, tiles, dem, summary
+
+
+def test_resume_state_accepts_a_fresh_scene(tmp_path) -> None:
+    module = load_module()
+    scene_dir, row, fbp, tiles, dem, _ = _fake_finished_scene(module, tmp_path)
+    fresh, why = module._resume_state(
+        scene_dir / "summary.json",
+        scene_dir,
+        row,
+        year=2017,
+        script_sha=module._sha(Path(module.__file__))[:16],
+        fbp_root=fbp,
+        tiles_dir=tiles,
+        dem_dir=dem,
+    )
+    assert fresh, why
+
+
+def test_resume_state_rejects_a_same_length_swap(tmp_path) -> None:
+    module = load_module()
+    scene_dir, row, fbp, tiles, dem, _ = _fake_finished_scene(module, tmp_path)
+    # same length, different content -> the size check alone would pass
+    (scene_dir / "chips.npz").write_bytes("payload-chips.npz"[::-1].encode() * 10)
+    fresh, why = module._resume_state(
+        scene_dir / "summary.json",
+        scene_dir,
+        row,
+        year=2017,
+        script_sha=module._sha(Path(module.__file__))[:16],
+        fbp_root=fbp,
+        tiles_dir=tiles,
+        dem_dir=dem,
+    )
+    assert not fresh and "content mismatch" in why
+
+
+def test_resume_state_rejects_a_truncated_summary(tmp_path) -> None:
+    module = load_module()
+    scene_dir, row, fbp, tiles, dem, _ = _fake_finished_scene(module, tmp_path)
+    raw = (scene_dir / "summary.json").read_text(encoding="utf-8")
+    (scene_dir / "summary.json").write_text(raw[: len(raw) // 2], encoding="utf-8")
+    fresh, why = module._resume_state(
+        scene_dir / "summary.json",
+        scene_dir,
+        row,
+        year=2017,
+        script_sha=module._sha(Path(module.__file__))[:16],
+        fbp_root=fbp,
+        tiles_dir=tiles,
+        dem_dir=dem,
+    )
+    assert not fresh and "unreadable" in why
+
+
+def test_resume_state_rejects_swapped_source_dirs(tmp_path) -> None:
+    module = load_module()
+    scene_dir, row, fbp, tiles, dem, _ = _fake_finished_scene(module, tmp_path)
+    other_dem = tmp_path / "dem2"
+    other_dem.mkdir()
+    (other_dem / "N24_DEM.tif").write_bytes(b"dem-a")
+    fresh, why = module._resume_state(
+        scene_dir / "summary.json",
+        scene_dir,
+        row,
+        year=2017,
+        script_sha=module._sha(Path(module.__file__))[:16],
+        fbp_root=fbp,
+        tiles_dir=tiles,
+        dem_dir=other_dem,
+    )
+    assert not fresh and "dem directory changed" in why
+
+
+def test_resume_state_rejects_a_changed_label(tmp_path) -> None:
+    module = load_module()
+    scene_dir, row, fbp, tiles, dem, _ = _fake_finished_scene(module, tmp_path)
+    (fbp / "Annotation__index" / "SCENE_A_24label.png").write_bytes(b"label-bytes-v2")
+    fresh, why = module._resume_state(
+        scene_dir / "summary.json",
+        scene_dir,
+        row,
+        year=2017,
+        script_sha=module._sha(Path(module.__file__))[:16],
+        fbp_root=fbp,
+        tiles_dir=tiles,
+        dem_dir=dem,
+    )
+    assert not fresh and "label changed" in why
