@@ -759,3 +759,35 @@ def test_resume_state_treats_a_null_probe_dem_list_as_stale(tmp_path) -> None:
     )
     assert not fresh
     assert "summary malformed" in why
+
+
+def test_resume_state_marks_an_empty_grid_origin_stale(tmp_path) -> None:
+    """review 2026-12-08 P3: ``grid.origin: []`` passed the old default and then
+    raised IndexError, which _resume_state does not catch, aborting --all."""
+    module = load_module()
+    import json
+
+    scene_dir, row, fbp, tiles, dem, summary = _fake_finished_scene(module, tmp_path)
+    summary["grid"]["origin"] = []
+    (scene_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    fresh, why = module._resume_state(
+        scene_dir / "summary.json",
+        scene_dir,
+        row,
+        year=2017,
+        script_sha=module._extract_fingerprint(),
+        fbp_root=fbp,
+        tiles_dir=tiles,
+        dem_dir=dem,
+    )
+    assert not fresh
+    assert "origin is incomplete" in why
+
+
+def test_rollup_disk_bytes_tolerates_summaries_without_the_field() -> None:
+    """review 2026-12-08 P3: old summaries without ``disk_bytes`` used to raise
+    KeyError in the --all rollup."""
+    module = load_module()
+    assert module._recorded_disk_bytes({}) == 0
+    assert module._recorded_disk_bytes({"disk_bytes": 123}) == 123

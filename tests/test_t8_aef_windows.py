@@ -1,0 +1,191 @@
+"""Regression tests for the T8 AEF window convention and chip cache (2026-12-08 review).
+
+``chips.npz`` stores ``[row0, col0, row1, col1]``; rasterio wants
+``(col_off, row_off, width, height)``. The first formal R run read the corners as
+x/y/w/h, which transposed the axes, and the old tests only used origin-anchored
+constant blocks so they could not see it. These tests use non-origin windows and
+position-encoding codes, and they pin the cache sidecar to its R1 sources.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("rasterio")
+
+from rs_backbone_eval.gf2_chips import (  # noqa: E402
+    AEF_CHIP_CACHE,
+    AEF_CHIP_CACHE_SIDECAR,
+    AEF_CHIP_CACHE_VERSION,
+    AEF_WINDOW_CONVENTION,
+    aef_window_bounds,
+)
+
+CACHE_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "t8_aef_chip_cache.py"
+BANDS = 64
+GRID = 10  # codes are row*GRID+col, i.e. 0..99, so every pixel is distinguishable
+
+
+def load_cache_module():
+    spec = importlib.util.spec_from_file_location("t8_aef_chip_cache", CACHE_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def position_codes(rows: int = GRID, cols: int = GRID) -> np.ndarray:
+    flat = np.arange(rows)[:, None] * cols + np.arange(cols)[None, :]
+    return np.repeat(flat[None, :, :].astype(np.int8), BANDS, axis=0)
+
+
+def make_scene(directory: Path, window: tuple[int, int, int, int]) -> dict:
+    import rasterio
+
+    directory.mkdir(parents=True, exist_ok=True)
+    with rasterio.open(
+        directory / "image.tif", "w", driver="GTiff", width=224, height=224,
+        count=4, dtype="uint8",
+    ) as dst:  # fmt: skip
+        dst.write(np.full((4, 224, 224), 5, dtype=np.uint8))
+    with rasterio.open(
+        directory / "label.tif", "w", driver="GTiff", width=224, height=224,
+        count=1, dtype="uint8",
+    ) as dst:  # fmt: skip
+        dst.write(np.ones((1, 224, 224), dtype=np.uint8))
+    with rasterio.open(
+        directory / "aef10.tif", "w", driver="GTiff", width=GRID, height=GRID,
+        count=BANDS, dtype="int8",
+    ) as dst:  # fmt: skip
+        dst.write(position_codes())
+    np.savez(
+        directory / "chips.npz",
+        origins=np.array([[0, 0]], dtype=np.int32),
+        windows_raw=np.array([window], dtype=np.int32),
+    )
+    (directory / "summary.json").write_text(json.dumps({"aef_year": 2017}), encoding="utf-8")
+    return {
+        "sample_id": directory.name,
+        "image_paths": [f"{directory.name}/image.tif"],
+        "label_path": f"{directory.name}/label.tif",
+        "group_id": f"g-{directory.name}",
+    }
+
+
+def test_window_bounds_transpose_corners_to_rasterio_order():
+    # row0=2, col0=5, row1=6, col1=8 -> col_off=5, row_off=2, width=3, height=4
+    assert aef_window_bounds([2, 5, 6, 8]) == (5, 2, 3, 4)
+
+
+def test_chip_cache_matches_a_direct_read_of_a_non_origin_window(tmp_path):
+    import rasterio
+    from rasterio.windows import Window
+
+    module = load_cache_module()
+    scene = tmp_path / "SCENE"
+    make_scene(scene, (2, 5, 6, 8))
+
+    action = module.build_scene(scene, force=True)
+    assert action[2] == "written"
+
+    cache = np.load(scene / AEF_CHIP_CACHE)
+    codes = position_codes()
+    expected = codes[:, 2:6, 5:8]
+    yi = (np.arange(16) * expected.shape[1] // 16).clip(0, expected.shape[1] - 1)
+    xi = (np.arange(16) * expected.shape[2] // 16).clip(0, expected.shape[2] - 1)
+    assert np.array_equal(cache[0], expected[:, yi[:, None], xi[None, :]])
+
+    # The pre-fix reading (x/y/w/h) would have read a different block.
+    with rasterio.open(scene / "aef10.tif") as source:
+        wrong = source.read(window=Window(2, 5, 6, 8))
+    assert wrong.shape != expected.shape or not np.array_equal(wrong, expected)
+
+
+def test_chip_reader_uses_the_same_window_convention(tmp_path):
+    pytest.importorskip("torch")
+    from lim_worker.t8 import AEF_DIM, AEF_SIZE, T8AefChips
+
+    scene = tmp_path / "SCENE"
+    rows = [make_scene(scene, (2, 5, 6, 8))]
+    dataset = T8AefChips(tmp_path, rows, sizes=[(224, 224)], aef_root=tmp_path, mode="real")
+    dataset.set_chips(dataset.full_grid())
+    item = dataset[0]["aef"]
+    assert item.shape == (AEF_DIM, AEF_SIZE, AEF_SIZE)
+    codes = position_codes()
+    expected = codes[:, 2:6, 5:8]
+    yi = (np.arange(16) * expected.shape[1] // 16).clip(0, expected.shape[1] - 1)
+    xi = (np.arange(16) * expected.shape[2] // 16).clip(0, expected.shape[2] - 1)
+    assert np.array_equal(item, expected[:, yi[:, None], xi[None, :]])
+
+
+def test_builder_skips_only_a_cache_pinned_to_the_current_sources(tmp_path):
+    module = load_cache_module()
+    scene = tmp_path / "SCENE"
+    make_scene(scene, (2, 5, 6, 8))
+
+    assert module.build_scene(scene, force=False)[2] == "written"
+    assert module.build_scene(scene, force=False)[2] == "cached"
+
+    # A cache with the right shape but no pin to the sources is stale by definition.
+    sidecar = json.loads((scene / AEF_CHIP_CACHE_SIDECAR).read_text(encoding="utf-8"))
+    assert sidecar["convention"] == AEF_WINDOW_CONVENTION
+    assert sidecar["cache_version"] == AEF_CHIP_CACHE_VERSION
+    assert (
+        sidecar["source"]["chips"]["sha256"]
+        == hashlib.sha256((scene / "chips.npz").read_bytes()).hexdigest()
+    )
+
+    (scene / AEF_CHIP_CACHE_SIDECAR).unlink()
+    np.save(
+        scene / AEF_CHIP_CACHE,
+        np.full((1, BANDS, 16, 16), 99, dtype=np.int8),
+    )
+    assert module.build_scene(scene, force=False)[2] == "written"
+
+
+def test_worker_ignores_a_cache_with_a_stale_convention(tmp_path):
+    pytest.importorskip("torch")
+    from lim_worker.t8 import T8AefChips
+
+    module = load_cache_module()
+    scene = tmp_path / "SCENE"
+    rows = [make_scene(scene, (2, 5, 6, 8))]
+    assert module.build_scene(scene, force=True)[2] == "written"
+
+    # Rebuild the sidecar as the old builder wrote it: shape only, no convention.
+    sidecar_path = scene / AEF_CHIP_CACHE_SIDECAR
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    sidecar.pop("convention")
+    sidecar.pop("cache_version")
+    sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+    np.save(scene / AEF_CHIP_CACHE, np.full((1, BANDS, 16, 16), 99, dtype=np.int8))
+
+    dataset = T8AefChips(tmp_path, rows, sizes=[(224, 224)], aef_root=tmp_path, mode="real")
+    dataset.set_chips(dataset.full_grid())
+    assert int(dataset[0]["aef"].max()) != 99
+
+
+def test_reader_refuses_a_directory_whose_year_does_not_match_the_protocol(tmp_path):
+    pytest.importorskip("torch")
+    from lim_worker.t8 import T8AefChips
+
+    rows = [make_scene(tmp_path / "SCENE", (2, 5, 6, 8))]
+
+    ok = T8AefChips(
+        tmp_path, rows, sizes=[(224, 224)], aef_root=tmp_path, mode="real", aef_year=2017
+    )
+    ok.set_chips(ok.full_grid())
+    assert int(ok[0]["aef"].max()) > 0
+
+    wrong = T8AefChips(
+        tmp_path, rows, sizes=[(224, 224)], aef_root=tmp_path, mode="real", aef_year=2018
+    )
+    wrong.set_chips(wrong.full_grid())
+    with pytest.raises(ValueError, match="aef_year|protocol declares"):
+        wrong[0]

@@ -32,12 +32,17 @@ from rs_backbone_eval.data.manifest import manifest_sha256
 from rs_backbone_eval.evaluation import to_metric_records
 from rs_backbone_eval.evaluation.confusion import ConfusionMatrix
 from rs_backbone_eval.gf2_chips import (
+    AEF_CHIP_CACHE,
+    AEF_CHIP_CACHE_SIDECAR,
+    AEF_CHIP_CACHE_VERSION,
+    AEF_WINDOW_CONVENTION,
     IGNORE_INDEX,
     TRAIN_CHIPS_PER_SCENE,
     VALIDATION_CHIPS_PER_SCENE,
     VALIDATION_DRAW_SEED,
     Chip,
     Gf2Chips,
+    aef_window_bounds,
     channel_statistics,
     epoch_seed,
     load_split,
@@ -75,6 +80,7 @@ T8_EVALUATE_PROTOCOLS = frozenset(
 # to this fixed grid so chips from different scenes batch together; the
 # injector then interpolates it to the stride-16/32 feature maps.
 AEF_SIZE = 16
+AEF_FILL = -128
 # Column order of the BLUE, GREEN, RED, NIR_BROAD release bands fed to the RGB-trained stem.
 RGBN_ORDER = (2, 1, 0, 3)
 
@@ -106,7 +112,7 @@ def _resize_codes(codes: np.ndarray, size: int = AEF_SIZE) -> np.ndarray:
     """
     h, w = codes.shape[-2:]
     if h == 0 or w == 0:
-        return np.full((AEF_DIM, size, size), -128, dtype=np.int8)
+        return np.full((AEF_DIM, size, size), AEF_FILL, dtype=np.int8)
     if (h, w) == (size, size):
         return codes
     yi = (np.arange(size) * h // size).clip(0, h - 1)
@@ -114,13 +120,67 @@ def _resize_codes(codes: np.ndarray, size: int = AEF_SIZE) -> np.ndarray:
     return codes[:, yi[:, None], xi[None, :]]
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def open_chip_cache(
+    directory: Path, chips_path: Path, aef_path: Path, count: int
+) -> np.ndarray | None:
+    """Memory-map ``aef_chips.npy`` only when its sidecar pins this scene's sources.
+
+    The review of 2026-12-08 found that a shape-only check happily read a cache
+    built from the wrong window convention. The sidecar must therefore record
+    the convention, the array layout, the ``chips.npz`` content hash (cheap,
+    ~20 KB) and the ``aef10.tif`` size/mtime plus its full sha256. Hashing every
+    ~400 MB scene inside each DataLoader worker would dominate an epoch, so the
+    worker compares the cheap fields and the builder writes the full hash for
+    audits; ``scripts/t8_aef_chip_cache.py --verify`` re-hashes end to end.
+    """
+    cache_path = directory / AEF_CHIP_CACHE
+    sidecar_path = directory / AEF_CHIP_CACHE_SIDECAR
+    if not cache_path.is_file() or not sidecar_path.is_file():
+        return None
+    try:
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if sidecar.get("cache_version") != AEF_CHIP_CACHE_VERSION:
+        return None
+    if sidecar.get("convention") != AEF_WINDOW_CONVENTION:
+        return None
+    shape = sidecar.get("shape")
+    if shape != [count, AEF_DIM, AEF_SIZE, AEF_SIZE]:
+        return None
+    sources = sidecar.get("source") or {}
+    chips_meta = sources.get("chips") or {}
+    aef_meta = sources.get("aef10") or {}
+    try:
+        if chips_meta.get("sha256") != _sha256_file(chips_path):
+            return None
+        stat = aef_path.stat()
+    except OSError:
+        return None
+    if aef_meta.get("bytes") != stat.st_size or aef_meta.get("mtime_ns") != stat.st_mtime_ns:
+        return None
+    loaded = np.load(cache_path, mmap_mode="r")
+    if loaded.shape != (count, AEF_DIM, AEF_SIZE, AEF_SIZE):
+        return None
+    return loaded
+
+
 class T8AefChips(Gf2Chips):
     """Gf2Chips plus the R1 AEF window for each chip.
 
     ``chips.npz`` (written by ``scripts/t8_aef_extract.py``) stores the chip
-    origins on the raw image and ``windows_raw``: the matching ``[col,row,w,h]``
-    on the 10 m AEF grid. Windows are read lazily and resized to ``AEF_SIZE``
-    so chips from scenes with slightly different extents batch together.
+    origins on the raw image and ``windows_raw``: the matching corner window
+    ``[row0, col0, row1, col1]`` on the 10 m AEF grid. Windows are read lazily
+    and resized to ``AEF_SIZE`` so chips from scenes with slightly different
+    extents batch together.
 
     ``mode``:
     * ``real``    - the scene's own AEF window;
@@ -136,6 +196,7 @@ class T8AefChips(Gf2Chips):
         *,
         aef_root: Path,
         mode: str = "real",
+        aef_year: int | None = None,
         **kwargs,
     ) -> None:
         super().__init__(root, rows, **kwargs)
@@ -143,6 +204,10 @@ class T8AefChips(Gf2Chips):
             raise ValueError(f"unknown AEF mode {mode!r}")
         self.aef_root = Path(aef_root)
         self.mode = mode
+        # The protocol declares aef_year 2017; the directory comes from an env var,
+        # so every scene summary must confirm the year before its windows are used
+        # (review 2026-12-08 P2).
+        self.aef_year = aef_year
         self._aef_cache: dict[
             int, tuple[dict[tuple[int, int], int], np.ndarray, Path, np.ndarray | None]
         ] = {}
@@ -154,19 +219,29 @@ class T8AefChips(Gf2Chips):
         if scene not in self._aef_cache:
             row = self.rows[scene]
             directory = self.aef_root / row["sample_id"]
-            with np.load(directory / "chips.npz") as payload:
+            chips_path = directory / "chips.npz"
+            with np.load(chips_path) as payload:
                 origins = payload["origins"].astype(np.int64)
                 windows = payload["windows_raw"].astype(np.int64)
             index = {(int(col), int(row_)): i for i, (col, row_) in enumerate(origins)}
             aef_path = directory / "aef10.tif"
             if not aef_path.is_file():
                 raise FileNotFoundError(f"{row['sample_id']}: missing {aef_path}")
-            cache = None
-            cache_path = directory / "aef_chips.npy"
-            if cache_path.is_file():
-                loaded = np.load(cache_path, mmap_mode="r")
-                if loaded.shape == (len(windows), AEF_DIM, AEF_SIZE, AEF_SIZE):
-                    cache = loaded
+            if self.aef_year is not None:
+                summary_path = directory / "summary.json"
+                try:
+                    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise ValueError(
+                        f"{row['sample_id']}: cannot confirm aef_year ({exc})"
+                    ) from exc
+                recorded = summary.get("aef_year")
+                if recorded is None or int(recorded) != int(self.aef_year):
+                    raise ValueError(
+                        f"{row['sample_id']}: extraction is {recorded!r}, protocol declares "
+                        f"{self.aef_year}"
+                    )
+            cache = open_chip_cache(directory, chips_path, aef_path, len(windows))
             self._aef_cache[scene] = (index, windows, aef_path, cache)
         return self._aef_cache[scene]
 
@@ -180,15 +255,15 @@ class T8AefChips(Gf2Chips):
         return self._aef_handles[scene]
 
     def _read_window(self, scene: int, index: int, windows: np.ndarray) -> np.ndarray:
-        x, y, w, h = (int(v) for v in windows[index])
-        if w <= 0 or h <= 0:
-            return np.full((AEF_DIM, AEF_SIZE, AEF_SIZE), -128, dtype=np.int8)
+        col_off, row_off, width, height = aef_window_bounds(windows[index])
+        if width <= 0 or height <= 0:
+            return np.full((AEF_DIM, AEF_SIZE, AEF_SIZE), AEF_FILL, dtype=np.int8)
         from rasterio.windows import Window
 
         source = self._aef_handle(scene)
         if source.count != AEF_DIM:
             raise ValueError(f"{source.name}: expected {AEF_DIM} AEF bands, got {source.count}")
-        codes = source.read(window=Window(x, y, w, h))
+        codes = source.read(window=Window(col_off, row_off, width, height))
         return _resize_codes(codes.astype(np.int8, copy=False))
 
     def _window(
@@ -236,6 +311,7 @@ def chips_for(
     limit: int = 0,
     aef_root: Path | None = None,
     aef_mode: str = "real",
+    aef_year: int | None = None,
 ) -> Gf2Chips:
     """Chip dataset for one split. ``limit`` caps the scene count for smoke runs."""
     rows = load_split(manifest, split)
@@ -243,7 +319,9 @@ def chips_for(
         rows = rows[:limit]
     if aef_root is None:
         return Gf2Chips(scene_root, rows, bands=4)
-    return T8AefChips(scene_root, rows, bands=4, aef_root=aef_root, mode=aef_mode)
+    return T8AefChips(
+        scene_root, rows, bands=4, aef_root=aef_root, mode=aef_mode, aef_year=aef_year
+    )
 
 
 def normalise(image: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torch.Tensor:
@@ -384,6 +462,7 @@ def train_t8(
     arm: str = "B0",
     aef_root: Path | None = None,
     aef_mode: str = "real",
+    aef_year: int | None = None,
     on_epoch=None,
 ) -> dict:
     """Train the four-band LIM encoder and UPerNet head on T8.
@@ -412,6 +491,7 @@ def train_t8(
         limit=limit_scenes,
         aef_root=aef_root if use_aef else None,
         aef_mode=aef_mode,
+        aef_year=aef_year if use_aef else None,
     )
     val_ds = chips_for(
         manifest,
@@ -420,6 +500,7 @@ def train_t8(
         limit=limit_scenes,
         aef_root=aef_root if use_aef else None,
         aef_mode=aef_mode,
+        aef_year=aef_year if use_aef else None,
     )
     val_ds.set_chips(val_ds.draw(VALIDATION_CHIPS_PER_SCENE, VALIDATION_DRAW_SEED))
     # Statistics from one fixed draw of training chips, in release band order.
@@ -541,12 +622,14 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
     arm = spec["arm"]
     aef_mode = spec.get("aef", "real")
     aef_root = None
+    aef_year = None
     if arm == "R":
         aef_root = Path(
             os.environ.get("RS_EVAL_T8_AEF_ROOT", "/home/yzhong/rs-eval-cache/t8-aef2017/extract")
         ).resolve()
         if not aef_root.is_dir():
             raise FileNotFoundError(f"T8 AEF extraction root not found: {aef_root}")
+        aef_year = protocol.aef_year or 2017
     started = time.time()
     summary = train_t8(
         Path(request.manifest_path),
@@ -567,6 +650,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         arm=arm,
         aef_root=aef_root,
         aef_mode=aef_mode,
+        aef_year=aef_year,
         on_epoch=lambda epoch, miou: writer.add_curve("mean_iou", "validation", epoch, miou),
     )
     best_path = writer.run_dir / "t8" / "best.pt"
@@ -678,12 +762,14 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     std = torch.tensor(state["std"], device=device).view(1, 4, 1, 1)
     scene_root = Path(os.environ.get("RS_EVAL_FBP_ROOT", "/geodata/Five-Billion-Pixels")).resolve()
     aef_root = None
+    aef_year = None
     if arm == "R":
         aef_root = Path(
             os.environ.get("RS_EVAL_T8_AEF_ROOT", "/home/yzhong/rs-eval-cache/t8-aef2017/extract")
         ).resolve()
         if not aef_root.is_dir():
             raise FileNotFoundError(f"T8 AEF extraction root not found: {aef_root}")
+        aef_year = protocol.aef_year or 2017
     test_ds = chips_for(
         Path(request.manifest_path),
         "test",
@@ -691,6 +777,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         limit=_int_env("LIM_WORKER_LIMIT_SCENES", 0),
         aef_root=aef_root,
         aef_mode=aef_mode,
+        aef_year=aef_year,
     )
     # The whole test split, every scene covered by its full chip grid, each chip scored once.
     test_ds.set_chips(test_ds.full_grid())

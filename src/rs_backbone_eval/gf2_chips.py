@@ -31,6 +31,27 @@ VALIDATION_CHIPS_PER_SCENE = 64
 VALIDATION_DRAW_SEED = 20261026
 IGNORE_INDEX = -1
 
+# ``chips.npz`` stores each AEF window as a half-open corner window in rasterio
+# order, ``[row0, col0, row1, col1]``. ``rasterio.windows.Window`` takes
+# ``(col_off, row_off, width, height)``, so every reader must convert. Reading the
+# stored values as x/y/w/h transposes the axes and reads the wrong ground area
+# (review 2026-12-08 P1); the convention is pinned here so the worker, the cache
+# builder and their sidecars cannot drift apart again.
+AEF_WINDOW_CONVENTION = "row0,col0,row1,col1"
+
+# Precomputed per-chip AEF windows (scripts/t8_aef_chip_cache.py). The sidecar
+# pins the convention and both R1 sources; the constants live here so the
+# builder and the training reader cannot drift apart.
+AEF_CHIP_CACHE = "aef_chips.npy"
+AEF_CHIP_CACHE_SIDECAR = "aef_chips.json"
+AEF_CHIP_CACHE_VERSION = 2
+
+
+def aef_window_bounds(window) -> tuple[int, int, int, int]:
+    """Convert a stored AEF corner window to ``(col_off, row_off, width, height)``."""
+    row0, col0, row1, col1 = (int(v) for v in window)
+    return col0, row0, col1 - col0, row1 - row0
+
 
 @dataclass(frozen=True)
 class Chip:

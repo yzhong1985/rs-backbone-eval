@@ -7,14 +7,26 @@ formal R run spend 15 min/epoch. This script writes one compact
 from ``chips.npz``'s ``windows_raw``. The worker memory-maps it, so a chip is
 one array index instead of a raster open.
 
+``windows_raw`` stores half-open corner windows ``[row0, col0, row1, col1]``;
+rasterio takes ``(col_off, row_off, width, height)``. The conversion lives in
+``rs_backbone_eval.gf2_chips.aef_window_bounds`` and is shared with the worker
+(review 2026-12-08 P1: reading the corners as x/y/w/h transposed the axes).
+
+The sidecar pins the convention, the array layout and both R1 sources
+(``chips.npz`` sha256; ``aef10.tif`` size, mtime and sha256) so a cache built
+from other windows is never reused silently (review 2026-12-08 P2).
+
 Usage:
     uv run --with rasterio python scripts/t8_aef_chip_cache.py \
         --extract-root ~/rs-eval-cache/t8-aef2017/extract --workers 8
+    uv run --with rasterio python scripts/t8_aef_chip_cache.py \
+        --extract-root ~/rs-eval-cache/t8-aef2017/extract --verify --samples 16
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from concurrent.futures import ProcessPoolExecutor
@@ -22,16 +34,22 @@ from pathlib import Path
 
 import numpy as np
 
-AEF_DIM = 64
+from rs_backbone_eval.gf2_chips import (
+    AEF_CHIP_CACHE,
+    AEF_CHIP_CACHE_SIDECAR,
+    AEF_CHIP_CACHE_VERSION,
+    AEF_WINDOW_CONVENTION,
+    aef_window_bounds,
+)
+
 AEF_SIZE = 16
-CACHE = "aef_chips.npy"
-SIDECAR = "aef_chips.json"
+AEF_FILL = -128
 
 
 def _resize(codes: np.ndarray) -> np.ndarray:
     h, w = codes.shape[-2:]
     if h == 0 or w == 0:
-        return np.full((AEF_DIM, AEF_SIZE, AEF_SIZE), -128, dtype=np.int8)
+        return np.full((codes.shape[0], AEF_SIZE, AEF_SIZE), AEF_FILL, dtype=np.int8)
     if (h, w) == (AEF_SIZE, AEF_SIZE):
         return codes.astype(np.int8, copy=False)
     yi = (np.arange(AEF_SIZE) * h // AEF_SIZE).clip(0, h - 1)
@@ -39,54 +57,141 @@ def _resize(codes: np.ndarray) -> np.ndarray:
     return codes[:, yi[:, None], xi[None, :]].astype(np.int8, copy=False)
 
 
-def build_scene(scene_dir: Path, force: bool) -> tuple[str, int, bool]:
-    """Return (scene, chips, written); existing valid caches are skipped."""
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _source_meta(chips_path: Path, aef_path: Path) -> dict:
+    stat = aef_path.stat()
+    return {
+        "chips": {"name": chips_path.name, "sha256": _sha256(chips_path)},
+        "aef10": {
+            "name": aef_path.name,
+            "bytes": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+            "sha256": _sha256(aef_path),
+        },
+    }
+
+
+def _cache_is_current(scene_dir: Path, chips_path: Path, aef_path: Path, count: int) -> bool:
+    """Cheap freshness check: convention, layout, chips hash, aef size/mtime."""
+    cache_path = scene_dir / AEF_CHIP_CACHE
+    sidecar_path = scene_dir / AEF_CHIP_CACHE_SIDECAR
+    if not cache_path.is_file() or not sidecar_path.is_file():
+        return False
+    try:
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if sidecar.get("cache_version") != AEF_CHIP_CACHE_VERSION:
+        return False
+    if sidecar.get("convention") != AEF_WINDOW_CONVENTION:
+        return False
+    if sidecar.get("shape") != [count, sidecar.get("aef_dim", 0), AEF_SIZE, AEF_SIZE]:
+        return False
+    source = sidecar.get("source") or {}
+    stat = aef_path.stat()
+    if (source.get("chips") or {}).get("sha256") != _sha256(chips_path):
+        return False
+    aef_meta = source.get("aef10") or {}
+    if aef_meta.get("bytes") != stat.st_size or aef_meta.get("mtime_ns") != stat.st_mtime_ns:
+        return False
+    try:
+        existing = np.load(cache_path, mmap_mode="r")
+    except (OSError, ValueError):
+        return False
+    return existing.shape == (count, int(sidecar["aef_dim"]), AEF_SIZE, AEF_SIZE)
+
+
+def build_scene(scene_dir: Path, force: bool) -> tuple[str, int, str]:
+    """Return (scene, chips, action) where action is written/cached/verified/failed."""
     import rasterio
     from rasterio.windows import Window
 
     chips_path = scene_dir / "chips.npz"
     aef_path = scene_dir / "aef10.tif"
     if not chips_path.is_file() or not aef_path.is_file():
-        return scene_dir.name, 0, False
+        return scene_dir.name, 0, "missing"
     with np.load(chips_path) as payload:
         windows = payload["windows_raw"].astype(np.int64)
-    cache_path = scene_dir / CACHE
-    if cache_path.is_file() and not force:
-        try:
-            existing = np.load(cache_path, mmap_mode="r")
-            if existing.shape == (len(windows), AEF_DIM, AEF_SIZE, AEF_SIZE):
-                return scene_dir.name, len(windows), False
-        except (OSError, ValueError):
-            pass
+    cache_path = scene_dir / AEF_CHIP_CACHE
+    if (
+        cache_path.is_file()
+        and not force
+        and _cache_is_current(scene_dir, chips_path, aef_path, len(windows))
+    ):
+        return scene_dir.name, len(windows), "cached"
 
-    out = np.full((len(windows), AEF_DIM, AEF_SIZE, AEF_SIZE), -128, dtype=np.int8)
     with rasterio.open(aef_path) as source:
-        if source.count != AEF_DIM:
-            raise ValueError(f"{aef_path}: expected {AEF_DIM} bands, got {source.count}")
-        for index, (x, y, w, h) in enumerate(windows):
-            if w <= 0 or h <= 0:
+        bands = source.count
+        out = np.full((len(windows), bands, AEF_SIZE, AEF_SIZE), AEF_FILL, dtype=np.int8)
+        for index, window in enumerate(windows):
+            col_off, row_off, width, height = aef_window_bounds(window)
+            if width <= 0 or height <= 0:
                 continue
-            out[index] = _resize(source.read(window=Window(int(x), int(y), int(w), int(h))))
+            codes = source.read(window=Window(col_off, row_off, width, height))
+            out[index] = _resize(codes)
+        crs = None if source.crs is None else str(source.crs)
 
-    tmp = scene_dir / (CACHE + ".tmp")
+    tmp = scene_dir / (AEF_CHIP_CACHE + ".tmp.npy")
     np.save(tmp, out, allow_pickle=False)
     os.replace(tmp, cache_path)
-    sidecar = scene_dir / SIDECAR
+
+    sidecar = scene_dir / AEF_CHIP_CACHE_SIDECAR
     sidecar.write_text(
         json.dumps(
             {
+                "cache_version": AEF_CHIP_CACHE_VERSION,
+                "convention": AEF_WINDOW_CONVENTION,
                 "shape": list(out.shape),
                 "dtype": str(out.dtype),
+                "aef_dim": int(bands),
                 "aef_size": AEF_SIZE,
-                "source_aef10": aef_path.name,
-                "source_chips": chips_path.name,
+                "crs": crs,
+                "source": _source_meta(chips_path, aef_path),
             },
             indent=1,
         )
         + "\n",
         encoding="utf-8",
     )
-    return scene_dir.name, len(windows), True
+    return scene_dir.name, len(windows), "written"
+
+
+def verify_scene(scene_dir: Path, samples: int, seed: int = 20261208) -> tuple[str, int, int]:
+    """Compare sampled cache rows against a direct read of ``aef10.tif``."""
+    import rasterio
+    from rasterio.windows import Window
+
+    cache_path = scene_dir / AEF_CHIP_CACHE
+    chips_path = scene_dir / "chips.npz"
+    aef_path = scene_dir / "aef10.tif"
+    if not cache_path.is_file() or not chips_path.is_file() or not aef_path.is_file():
+        return scene_dir.name, 0, 0
+    with np.load(chips_path) as payload:
+        windows = payload["windows_raw"].astype(np.int64)
+    cache = np.load(cache_path, mmap_mode="r")
+    if cache.shape[0] != len(windows):
+        return scene_dir.name, 0, samples
+    rng = np.random.default_rng(seed)
+    picks = rng.choice(len(windows), size=min(samples, len(windows)), replace=False)
+    bad = 0
+    with rasterio.open(aef_path) as source:
+        for index in picks:
+            col_off, row_off, width, height = aef_window_bounds(windows[int(index)])
+            if width <= 0 or height <= 0:
+                expected = np.full((source.count, AEF_SIZE, AEF_SIZE), AEF_FILL, dtype=np.int8)
+            else:
+                codes = source.read(window=Window(col_off, row_off, width, height))
+                expected = _resize(codes)
+            if not np.array_equal(np.asarray(cache[int(index)]), expected):
+                bad += 1
+    return scene_dir.name, len(picks), bad
 
 
 def main() -> int:
@@ -98,22 +203,50 @@ def main() -> int:
     )
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument(
+        "--verify",
+        action="store_true",
+        help="only compare the existing cache against aef10.tif on sampled windows",
+    )
+    ap.add_argument("--samples", type=int, default=16, help="windows per scene for --verify")
     args = ap.parse_args()
     scenes = sorted(p for p in args.extract_root.iterdir() if p.is_dir())
     scenes = [p for p in scenes if (p / "chips.npz").is_file()]
     print(f"{len(scenes)} scenes under {args.extract_root}", flush=True)
-    written = chips = 0
+
+    if args.verify:
+        bad_scenes = 0
+        checked = 0
+        with ProcessPoolExecutor(max_workers=args.workers) as pool:
+            futures = [pool.submit(verify_scene, p, args.samples) for p in scenes]
+            for i, future in enumerate(futures, 1):
+                scene, picked, bad = future.result()
+                checked += picked
+                if bad:
+                    bad_scenes += 1
+                    print(f"[{i}/{len(scenes)}] {scene}: {bad}/{picked} MISMATCH", flush=True)
+        print(
+            f"verify: {checked} windows checked, {bad_scenes}/{len(scenes)} scenes mismatched",
+            flush=True,
+        )
+        return 0 if bad_scenes == 0 else 1
+
+    written = cached = missing = chips = 0
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         futures = [pool.submit(build_scene, p, args.force) for p in scenes]
         for i, future in enumerate(futures, 1):
-            scene, n, did = future.result()
-            chips += n
-            written += int(did)
-            print(
-                f"[{i}/{len(scenes)}] {scene}: {n} chips {'written' if did else 'cached'}",
-                flush=True,
-            )
-    print(f"done: {written} written, {chips} chips, {len(scenes)} scenes", flush=True)
+            scene, count, action = future.result()
+            chips += count
+            written += int(action == "written")
+            cached += int(action == "cached")
+            missing += int(action == "missing")
+            if action != "cached":
+                print(f"[{i}/{len(scenes)}] {scene}: {count} chips {action}", flush=True)
+    print(
+        f"done: {written} written, {cached} cached, {missing} missing, "
+        f"{chips} chips, {len(scenes)} scenes",
+        flush=True,
+    )
     return 0
 
 

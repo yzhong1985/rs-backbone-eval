@@ -819,6 +819,15 @@ def _resume_state(
         return False, f"summary malformed ({type(exc).__name__}: {exc})"
 
 
+def _recorded_disk_bytes(summary: dict) -> int:
+    """Disk total recorded by a summary; older summaries may omit the field.
+
+    Reading ``summary["disk_bytes"]`` aborted ``--all`` with a KeyError whenever a
+    pre-existing summary had been written by an older extractor (2026-12-08 P3).
+    """
+    return int(summary.get("disk_bytes") or 0)
+
+
 def _resume_checked(
     summary_path: Path,
     scene_dir: Path,
@@ -891,7 +900,10 @@ def _resume_checked(
     # ---- AEF tiles: re-derive the selection for the recorded grid ---------
     grid = existing.get("grid", {})
     srs = grid.get("srs", "")
-    origin = grid.get("origin", [0.0, 0.0])
+    origin = list(grid.get("origin") or [])
+    if len(origin) < 2:
+        # ``origin: []`` passed the old check and then raised IndexError here.
+        return False, "summary grid origin is incomplete"
     te = (
         float(origin[0]),
         float(origin[1]) - 10.0 * int(grid.get("height", 0)),
@@ -1043,7 +1055,9 @@ def main() -> int:
             if fresh:
                 existing = json.loads(summary_path.read_text(encoding="utf-8"))
                 print(f"skip {scene} (summary matches, {why})")
-                total_disk += existing["disk_bytes"]
+                # An older summary could miss ``disk_bytes``; that used to raise
+                # KeyError here and abort ``--all`` after the expensive extraction.
+                total_disk += _recorded_disk_bytes(existing)
                 records.append(existing)
                 skipped += 1
                 continue
@@ -1079,7 +1093,7 @@ def main() -> int:
         "skipped": skipped,
         "total_disk_bytes": total_disk,
         "total_disk_gb": round(total_disk / 1e9, 1),
-        "corrected": sum(1 for r in records if r["offset"]["corrected"]),
+        "corrected": sum(1 for r in records if (r.get("offset") or {}).get("corrected")),
     }
     (args.out / "extract_rollup.json").write_text(json.dumps(rollup, indent=1), encoding="utf-8")
     print(f"rollup: {rollup}")
