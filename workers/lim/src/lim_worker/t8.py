@@ -378,6 +378,7 @@ def train_t8(
         raise FileExistsError(f"{out} already holds a run; pick a new directory")
     torch.manual_seed(seed)
     device = "cuda"
+    torch.cuda.reset_peak_memory_stats()
     use_aef = arm == "R"
     train_ds = chips_for(
         manifest,
@@ -483,6 +484,7 @@ def train_t8(
         + sum(p.numel() for p in model.parameters() if p.requires_grad),
         "total_parameters": sum(p.numel() for p in encoder.parameters())
         + sum(p.numel() for p in model.parameters()),
+        "peak_gpu_memory_mb": round(torch.cuda.max_memory_allocated() / 1024**2, 1),
     }
 
 
@@ -575,6 +577,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         wall_time_seconds=time.time() - started,
         trainable_parameters=summary["trainable_parameters"],
         total_parameters=summary["total_parameters"],
+        peak_gpu_memory_mb=summary["peak_gpu_memory_mb"],
     )
     text = (
         f"val_mean_iou={summary['best_mean_iou']:.4f} ({protocol.protocol_id}, {epochs} epochs, "
