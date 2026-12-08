@@ -215,7 +215,12 @@ def estimate_offset(
         "f_nominal": None,
         "margin": 0.0,
         "margin_vs_runnerup": None,
-        "n": int(keep.sum()),
+        # review round-7 P3: an unestimated probe fitted and scored NOTHING;
+        # every early return must report n = n_fit + n_eval (0), never the
+        # pre-filter sample count.
+        "n": 0,
+        "n_fit": 0,
+        "n_eval": 0,
     }
     if feature_invalid is None:
         feature_invalid = np.zeros((h, w), dtype=bool)
@@ -247,7 +252,6 @@ def estimate_offset(
     r_base, c_base = r_base[scores_ok], c_base[scores_ok]
     y = y[scores_ok]
     west = west[scores_ok]
-    none["n"] = int(scores_ok.sum())
     # review 2026-12-08 round 5 P1: the intersection can empty out one half
     # (striped NoData) even though both halves passed the pre-checks; fitting
     # on an empty or single-class west would crash the whole extraction.
@@ -256,6 +260,9 @@ def estimate_offset(
         return none
     if np.unique(y[west]).size < 2:
         return none
+    none["n_fit"] = int(west.sum())
+    none["n_eval"] = int((~west).sum())
+    none["n"] = none["n_fit"] + none["n_eval"]
 
     def sampled_at(dc: int, dr: int):
         return features[:, r_base + dr, c_base + dc].T.astype(np.float32)
@@ -287,8 +294,18 @@ def estimate_offset(
     }
 
 
+def _hash_file(digest, path: Path, chunk_size: int = 1 << 20) -> None:
+    # review round-7 P2: never read a whole (multi-GB) AEF tile into memory;
+    # stream it in fixed-size chunks instead.
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(chunk_size), b""):
+            digest.update(chunk)
+
+
 def _sha(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    _hash_file(digest, path)
+    return digest.hexdigest()
 
 
 # review round-6 P2: the extraction fingerprint must cover the dependency
@@ -306,7 +323,7 @@ def _extract_fingerprint(entry: Path = Path(__file__), deps: tuple = EXTRACT_DEP
     for f in (entry, *deps):
         digest.update(str(f.name).encode())
         digest.update(b"\0")
-        digest.update(f.read_bytes())
+        _hash_file(digest, f)
     return digest.hexdigest()[:16]
 
 
@@ -446,7 +463,7 @@ def extract_scene(
     # rebuild from the final extent afterwards: the recorded grid (and the
     # resume re-derivation) is the FINAL extent, and the probe extent differs
     # by edge tiles (caught by the round-6 resume re-derivation).
-    dem_vrt_probe, _ = dem_vrt_for(te_probe)
+    dem_vrt_probe, dem_files_probe = dem_vrt_for(te_probe)
     scene_utm = work / "scene_utm.tif"
     _run(
         [
@@ -474,7 +491,15 @@ def extract_scene(
         transform = tuple(ds.transform)[:6]
         crs = ds.crs
     dem_vrt, dem_files = dem_vrt_for(te)
+    # review round-7 P2: the bootstrap warp needs DEM tiles too, and they can
+    # differ from the final-extent selection by edge tiles. A summary that
+    # only records the final set passes resume after a bootstrap-only tile is
+    # removed, while a fresh extraction fails. Record BOTH selections (and the
+    # probe extent, so resume can re-derive the bootstrap set) and verify the
+    # union of their files.
+    dem_used = {f.name: f for f in (*dem_files_probe, *dem_files)}
     te_args = [f"{v:.3f}" for v in te]
+    te_probe_args = [f"{v:.3f}" for v in te_probe]
     ts_args = [str(v) for v in ts]
 
     # ---- 2) label by the M0 policy, on the same grid ---------------------
@@ -730,9 +755,11 @@ def extract_scene(
             # so an in-place same-length swap of an AEF or DEM file can never
             # pass as the original.
             "source_tile_sha256": {n: _sha_cached(tiles / n, cache) for n in aef_tiles},
+            "probe_extent": te_probe_args,
+            "dem_tiles_probe": sorted(f.name for f in dem_files_probe),
             "dem_tiles": sorted(f.name for f in dem_files),
-            "dem_tile_bytes": {f.name: f.stat().st_size for f in dem_files},
-            "dem_tile_sha256": {f.name: _sha_cached(f, cache) for f in dem_files},
+            "dem_tile_bytes": {n: dem_used[n].stat().st_size for n in sorted(dem_used)},
+            "dem_tile_sha256": {n: _sha_cached(dem_used[n], cache) for n in sorted(dem_used)},
         },
         # review round-5 P2: byte sizes alone let a same-length swap through;
         # the resume check verifies content hashes.
@@ -773,6 +800,10 @@ def _resume_state(
     review round-6 P1: the tile sets are RE-DERIVED for the scene's recorded
     grid - filling in a neighbouring tile after the fact changes what a fresh
     extraction would select, and the old cache must not survive that.
+    review round-7 P2: the bootstrap DEM selection is re-derived from the
+    recorded probe extent as well, and the union of both selections is
+    verified - a tile needed only by the first ortho must not go missing
+    silently.
     ``tile_bounds_fn(tiles_dir, zone) -> {name: (w, s, e, n)}`` and
     ``dem_names_fn(srs, te) -> [names]`` are injected so this function stays
     GDAL-free and testable; when either is None that half of the re-derivation
@@ -844,16 +875,26 @@ def _resume_state(
         if name not in tile_sha or _sha_cached(f, cache) != tile_sha[name]:
             return False, f"aef tile content mismatch {name}"
 
-    # ---- DEM tiles: re-derive the selection, verify content ----------------
+    # ---- DEM tiles: re-derive BOTH selections, verify their union ----------
+    recorded_final = set(inputs.get("dem_tiles", []))
+    if "dem_tiles_probe" not in inputs:
+        return False, "summary lacks probe DEM selection"
+    recorded_probe = set(inputs["dem_tiles_probe"])
     if dem_names_fn is not None:
         try:
-            derived_dem = set(dem_names_fn(srs, te))
+            derived_final = set(dem_names_fn(srs, te))
+            probe_te = tuple(float(v) for v in inputs["probe_extent"])
+            derived_probe = set(dem_names_fn(srs, probe_te))
+        except (KeyError, TypeError, ValueError):
+            return False, "probe extent missing or invalid"
         except Exception:  # noqa: BLE001 - a failing derivation is staleness
             return False, "dem tile selection no longer derivable"
-        if derived_dem != set(inputs.get("dem_tiles", [])):
+        if derived_final != recorded_final:
             return False, "dem tile selection changed (tiles added or removed)"
+        if derived_probe != recorded_probe:
+            return False, "probe dem tile selection changed (tiles added or removed)"
     dem_sha = inputs.get("dem_tile_sha256", {})
-    for name in inputs.get("dem_tiles", []):
+    for name in sorted(recorded_final | recorded_probe):
         f = dem_dir / name
         if not f.is_file():
             return False, f"dem tile missing {name}"

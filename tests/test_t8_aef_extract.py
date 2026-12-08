@@ -177,6 +177,7 @@ def test_estimate_offset_returns_unestimated_below_min_points() -> None:
         features, labels, np.ones((60, 60), bool), fit, eval_, stride=4, min_points=10_000
     )
     assert est["f_peak"] is None and est["margin"] == 0.0
+    assert est["n"] == est["n_fit"] == est["n_eval"] == 0
 
 
 def test_estimate_offset_refilters_aef_nodata_at_every_offset() -> None:
@@ -393,6 +394,8 @@ def _fake_finished_scene(module, root, *, split="train"):
             "source_tiles": ["48N_a.tif"],
             "source_tile_bytes": {"48N_a.tif": 6},
             "source_tile_sha256": {"48N_a.tif": _hashlib.sha256(b"tile-a").hexdigest()},
+            "probe_extent": [0.0, 0.0, 100.0, 100.0],
+            "dem_tiles_probe": ["N24_DEM.tif"],
             "dem_tiles": ["N24_DEM.tif"],
             "dem_tile_bytes": {"N24_DEM.tif": 5},
             "dem_tile_sha256": {"N24_DEM.tif": _hashlib.sha256(b"dem-a").hexdigest()},
@@ -625,3 +628,107 @@ def test_estimate_offset_reports_the_points_it_actually_used() -> None:
     # every point kept at nominal is inside the valid west+east area, and the
     # score-time points are fewer than the nominal grid samples (1600)
     assert est["n"] < (h // 8) * (w // 8)
+
+
+def test_estimate_offset_reports_zero_when_every_feature_is_nodata() -> None:
+    """review round-7 P3: labels are valid but AEF has no valid cells at all.
+    Nothing is fitted or scored, so n must be 0 - not the 10,000 pre-filter
+    grid samples."""
+    module = load_module()
+    labels = np.ones((100, 100), dtype=np.int32)
+    features = np.zeros((3, 100, 100), dtype=np.float32)
+    feature_invalid = np.ones((100, 100), dtype=bool)
+    fit, eval_ = nearest_centroid()
+
+    est = module.estimate_offset(
+        features,
+        labels,
+        np.ones((100, 100), dtype=bool),
+        fit,
+        eval_,
+        feature_invalid=feature_invalid,
+        stride=4,
+        min_points=100,
+    )
+    assert est["f_peak"] is None
+    assert est["n"] == 0
+    assert est["n_fit"] == 0
+    assert est["n_eval"] == 0
+
+
+def test_resume_state_rejects_a_missing_probe_only_dem_tile(tmp_path) -> None:
+    """review round-7 P2: the bootstrap ortho can need a DEM tile that the
+    final extent does not. A summary that records only the final set passes
+    resume after that file is removed, but a fresh extraction fails."""
+    module = load_module()
+    import hashlib as _hashlib
+    import json
+
+    scene_dir, row, fbp, tiles, dem, summary = _fake_finished_scene(module, tmp_path)
+    inputs = summary["inputs"]
+    inputs["dem_tiles_probe"] = ["N24_DEM.tif", "N25_DEM.tif"]
+    inputs["dem_tile_bytes"]["N25_DEM.tif"] = 5
+    inputs["dem_tile_sha256"]["N25_DEM.tif"] = _hashlib.sha256(b"dem-b").hexdigest()
+    (scene_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    # N25 is part of the probe selection but was never written to dem_dir
+    fresh, why = module._resume_state(
+        scene_dir / "summary.json",
+        scene_dir,
+        row,
+        year=2017,
+        script_sha=module._extract_fingerprint(),
+        fbp_root=fbp,
+        tiles_dir=tiles,
+        dem_dir=dem,
+    )
+    assert not fresh and "dem tile missing N25_DEM.tif" in why
+
+
+def test_resume_state_rejects_a_changed_probe_dem_selection(tmp_path) -> None:
+    """review round-7 P2: adding a DEM tile that only the probe extent
+    intersects changes the bootstrap warp, so the cache must be stale."""
+    module = load_module()
+    import json
+
+    scene_dir, row, fbp, tiles, dem, summary = _fake_finished_scene(module, tmp_path)
+    summary["inputs"]["probe_extent"] = [-100.0, -100.0, 100.0, 100.0]
+    (scene_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    def dem_names_fn(srs, te):
+        return ["N24_DEM.tif", "N25_DEM.tif"] if te[0] < 0 else ["N24_DEM.tif"]
+
+    fresh, why = module._resume_state(
+        scene_dir / "summary.json",
+        scene_dir,
+        row,
+        year=2017,
+        script_sha=module._extract_fingerprint(),
+        fbp_root=fbp,
+        tiles_dir=tiles,
+        dem_dir=dem,
+        dem_names_fn=dem_names_fn,
+    )
+    assert not fresh and "probe dem tile selection changed" in why
+
+
+def test_sha_streams_instead_of_reading_the_whole_file(tmp_path, monkeypatch) -> None:
+    """review round-7 P2: hashing a 32 MiB tile must not allocate 32 MiB."""
+    import hashlib
+    import tracemalloc
+
+    module = load_module()
+    payload = b"x" * (32 << 20)
+    f = tmp_path / "big.tif"
+    f.write_bytes(payload)
+
+    def forbidden(self):
+        raise AssertionError("read_bytes must not be used for large tiles")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden)
+    tracemalloc.start()
+    digest = module._sha(f)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert digest == hashlib.sha256(payload).hexdigest()
+    assert peak < 8 << 20, peak
