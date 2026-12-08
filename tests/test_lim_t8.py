@@ -134,13 +134,19 @@ def test_aef_chips_read_windows_and_build_the_null_modes(tmp_path):
         }
 
     rows = [make_scene("SCENE_A", 3), make_scene("SCENE_B", 7)]
+    # SCENE_A has the compact chip cache (value 9); SCENE_B falls back to aef10.tif (7).
+    np.save(
+        tmp_path / "SCENE_A" / "aef_chips.npy",
+        np.full((1, AEF_DIM, AEF_SIZE, AEF_SIZE), 9, dtype=np.int8),
+    )
     real = T8AefChips(
         tmp_path, rows, sizes=[(224, 224), (224, 224)], aef_root=tmp_path, mode="real"
     )
     real.set_chips(real.full_grid())
     item = real[0]
     assert item["aef"].shape == (AEF_DIM, AEF_SIZE, AEF_SIZE)
-    assert int(item["aef"].max()) == 3
+    assert int(item["aef"].max()) == 9  # cache preferred
+    assert int(real[1]["aef"].max()) == 7  # tif fallback
 
     zero = T8AefChips(
         tmp_path, rows, sizes=[(224, 224), (224, 224)], aef_root=tmp_path, mode="zero"

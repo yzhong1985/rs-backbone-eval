@@ -143,10 +143,14 @@ class T8AefChips(Gf2Chips):
             raise ValueError(f"unknown AEF mode {mode!r}")
         self.aef_root = Path(aef_root)
         self.mode = mode
-        self._aef_cache: dict[int, tuple[dict[tuple[int, int], int], np.ndarray, Path]] = {}
+        self._aef_cache: dict[
+            int, tuple[dict[tuple[int, int], int], np.ndarray, Path, np.ndarray | None]
+        ] = {}
         self._aef_handles: dict[int, object] = {}
 
-    def _scene_aef(self, scene: int) -> tuple[dict[tuple[int, int], int], np.ndarray, Path]:
+    def _scene_aef(
+        self, scene: int
+    ) -> tuple[dict[tuple[int, int], int], np.ndarray, Path, np.ndarray | None]:
         if scene not in self._aef_cache:
             row = self.rows[scene]
             directory = self.aef_root / row["sample_id"]
@@ -157,16 +161,21 @@ class T8AefChips(Gf2Chips):
             aef_path = directory / "aef10.tif"
             if not aef_path.is_file():
                 raise FileNotFoundError(f"{row['sample_id']}: missing {aef_path}")
-            self._aef_cache[scene] = (index, windows, aef_path)
+            cache = None
+            cache_path = directory / "aef_chips.npy"
+            if cache_path.is_file():
+                loaded = np.load(cache_path, mmap_mode="r")
+                if loaded.shape == (len(windows), AEF_DIM, AEF_SIZE, AEF_SIZE):
+                    cache = loaded
+            self._aef_cache[scene] = (index, windows, aef_path, cache)
         return self._aef_cache[scene]
 
     def _aef_handle(self, scene: int):
-        """Keep one raster handle per scene per worker; opening aef10.tif per chip
-        dominated the first R smoke (16 min in channel statistics)."""
+        """Fallback raster handle (only used when the chip cache is absent)."""
         if scene not in self._aef_handles:
             import rasterio
 
-            _, _, path = self._scene_aef(scene)
+            _, _, path, _ = self._scene_aef(scene)
             self._aef_handles[scene] = rasterio.open(path)
         return self._aef_handles[scene]
 
@@ -182,33 +191,40 @@ class T8AefChips(Gf2Chips):
         codes = source.read(window=Window(x, y, w, h))
         return _resize_codes(codes.astype(np.int8, copy=False))
 
-    def _donor(self, chip: Chip, index: int) -> tuple[int, int, np.ndarray]:
+    def _window(
+        self, scene: int, index: int, windows: np.ndarray, cache: np.ndarray | None
+    ) -> np.ndarray:
+        if cache is not None:
+            return np.asarray(cache[index], dtype=np.int8)
+        return self._read_window(scene, index, windows)
+
+    def _donor(self, chip: Chip, index: int) -> tuple[int, int, np.ndarray, np.ndarray | None]:
         count = len(self.rows)
         if count < 2:
             raise ValueError("the shuffled-AEF control needs at least two scenes")
         donor = (chip.scene + max(count // 2, 1)) % count
-        donor_index, donor_windows, _ = self._scene_aef(donor)
+        donor_index, donor_windows, _, donor_cache = self._scene_aef(donor)
         position = donor_index.get((chip.col, chip.row))
         if position is None:
             # The donor scene can be smaller; keep a deterministic window from
             # the different scene rather than falling back to the same one.
             position = index % len(donor_windows)
-        return donor, position, donor_windows
+        return donor, position, donor_windows, donor_cache
 
     def __getitem__(self, index: int) -> dict:
         item = super().__getitem__(index)
         chip = self.chips[index]
-        index_map, windows, _ = self._scene_aef(chip.scene)
+        index_map, windows, _, cache = self._scene_aef(chip.scene)
         if self.mode == "zero":
             item["aef"] = np.zeros((AEF_DIM, AEF_SIZE, AEF_SIZE), dtype=np.int8)
         elif self.mode == "shuffle":
-            donor, position, donor_windows = self._donor(chip, index)
-            item["aef"] = self._read_window(donor, position, donor_windows)
+            donor, position, donor_windows, donor_cache = self._donor(chip, index)
+            item["aef"] = self._window(donor, position, donor_windows, donor_cache)
         else:
             position = index_map.get((chip.col, chip.row))
             if position is None:
                 raise KeyError(f"{self.rows[chip.scene]['sample_id']}: no AEF window for {chip}")
-            item["aef"] = self._read_window(chip.scene, position, windows)
+            item["aef"] = self._window(chip.scene, position, windows, cache)
         return item
 
 
