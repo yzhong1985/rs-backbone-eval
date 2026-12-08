@@ -160,3 +160,21 @@ def test_aef_chips_read_windows_and_build_the_null_modes(tmp_path):
     shuffled.set_chips(shuffled.full_grid())
     assert int(shuffled[0]["aef"].min()) == 7
     assert int(shuffled[0]["aef"].max()) == 7
+
+
+def test_locked_evaluate_covers_the_t8_aef_arms():
+    # The runner gate used to hardcode only the frozen/fine-tune protocols, so the
+    # three R arms were refused with "only T13 fusion ...". Keep one source of truth.
+    from lim_worker.runner import supports_locked_evaluate
+
+    for protocol_id in (
+        "lim_t8_frozen",
+        "lim_t8_finetune",
+        "lim_t8_finetune_cos",
+        "lim_t8_r",
+        "lim_t8_r_null_zero",
+        "lim_t8_r_null_shuffle",
+    ):
+        assert supports_locked_evaluate("T8", protocol_id), protocol_id
+    assert not supports_locked_evaluate("T8", "lim_t8_sweep_bb1e5_e20")
+    assert not supports_locked_evaluate("T3", "lim_t8_frozen")

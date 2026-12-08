@@ -512,17 +512,32 @@ def train_action(request: WorkerRequest, writer: RunWriter, event_log) -> int:
         return _fail(writer, run_id, "train.crash", f"{type(exc).__name__}: {exc}")
 
 
+def supports_locked_evaluate(task_id: str, protocol_id: str) -> bool:
+    """Whether this worker can score the task/protocol on the locked test split."""
+    if task_id == "T8":
+        # Single source of truth with t8.py: the frozen baseline, both fine-tune
+        # protocols and the R/AEF arms (and their nulls) may be scored on test.
+        from lim_worker.t8 import T8_EVALUATE_PROTOCOLS
+
+        return protocol_id in T8_EVALUATE_PROTOCOLS
+    return task_id == "T13" and protocol_id in EVALUATE_PROTOCOL_IDS
+
+
 def evaluate_action(request: WorkerRequest, writer: RunWriter, event_log) -> int:
-    """Locked test score of one trained T13 fusion plugin (separate from training)."""
+    """Locked test score of one trained T8 or T13 run (separate from training)."""
     run_id = request.run_id
     task_spec: TaskSpec = load_yaml_spec(Path(request.task_config_path), TaskSpec)
     model_spec: ModelSpec = load_yaml_spec(Path(request.model_config_path), ModelSpec)
     protocol: ProtocolSpec = load_yaml_spec(Path(request.protocol_config_path), ProtocolSpec)
-    if task_spec.task_id == "T8" and protocol.protocol_id in {
-        "lim_t8_finetune",
-        "lim_t8_finetune_cos",
-        "lim_t8_frozen",
-    }:
+    if not supports_locked_evaluate(task_spec.task_id, protocol.protocol_id):
+        return _fail(
+            writer,
+            run_id,
+            "evaluate.protocol",
+            "only T8, T13 fusion and four-band protocols have a locked evaluate step",
+        )
+
+    if task_spec.task_id == "T8":
         from lim_worker.t8 import evaluate_t8_run
 
         try:
@@ -536,13 +551,6 @@ def evaluate_action(request: WorkerRequest, writer: RunWriter, event_log) -> int
             )
         except Exception as exc:  # noqa: BLE001 - the worker must record every failure
             return _fail(writer, run_id, "evaluate.crash", f"{type(exc).__name__}: {exc}")
-    if task_spec.task_id != "T13" or protocol.protocol_id not in EVALUATE_PROTOCOL_IDS:
-        return _fail(
-            writer,
-            run_id,
-            "evaluate.protocol",
-            "only T13 fusion and four-band protocols have a locked evaluate step",
-        )
 
     try:
         if protocol.protocol_id == "whu_ft_dofa_head":
