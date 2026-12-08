@@ -1,0 +1,15 @@
+protocol_id: lim_t8_r_null_zero
+# T8 R_null: same structure and recipe as lim_t8_r, but every AEF window is
+# replaced by zero codes (decoded to zero features). Attribution control:
+# capacity without AEF content. Panel: temporal-mismatch diagnostic.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+aef_year: 2017
+seeds: [17, 42, 73]
+learning_rate: 0.001
+epochs: 50
+workers: [lim]
+tasks: [T8]

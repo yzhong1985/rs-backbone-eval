@@ -1,0 +1,17 @@
+protocol_id: lim_t8_r
+# T8 R arm: frozen LIM encoder + trained UPerNet head + real AEF 2017 injected
+# at the deep levels (stride 16/32, stage 3/4) through zero-initialised MLP
+# injectors. Head recipe and 50-epoch budget are identical to lim_t8_frozen;
+# the only difference is the AEF input. Panel: temporal-mismatch diagnostic
+# (labels 2014-16, AEF 2017), never a headline/D1 cell.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+aef_year: 2017
+seeds: [17, 42, 73]
+learning_rate: 0.001
+epochs: 50
+workers: [lim]
+tasks: [T8]

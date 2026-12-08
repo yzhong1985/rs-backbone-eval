@@ -8,7 +8,7 @@ train_backbone: false
 train_head: true
 train_input_adapter: false
 panel: diagnostic
-seeds: [17]
+seeds: [17, 42, 73]
 learning_rate: 0.001
 epochs: 50
 workers: [lim]

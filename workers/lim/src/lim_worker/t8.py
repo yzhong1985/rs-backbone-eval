@@ -8,6 +8,10 @@ bands are reordered to RED, GREEN, BLUE before the encoder sees them.
 Chips come from ``rs_backbone_eval.gf2_chips`` (224 px, the same chips the other T8 arms
 use). Label 0 is unlabeled and ignored; classes 1..24 are kept as they are, so the head
 has 25 outputs.
+
+The R protocols (``lim_t8_r`` / ``_null_zero`` / ``_null_shuffle``) add the R1 AEF 2017
+window of each chip through zero-initialised MLP injectors at the stride-16/32 levels
+(stage 3/4). The encoder stays frozen; only the UPerNet head and the injectors train.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ import os
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
@@ -31,6 +36,7 @@ from rs_backbone_eval.gf2_chips import (
     TRAIN_CHIPS_PER_SCENE,
     VALIDATION_CHIPS_PER_SCENE,
     VALIDATION_DRAW_SEED,
+    Chip,
     Gf2Chips,
     channel_statistics,
     epoch_seed,
@@ -38,12 +44,18 @@ from rs_backbone_eval.gf2_chips import (
 )
 from rs_backbone_eval.schedule import build_scheduler
 
-from .arms import ArmModel
+from .arms import AEF_DIM, ArmModel, decode_aef
 from .mit import load_encoder, mit_huge
 from .t13 import CHANNELS, expand_patch_embed
 
 NUM_CLASSES = 25  # 0 (unused, ignored) and 1..24 land-cover classes
-# Protocols that train T8: the formal recipe and the learning-rate screen points.
+# Protocols that train T8: the formal recipes, the learning-rate screen points,
+# and the AEF R arms (real / zero / shuffled).
+T8_ARM_SPECS = {
+    "lim_t8_r": {"arm": "R", "aef": "real"},
+    "lim_t8_r_null_zero": {"arm": "R", "aef": "zero"},
+    "lim_t8_r_null_shuffle": {"arm": "R", "aef": "shuffle"},
+}
 T8_TRAIN_PROTOCOLS = frozenset(
     {
         "lim_t8_finetune",
@@ -52,10 +64,17 @@ T8_TRAIN_PROTOCOLS = frozenset(
         "lim_t8_sweep_bb1e5_e20",
         "lim_t8_sweep_bb5e5_e20",
         "lim_t8_sweep_bb1e4_e20",
+        *T8_ARM_SPECS,
     }
 )
 # Protocols whose validation-selected checkpoint may be scored on the locked test split.
-T8_EVALUATE_PROTOCOLS = frozenset({"lim_t8_finetune", "lim_t8_finetune_cos", "lim_t8_frozen"})
+T8_EVALUATE_PROTOCOLS = frozenset(
+    {"lim_t8_finetune", "lim_t8_finetune_cos", "lim_t8_frozen", *T8_ARM_SPECS}
+)
+# The R1 AEF window is ~18x18 cells for a 224 px GF-2 chip. Resize every window
+# to this fixed grid so chips from different scenes batch together; the
+# injector then interpolates it to the stride-16/32 feature maps.
+AEF_SIZE = 16
 # Column order of the BLUE, GREEN, RED, NIR_BROAD release bands fed to the RGB-trained stem.
 RGBN_ORDER = (2, 1, 0, 3)
 
@@ -74,17 +93,132 @@ def build_encoder(checkpoint: Path, in_chans: int = 4) -> torch.nn.Module:
     return encoder
 
 
-def build_model(checkpoint: Path) -> tuple[torch.nn.Module, ArmModel]:
+def build_model(checkpoint: Path, arm: str = "B0") -> tuple[torch.nn.Module, ArmModel]:
     """Four-band encoder and a UPerNet head with NUM_CLASSES outputs."""
-    return build_encoder(checkpoint, 4), ArmModel("B0", CHANNELS, NUM_CLASSES)
+    return build_encoder(checkpoint, 4), ArmModel(arm, CHANNELS, NUM_CLASSES)
 
 
-def chips_for(manifest: Path, split: str, scene_root: Path, *, limit: int = 0) -> Gf2Chips:
+def _resize_codes(codes: np.ndarray, size: int = AEF_SIZE) -> np.ndarray:
+    """Nearest-neighbour resize of int8 AEF codes to a fixed ``size`` grid.
+
+    Nearest (not bilinear) keeps the quantised AEF codes exact; the injector
+    later interpolates the decoded features to the stride-16/32 maps.
+    """
+    h, w = codes.shape[-2:]
+    if h == 0 or w == 0:
+        return np.full((AEF_DIM, size, size), -128, dtype=np.int8)
+    if (h, w) == (size, size):
+        return codes
+    yi = (np.arange(size) * h // size).clip(0, h - 1)
+    xi = (np.arange(size) * w // size).clip(0, w - 1)
+    return codes[:, yi[:, None], xi[None, :]]
+
+
+class T8AefChips(Gf2Chips):
+    """Gf2Chips plus the R1 AEF window for each chip.
+
+    ``chips.npz`` (written by ``scripts/t8_aef_extract.py``) stores the chip
+    origins on the raw image and ``windows_raw``: the matching ``[col,row,w,h]``
+    on the 10 m AEF grid. Windows are read lazily and resized to ``AEF_SIZE``
+    so chips from scenes with slightly different extents batch together.
+
+    ``mode``:
+    * ``real``    - the scene's own AEF window;
+    * ``zero``    - all-zero codes (R_null_zero; decode gives zero features);
+    * ``shuffle`` - the AEF of the scene half the split away at the same chip
+      grid position (R_null_shuffle; never the same scene).
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        rows: list[dict],
+        *,
+        aef_root: Path,
+        mode: str = "real",
+        **kwargs,
+    ) -> None:
+        super().__init__(root, rows, **kwargs)
+        if mode not in ("real", "zero", "shuffle"):
+            raise ValueError(f"unknown AEF mode {mode!r}")
+        self.aef_root = Path(aef_root)
+        self.mode = mode
+        self._aef_cache: dict[int, tuple[dict[tuple[int, int], int], np.ndarray, Path]] = {}
+
+    def _scene_aef(self, scene: int) -> tuple[dict[tuple[int, int], int], np.ndarray, Path]:
+        if scene not in self._aef_cache:
+            row = self.rows[scene]
+            directory = self.aef_root / row["sample_id"]
+            with np.load(directory / "chips.npz") as payload:
+                origins = payload["origins"].astype(np.int64)
+                windows = payload["windows_raw"].astype(np.int64)
+            index = {(int(col), int(row_)): i for i, (col, row_) in enumerate(origins)}
+            aef_path = directory / "aef10.tif"
+            if not aef_path.is_file():
+                raise FileNotFoundError(f"{row['sample_id']}: missing {aef_path}")
+            self._aef_cache[scene] = (index, windows, aef_path)
+        return self._aef_cache[scene]
+
+    def _read_window(self, scene: int, index: int, windows: np.ndarray) -> np.ndarray:
+        x, y, w, h = (int(v) for v in windows[index])
+        if w <= 0 or h <= 0:
+            return np.full((AEF_DIM, AEF_SIZE, AEF_SIZE), -128, dtype=np.int8)
+        import rasterio
+        from rasterio.windows import Window
+
+        _, _, path = self._scene_aef(scene)
+        with rasterio.open(path) as source:
+            if source.count != AEF_DIM:
+                raise ValueError(f"{path}: expected {AEF_DIM} AEF bands, got {source.count}")
+            codes = source.read(window=Window(x, y, w, h))
+        return _resize_codes(codes.astype(np.int8, copy=False))
+
+    def _donor(self, chip: Chip, index: int) -> tuple[int, int, np.ndarray]:
+        count = len(self.rows)
+        if count < 2:
+            raise ValueError("the shuffled-AEF control needs at least two scenes")
+        donor = (chip.scene + max(count // 2, 1)) % count
+        donor_index, donor_windows, _ = self._scene_aef(donor)
+        position = donor_index.get((chip.col, chip.row))
+        if position is None:
+            # The donor scene can be smaller; keep a deterministic window from
+            # the different scene rather than falling back to the same one.
+            position = index % len(donor_windows)
+        return donor, position, donor_windows
+
+    def __getitem__(self, index: int) -> dict:
+        item = super().__getitem__(index)
+        chip = self.chips[index]
+        index_map, windows, _ = self._scene_aef(chip.scene)
+        if self.mode == "zero":
+            item["aef"] = np.zeros((AEF_DIM, AEF_SIZE, AEF_SIZE), dtype=np.int8)
+        elif self.mode == "shuffle":
+            donor, position, donor_windows = self._donor(chip, index)
+            item["aef"] = self._read_window(donor, position, donor_windows)
+        else:
+            position = index_map.get((chip.col, chip.row))
+            if position is None:
+                raise KeyError(f"{self.rows[chip.scene]['sample_id']}: no AEF window for {chip}")
+            item["aef"] = self._read_window(chip.scene, position, windows)
+        return item
+
+
+def chips_for(
+    manifest: Path,
+    split: str,
+    scene_root: Path,
+    *,
+    limit: int = 0,
+    aef_root: Path | None = None,
+    aef_mode: str = "real",
+) -> Gf2Chips:
     """Chip dataset for one split. ``limit`` caps the scene count for smoke runs."""
     rows = load_split(manifest, split)
     if limit:
         rows = rows[:limit]
-    return Gf2Chips(scene_root, rows, bands=4)
+    if aef_root is None:
+        return Gf2Chips(scene_root, rows, bands=4)
+    return T8AefChips(scene_root, rows, bands=4, aef_root=aef_root, mode=aef_mode)
 
 
 def normalise(image: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torch.Tensor:
@@ -109,8 +243,17 @@ def mean_iou(matrix: torch.Tensor) -> float:
     return float(sum(scores) / len(scores)) if scores else 0.0
 
 
-def forward(encoder: torch.nn.Module, model: ArmModel, image: torch.Tensor) -> torch.Tensor:
+def forward(
+    encoder: torch.nn.Module,
+    model: ArmModel,
+    image: torch.Tensor,
+    aef: torch.Tensor | None = None,
+) -> torch.Tensor:
     feats = encoder(image)
+    if model.arm == "R":
+        if aef is None:
+            raise RuntimeError("arm R needs a decoded AEF tensor")
+        return model(feats, image, aef)["logits"]
     return model.head(feats, output_size=tuple(image.shape[-2:]))
 
 
@@ -125,11 +268,14 @@ def _train_epoch(
     limit_steps,
     scheduler=None,
     train_backbone=True,
+    use_aef=False,
 ):
     """One pass over the train loader. Micro-batches are summed into one optimizer step.
     ``scheduler`` (if given) steps once per optimizer step. A frozen backbone stays in eval mode."""
     encoder.train(train_backbone)
     model.head.train()
+    if model.injectors is not None:
+        model.injectors.train()
     total, micro, pending, steps = 0.0, 0, 0, 0
     optimizer.zero_grad(set_to_none=True)
     for batch in loader:
@@ -141,8 +287,11 @@ def _train_epoch(
                 scheduler.step()
             continue
         image = normalise(batch["image"].cuda().float(), mean, std)
+        aef = None
+        if use_aef:
+            aef, _ = decode_aef(batch["aef"].cuda())
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            logits = forward(encoder, model, image)
+            logits = forward(encoder, model, image, aef)
         loss = F.cross_entropy(logits.float(), target, ignore_index=IGNORE_INDEX)
         if not torch.isfinite(loss):
             raise RuntimeError("non-finite training loss; the run is stopped")
@@ -169,15 +318,20 @@ def _train_epoch(
 
 
 @torch.no_grad()
-def _evaluate(encoder, model, loader, mean, std) -> float:
+def _evaluate(encoder, model, loader, mean, std, use_aef=False) -> float:
     """Mean IoU on a validation loader. The test split never reaches this function."""
     encoder.eval()
     model.head.eval()
+    if model.injectors is not None:
+        model.injectors.eval()
     matrix = torch.zeros(NUM_CLASSES, NUM_CLASSES, dtype=torch.long)
     for batch in loader:
         image = normalise(batch["image"].cuda().float(), mean, std)
+        aef = None
+        if use_aef:
+            aef, _ = decode_aef(batch["aef"].cuda())
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            logits = forward(encoder, model, image)
+            logits = forward(encoder, model, image, aef)
         if not torch.isfinite(logits).all():
             raise RuntimeError("non-finite validation logits; no checkpoint is selected")
         matrix += confusion(logits.argmax(dim=1).cpu(), batch["label"])
@@ -202,24 +356,45 @@ def train_t8(
     limit_steps: int = 0,
     lr_schedule: str | None = None,
     train_backbone: bool = True,
+    arm: str = "B0",
+    aef_root: Path | None = None,
+    aef_mode: str = "real",
     on_epoch=None,
 ) -> dict:
-    """Full fine-tune of the four-band LIM encoder and UPerNet head on T8.
+    """Train the four-band LIM encoder and UPerNet head on T8.
 
-    Validation mean IoU picks ``best.pt``; ``last.pt`` is written every epoch. The test
-    split is not read here. choice: constant learning rates, no warm-up or decay yet.
+    ``arm="B0"`` is the image-only baseline; ``arm="R"`` adds the zero-initialised
+    AEF injectors at the deep levels. Validation mean IoU picks ``best.pt``;
+    ``last.pt`` is written every epoch. The test split is not read here.
     """
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required for T8 training")
     if accumulation != 1:
         # Per-micro-batch means do not match a valid-pixel mean over an accumulated group.
         raise ValueError("accumulation > 1 is not implemented for T8; use micro_batch 2")
+    if arm == "R" and aef_root is None:
+        raise ValueError("arm R needs --aef-root (the R1 extraction directory)")
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(f"{out} already holds a run; pick a new directory")
     torch.manual_seed(seed)
     device = "cuda"
-    train_ds = chips_for(manifest, "train", scene_root, limit=limit_scenes)
-    val_ds = chips_for(manifest, "validation", scene_root, limit=limit_scenes)
+    use_aef = arm == "R"
+    train_ds = chips_for(
+        manifest,
+        "train",
+        scene_root,
+        limit=limit_scenes,
+        aef_root=aef_root if use_aef else None,
+        aef_mode=aef_mode,
+    )
+    val_ds = chips_for(
+        manifest,
+        "validation",
+        scene_root,
+        limit=limit_scenes,
+        aef_root=aef_root if use_aef else None,
+        aef_mode=aef_mode,
+    )
     val_ds.set_chips(val_ds.draw(VALIDATION_CHIPS_PER_SCENE, VALIDATION_DRAW_SEED))
     # Statistics from one fixed draw of training chips, in release band order.
     first_draw = train_ds.draw(TRAIN_CHIPS_PER_SCENE, seed)
@@ -227,11 +402,15 @@ def train_t8(
     mean = torch.tensor(mean_np, device=device).view(1, 4, 1, 1)
     std = torch.tensor(std_np, device=device).view(1, 4, 1, 1)
 
-    encoder, model = build_model(checkpoint)
+    encoder, model = build_model(checkpoint, arm)
     encoder, model = encoder.to(device), model.to(device)
-    # A frozen backbone gets no gradients and no optimizer state; only the head is trained.
+    # A frozen backbone gets no gradients and no optimizer state; only the head
+    # (and, for R, the zero-initialised AEF injectors) is trained.
     encoder.requires_grad_(train_backbone)
-    groups = [{"params": model.head.parameters(), "lr": head_lr}]
+    model_params = list(model.head.parameters())
+    if model.injectors is not None:
+        model_params += list(model.injectors.parameters())
+    groups = [{"params": model_params, "lr": head_lr}]
     if train_backbone:
         groups.append({"params": encoder.parameters(), "lr": backbone_lr})
     optimizer = torch.optim.AdamW(groups, weight_decay=weight_decay)
@@ -268,8 +447,9 @@ def train_t8(
             limit_steps,
             scheduler,
             train_backbone,
+            use_aef,
         )
-        miou = _evaluate(encoder, model, val_loader, mean, std)
+        miou = _evaluate(encoder, model, val_loader, mean, std, use_aef=use_aef)
         total_steps += steps
         if on_epoch is not None:
             on_epoch(epoch, miou)
@@ -285,6 +465,7 @@ def train_t8(
             "epoch": epoch + 1,
             "encoder": encoder.state_dict(),
             "head": model.head.state_dict(),
+            "injectors": model.injectors.state_dict() if model.injectors is not None else None,
             "mean": mean_np.tolist(),
             "std": std_np.tolist(),
             "val_mean_iou": miou,
@@ -299,9 +480,9 @@ def train_t8(
         "epochs": epochs,
         "steps": total_steps,
         "trainable_parameters": sum(p.numel() for p in encoder.parameters() if p.requires_grad)
-        + sum(p.numel() for p in model.head.parameters()),
+        + sum(p.numel() for p in model.parameters() if p.requires_grad),
         "total_parameters": sum(p.numel() for p in encoder.parameters())
-        + sum(p.numel() for p in model.head.parameters()),
+        + sum(p.numel() for p in model.parameters()),
     }
 
 
@@ -329,6 +510,16 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
     limit_steps = _int_env("LIM_WORKER_LIMIT_STEPS", 0)
     smoke = bool(smoke_epochs or limit_scenes or limit_steps)
     scene_root = Path(os.environ.get("RS_EVAL_FBP_ROOT", "/geodata/Five-Billion-Pixels")).resolve()
+    spec = T8_ARM_SPECS.get(protocol.protocol_id, {"arm": "B0", "aef": "real"})
+    arm = spec["arm"]
+    aef_mode = spec.get("aef", "real")
+    aef_root = None
+    if arm == "R":
+        aef_root = Path(
+            os.environ.get("RS_EVAL_T8_AEF_ROOT", "/home/yzhong/rs-eval-cache/t8-aef2017/extract")
+        ).resolve()
+        if not aef_root.is_dir():
+            raise FileNotFoundError(f"T8 AEF extraction root not found: {aef_root}")
     started = time.time()
     summary = train_t8(
         Path(request.manifest_path),
@@ -346,11 +537,14 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         limit_steps=limit_steps,
         lr_schedule=protocol.lr_schedule,
         train_backbone=protocol.train_backbone,
+        arm=arm,
+        aef_root=aef_root,
+        aef_mode=aef_mode,
         on_epoch=lambda epoch, miou: writer.add_curve("mean_iou", "validation", epoch, miou),
     )
     best_path = writer.run_dir / "t8" / "best.pt"
     writer.attach_checkpoint(best_path)
-    writer.add_artifact("checkpoint", "best.pt", "validation-selected LIM T8 full fine-tune")
+    writer.add_artifact("checkpoint", "best.pt", f"validation-selected LIM T8 {arm} checkpoint")
     writer.add_metrics(
         to_metric_records(
             {"mean_iou": summary["best_mean_iou"]},
@@ -366,6 +560,10 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
             "lr_schedule": protocol.lr_schedule or "constant",
             "test_evaluated": "no",
             "input_bands": "4",
+            "arm": arm,
+            "aef_mode": aef_mode if arm == "R" else "none",
+            "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
+            "aef_root": str(aef_root) if aef_root is not None else "",
             "scene_root": str(scene_root),
             "model_id": model_id,
             "smoke": "yes" if smoke else "no",
@@ -379,7 +577,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         total_parameters=summary["total_parameters"],
     )
     text = (
-        f"val_mean_iou={summary['best_mean_iou']:.4f} (lim_t8_finetune, {epochs} epochs, "
+        f"val_mean_iou={summary['best_mean_iou']:.4f} ({protocol.protocol_id}, {epochs} epochs, "
         f"best epoch {summary['best_epoch']}; test not evaluated)"
     )
     if smoke:
@@ -432,20 +630,39 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         raise RuntimeError(f"best.pt of {train_run} does not match its recorded checkpoint hash")
     state = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
     del blob
+    spec = T8_ARM_SPECS.get(protocol.protocol_id, {"arm": "B0", "aef": "real"})
+    arm = spec["arm"]
+    aef_mode = spec.get("aef", "real")
+    tags = record.get("tags") or {}
+    if arm == "R" and tags.get("arm") != "R":
+        raise RuntimeError(f"{train_run} was not trained as the R arm")
     encoder = mit_huge(in_chans=4)
     encoder.load_state_dict(state["encoder"], strict=True)
-    model = ArmModel("B0", CHANNELS, NUM_CLASSES)
+    model = ArmModel(arm, CHANNELS, NUM_CLASSES)
     model.head.load_state_dict(state["head"], strict=True)
+    if arm == "R":
+        if state.get("injectors") is None:
+            raise RuntimeError(f"{train_run} has no AEF injector state")
+        model.injectors.load_state_dict(state["injectors"], strict=True)
     device = "cuda"
     encoder, model = encoder.to(device), model.to(device)
     mean = torch.tensor(state["mean"], device=device).view(1, 4, 1, 1)
     std = torch.tensor(state["std"], device=device).view(1, 4, 1, 1)
     scene_root = Path(os.environ.get("RS_EVAL_FBP_ROOT", "/geodata/Five-Billion-Pixels")).resolve()
+    aef_root = None
+    if arm == "R":
+        aef_root = Path(
+            os.environ.get("RS_EVAL_T8_AEF_ROOT", "/home/yzhong/rs-eval-cache/t8-aef2017/extract")
+        ).resolve()
+        if not aef_root.is_dir():
+            raise FileNotFoundError(f"T8 AEF extraction root not found: {aef_root}")
     test_ds = chips_for(
         Path(request.manifest_path),
         "test",
         scene_root,
         limit=_int_env("LIM_WORKER_LIMIT_SCENES", 0),
+        aef_root=aef_root,
+        aef_mode=aef_mode,
     )
     # The whole test split, every scene covered by its full chip grid, each chip scored once.
     test_ds.set_chips(test_ds.full_grid())
@@ -457,7 +674,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         num_workers=_int_env("LIM_WORKER_NUM_WORKERS", 6),
     )
     started = time.time()
-    miou = _evaluate(encoder, model, loader, mean, std)
+    miou = _evaluate(encoder, model, loader, mean, std, use_aef=arm == "R")
     writer.attach_checkpoint(checkpoint)
     writer.add_metrics(
         to_metric_records(
@@ -472,10 +689,14 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             "selected_epoch": str(state["epoch"]),
             "test_chips": str(len(test_ds)),
             "evaluate_seconds": f"{time.time() - started:.1f}",
+            "arm": arm,
+            "aef_mode": aef_mode if arm == "R" else "none",
+            "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
+            "aef_root": str(aef_root) if aef_root is not None else "",
             "smoke": "yes" if smoke else "no",
         }
     )
-    summary = f"test mean_iou={miou:.4f} (lim_t8_finetune, training {train_run})"
+    summary = f"test mean_iou={miou:.4f} ({protocol.protocol_id}, training {train_run})"
     if smoke:
         summary += " [SMOKE]"
     writer.complete(summary)

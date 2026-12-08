@@ -50,3 +50,107 @@ def test_predicted_class_zero_counts_in_the_mean_like_the_public_scorer():
     matrix = confusion(pred, target)
     # class 1: inter 1, union 2 -> 0.5; class 0 is predicted but never true -> IoU 0 and counted.
     assert mean_iou(matrix) == pytest.approx((0.5 + 0.0) / 2)
+
+
+def test_r_injectors_start_as_an_exact_b0_model():
+    """Zero-initialised AEF injectors must leave the initial logits identical to B0."""
+    from lim_worker.arms import ArmModel
+    from lim_worker.t8 import CHANNELS, NUM_CLASSES
+
+    model = ArmModel("R", CHANNELS, NUM_CLASSES).eval()
+    feats = [
+        torch.randn(1, channels, 224 // stride, 224 // stride)
+        for channels, stride in zip(CHANNELS, (4, 8, 16, 32), strict=True)
+    ]
+    image = torch.zeros(1, 4, 224, 224)
+    aef = torch.randn(1, 64, 16, 16)
+    with torch.no_grad():
+        out = model(feats, image, aef)["logits"]
+        base = model.head(feats, output_size=(224, 224))
+    assert torch.allclose(out, base, atol=1e-6)
+
+
+def test_r_requires_aef():
+    from lim_worker.arms import ArmModel
+    from lim_worker.t8 import CHANNELS, NUM_CLASSES
+
+    model = ArmModel("R", CHANNELS, NUM_CLASSES).eval()
+    feats = [
+        torch.zeros(1, c, 224 // s, 224 // s) for c, s in zip(CHANNELS, (4, 8, 16, 32), strict=True)
+    ]
+    with pytest.raises(RuntimeError, match="AEF"):
+        model(feats, torch.zeros(1, 4, 224, 224), None)
+
+
+def test_aef_chips_read_windows_and_build_the_null_modes(tmp_path):
+    rasterio = pytest.importorskip("rasterio")
+    import numpy as np
+    from lim_worker.t8 import AEF_DIM, AEF_SIZE, T8AefChips
+
+    def make_scene(name, value):
+        directory = tmp_path / name
+        directory.mkdir()
+        with rasterio.open(
+            directory / "image.tif",
+            "w",
+            driver="GTiff",
+            width=224,
+            height=224,
+            count=4,
+            dtype="uint8",
+        ) as dst:
+            dst.write(np.full((4, 224, 224), value, dtype=np.uint8))
+        with rasterio.open(
+            directory / "label.tif",
+            "w",
+            driver="GTiff",
+            width=224,
+            height=224,
+            count=1,
+            dtype="uint8",
+        ) as dst:
+            dst.write(np.ones((1, 224, 224), dtype=np.uint8))
+        codes = np.full((AEF_DIM, 8, 8), value, dtype=np.int8)
+        with rasterio.open(
+            directory / "aef10.tif",
+            "w",
+            driver="GTiff",
+            width=8,
+            height=8,
+            count=AEF_DIM,
+            dtype="int8",
+        ) as dst:
+            dst.write(codes)
+        np.savez(
+            directory / "chips.npz",
+            origins=np.array([[0, 0]], dtype=np.int32),
+            windows_raw=np.array([[0, 0, 8, 8]], dtype=np.int32),
+        )
+        return {
+            "sample_id": name,
+            "image_paths": [f"{name}/image.tif"],
+            "label_path": f"{name}/label.tif",
+            "group_id": f"g-{name}",
+        }
+
+    rows = [make_scene("SCENE_A", 3), make_scene("SCENE_B", 7)]
+    real = T8AefChips(
+        tmp_path, rows, sizes=[(224, 224), (224, 224)], aef_root=tmp_path, mode="real"
+    )
+    real.set_chips(real.full_grid())
+    item = real[0]
+    assert item["aef"].shape == (AEF_DIM, AEF_SIZE, AEF_SIZE)
+    assert int(item["aef"].max()) == 3
+
+    zero = T8AefChips(
+        tmp_path, rows, sizes=[(224, 224), (224, 224)], aef_root=tmp_path, mode="zero"
+    )
+    zero.set_chips(zero.full_grid())
+    assert not zero[0]["aef"].any()
+
+    shuffled = T8AefChips(
+        tmp_path, rows, sizes=[(224, 224), (224, 224)], aef_root=tmp_path, mode="shuffle"
+    )
+    shuffled.set_chips(shuffled.full_grid())
+    assert int(shuffled[0]["aef"].min()) == 7
+    assert int(shuffled[0]["aef"].max()) == 7
