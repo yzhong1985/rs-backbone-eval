@@ -163,14 +163,73 @@ def open_chip_cache(
         if chips_meta.get("sha256") != _sha256_file(chips_path):
             return None
         stat = aef_path.stat()
+        cache_stat = cache_path.stat()
     except OSError:
         return None
     if aef_meta.get("bytes") != stat.st_size or aef_meta.get("mtime_ns") != stat.st_mtime_ns:
+        return None
+    # The shape check alone accepted a same-shape cache whose contents were
+    # edited; pin the published bytes (review 2026-12-08 P2). 16 MB per scene,
+    # hashed once per worker per run.
+    if sidecar.get("cache_bytes") != cache_stat.st_size:
+        return None
+    if sidecar.get("cache_sha256") != _sha256_file(cache_path):
         return None
     loaded = np.load(cache_path, mmap_mode="r")
     if loaded.shape != (count, AEF_DIM, AEF_SIZE, AEF_SIZE):
         return None
     return loaded
+
+
+def _scene_source_identity(directory: Path) -> str:
+    """Cheap identity of one scene's two R1 sources.
+
+    Prefers the chip-cache sidecar, which records the full ``aef10.tif`` sha256;
+    without a cache it falls back to the ``chips.npz`` hash plus the raster's
+    size and mtime, which still separates two extractions of the same scene.
+    """
+    chips_path = directory / "chips.npz"
+    aef_path = directory / "aef10.tif"
+    sidecar_path = directory / AEF_CHIP_CACHE_SIDECAR
+    if sidecar_path.is_file():
+        try:
+            sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            source = sidecar.get("source") or {}
+            chips = (source.get("chips") or {}).get("sha256")
+            aef = (source.get("aef10") or {}).get("sha256")
+            if chips and aef:
+                return f"{chips}:{aef}"
+        except (OSError, ValueError):
+            pass
+    stat = aef_path.stat()
+    return f"{_sha256_file(chips_path)}:{stat.st_size}:{stat.st_mtime_ns}"
+
+
+def aef_extraction_fingerprint(manifest: Path, aef_root: Path, year: int) -> str:
+    """Identity of the whole R1 extraction a run reads.
+
+    Covers the scene set (manifest), the declared AEF year and each scene's two
+    source fingerprints. The locked evaluate refuses a same-year extraction
+    whose fingerprint differs, so training and test cannot silently read two
+    different R1 copies (review 2026-12-08 P2).
+    """
+    entries: list[str] = []
+    with Path(manifest).open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            directory = Path(aef_root) / row["sample_id"]
+            summary_path = directory / "summary.json"
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            recorded = summary.get("aef_year")
+            if recorded is None or int(recorded) != int(year):
+                raise ValueError(
+                    f"{row['sample_id']}: extraction year {recorded!r}, expected {year}"
+                )
+            entries.append(f"{row['sample_id']}:{_scene_source_identity(directory)}")
+    entries.sort()
+    return hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
 
 
 class T8AefChips(Gf2Chips):
@@ -484,6 +543,11 @@ def train_t8(
     device = "cuda"
     torch.cuda.reset_peak_memory_stats()
     use_aef = arm == "R"
+    aef_fingerprint = ""
+    if use_aef:
+        aef_fingerprint = aef_extraction_fingerprint(
+            Path(manifest), Path(aef_root), aef_year or 2017
+        )
     train_ds = chips_for(
         manifest,
         "train",
@@ -584,6 +648,7 @@ def train_t8(
     return {
         "best_mean_iou": best,
         "best_epoch": best_epoch,
+        "aef_extraction_fingerprint": aef_fingerprint,
         "epochs": epochs,
         "steps": total_steps,
         "trainable_parameters": sum(p.numel() for p in encoder.parameters() if p.requires_grad)
@@ -675,6 +740,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
             "aef_mode": aef_mode if arm == "R" else "none",
             "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
             "aef_root": str(aef_root) if aef_root is not None else "",
+            "aef_fingerprint": summary["aef_extraction_fingerprint"],
             "scene_root": str(scene_root),
             "model_id": model_id,
             "smoke": "yes" if smoke else "no",
@@ -763,6 +829,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     scene_root = Path(os.environ.get("RS_EVAL_FBP_ROOT", "/geodata/Five-Billion-Pixels")).resolve()
     aef_root = None
     aef_year = None
+    aef_fingerprint = ""
     if arm == "R":
         aef_root = Path(
             os.environ.get("RS_EVAL_T8_AEF_ROOT", "/home/yzhong/rs-eval-cache/t8-aef2017/extract")
@@ -770,6 +837,16 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         if not aef_root.is_dir():
             raise FileNotFoundError(f"T8 AEF extraction root not found: {aef_root}")
         aef_year = protocol.aef_year or 2017
+        expected = tags.get("aef_fingerprint") or ""
+        if not expected:
+            raise RuntimeError(f"{train_run} has no recorded AEF extraction fingerprint")
+        current = aef_extraction_fingerprint(Path(request.manifest_path), aef_root, aef_year)
+        if current != expected:
+            raise RuntimeError(
+                f"{train_run} was trained on a different R1 extraction "
+                f"(fingerprint {expected[:12]} != {current[:12]})"
+            )
+        aef_fingerprint = current
     test_ds = chips_for(
         Path(request.manifest_path),
         "test",
@@ -808,6 +885,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             "aef_mode": aef_mode if arm == "R" else "none",
             "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
             "aef_root": str(aef_root) if aef_root is not None else "",
+            "aef_fingerprint": aef_fingerprint,
             "smoke": "yes" if smoke else "no",
         }
     )

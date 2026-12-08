@@ -72,6 +72,17 @@ def test_required_fixes_cover_b0_restore_and_temporal_paths() -> None:
     assert policy.T11P_NCE_SELECT not in audit.required_fixes(
         "T11P", "prithvi_eo_v2_300_tl", "frozen_probe", "prithvi_t11p_probe_o128"
     )
+    # T8 AEF arms: the AEF window convention was fixed in 69c5922. Only the real
+    # and shuffled AEF arms read a window; zero-AEF and image-only runs never do.
+    for aef_protocol in ("lim_t8_r", "lim_t8_r_null_shuffle"):
+        assert audit.T8_AEF_WINDOW in audit.required_fixes(
+            "T8", "lim_mit_huge", "frozen_probe", aef_protocol
+        )
+    for plain_protocol in ("lim_t8_r_null_zero", "lim_t8_frozen", "lim_t8_finetune_cos"):
+        assert audit.T8_AEF_WINDOW not in audit.required_fixes(
+            "T8", "lim_mit_huge", "frozen_probe", plain_protocol
+        )
+    assert audit.T8_AEF_WINDOW not in audit.required_fixes("T8", "lim_mit_huge", "frozen_probe")
     assert audit.T4_METRIC in audit.required_fixes("T4", "olmoearth_v1_2_tiny", "frozen_adapter")
     assert audit.T4_METRIC in audit.required_fixes("T4", "olmoearth_v1_2_base", "frozen_probe")
     # The rename bug lived only in the OlmoEarth worker; the other T4 paths

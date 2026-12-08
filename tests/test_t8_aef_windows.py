@@ -189,3 +189,80 @@ def test_reader_refuses_a_directory_whose_year_does_not_match_the_protocol(tmp_p
     wrong.set_chips(wrong.full_grid())
     with pytest.raises(ValueError, match="aef_year|protocol declares"):
         wrong[0]
+
+
+def test_builder_rebuilds_a_same_shape_cache_whose_bytes_changed(tmp_path):
+    """review 2026-12-08 P2: correct sidecar + edited cache bytes must not be skipped."""
+    module = load_cache_module()
+    scene = tmp_path / "SCENE"
+    make_scene(scene, (2, 5, 6, 8))
+    assert module.build_scene(scene, force=False)[2] == "written"
+
+    tampered = np.load(scene / AEF_CHIP_CACHE)
+    tampered[0, 0, 0, 0] = 99
+    np.save(scene / AEF_CHIP_CACHE, tampered)
+    # Sidecar still matches the sources and the shape, only the bytes moved.
+    assert not module._cache_is_current(
+        scene, scene / "chips.npz", scene / "aef10.tif", len(tampered)
+    )
+    assert module.build_scene(scene, force=False)[2] == "written"
+
+
+def test_worker_ignores_a_cache_whose_bytes_changed(tmp_path):
+    pytest.importorskip("torch")
+    from lim_worker.t8 import T8AefChips
+
+    module = load_cache_module()
+    scene = tmp_path / "SCENE"
+    rows = [make_scene(scene, (2, 5, 6, 8))]
+    assert module.build_scene(scene, force=True)[2] == "written"
+    tampered = np.load(scene / AEF_CHIP_CACHE)
+    tampered[:] = 99
+    np.save(scene / AEF_CHIP_CACHE, tampered)
+
+    dataset = T8AefChips(tmp_path, rows, sizes=[(224, 224)], aef_root=tmp_path, mode="real")
+    dataset.set_chips(dataset.full_grid())
+    assert int(dataset[0]["aef"].max()) != 99
+
+
+def test_verify_reports_a_missing_cache_as_zero_windows(tmp_path):
+    """review 2026-12-08 P2: --verify must fail, not pass, when a cache is absent."""
+    module = load_cache_module()
+    scene = tmp_path / "SCENE"
+    make_scene(scene, (2, 5, 6, 8))
+    assert module.build_scene(scene, force=True)[2] == "written"
+    assert module.verify_scene(scene, samples=4)[1] > 0
+
+    (scene / AEF_CHIP_CACHE).unlink()
+    name, picked, bad = module.verify_scene(scene, samples=4)
+    assert name == "SCENE"
+    assert picked == 0 and bad == 0
+
+
+def test_extraction_fingerprint_pins_the_scene_sources(tmp_path):
+    from lim_worker.t8 import aef_extraction_fingerprint
+
+    module = load_cache_module()
+    rows = []
+    for name in ("SCENE_A", "SCENE_B"):
+        scene = tmp_path / name
+        make_scene(scene, (2, 5, 6, 8))
+        assert module.build_scene(scene, force=True)[2] == "written"
+        rows.append({"sample_id": name, "split": "train"})
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    first = aef_extraction_fingerprint(manifest, tmp_path, 2017)
+    assert first == aef_extraction_fingerprint(manifest, tmp_path, 2017)
+
+    # A same-year re-extraction of one scene changes its pixels and its identity.
+    import rasterio
+
+    with rasterio.open(tmp_path / "SCENE_B" / "aef10.tif", "r+") as dst:
+        band = dst.read(1)
+        dst.write((band + 1).astype(np.int8), 1)
+    assert module.build_scene(tmp_path / "SCENE_B", force=True)[2] == "written"
+    assert aef_extraction_fingerprint(manifest, tmp_path, 2017) != first
+
+    with pytest.raises(ValueError, match="year"):
+        aef_extraction_fingerprint(manifest, tmp_path, 2018)

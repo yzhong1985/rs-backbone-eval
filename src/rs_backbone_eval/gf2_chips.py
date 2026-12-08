@@ -44,7 +44,7 @@ AEF_WINDOW_CONVENTION = "row0,col0,row1,col1"
 # builder and the training reader cannot drift apart.
 AEF_CHIP_CACHE = "aef_chips.npy"
 AEF_CHIP_CACHE_SIDECAR = "aef_chips.json"
-AEF_CHIP_CACHE_VERSION = 2
+AEF_CHIP_CACHE_VERSION = 3
 
 
 def aef_window_bounds(window) -> tuple[int, int, int, int]:

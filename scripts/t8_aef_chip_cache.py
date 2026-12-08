@@ -101,6 +101,10 @@ def _cache_is_current(scene_dir: Path, chips_path: Path, aef_path: Path, count: 
     aef_meta = source.get("aef10") or {}
     if aef_meta.get("bytes") != stat.st_size or aef_meta.get("mtime_ns") != stat.st_mtime_ns:
         return False
+    if sidecar.get("cache_bytes") != cache_path.stat().st_size:
+        return False
+    if sidecar.get("cache_sha256") != _sha256(cache_path):
+        return False
     try:
         existing = np.load(cache_path, mmap_mode="r")
     except (OSError, ValueError):
@@ -142,6 +146,7 @@ def build_scene(scene_dir: Path, force: bool) -> tuple[str, int, str]:
     np.save(tmp, out, allow_pickle=False)
     os.replace(tmp, cache_path)
 
+    stat = cache_path.stat()
     sidecar = scene_dir / AEF_CHIP_CACHE_SIDECAR
     sidecar.write_text(
         json.dumps(
@@ -152,6 +157,8 @@ def build_scene(scene_dir: Path, force: bool) -> tuple[str, int, str]:
                 "dtype": str(out.dtype),
                 "aef_dim": int(bands),
                 "aef_size": AEF_SIZE,
+                "cache_bytes": stat.st_size,
+                "cache_sha256": _sha256(cache_path),
                 "crs": crs,
                 "source": _source_meta(chips_path, aef_path),
             },
@@ -164,20 +171,33 @@ def build_scene(scene_dir: Path, force: bool) -> tuple[str, int, str]:
 
 
 def verify_scene(scene_dir: Path, samples: int, seed: int = 20261208) -> tuple[str, int, int]:
-    """Compare sampled cache rows against a direct read of ``aef10.tif``."""
+    """Compare sampled cache rows against a direct read of ``aef10.tif``.
+
+    Returns ``(scene, windows_checked, mismatches)``; a missing cache, a stale
+    sidecar or a zero-window check returns ``windows_checked == 0`` so the caller
+    can fail the whole verification (review 2026-12-08 P2).
+    """
     import rasterio
     from rasterio.windows import Window
 
     cache_path = scene_dir / AEF_CHIP_CACHE
+    sidecar_path = scene_dir / AEF_CHIP_CACHE_SIDECAR
     chips_path = scene_dir / "chips.npz"
     aef_path = scene_dir / "aef10.tif"
-    if not cache_path.is_file() or not chips_path.is_file() or not aef_path.is_file():
+    if (
+        not cache_path.is_file()
+        or not sidecar_path.is_file()
+        or not chips_path.is_file()
+        or not aef_path.is_file()
+    ):
         return scene_dir.name, 0, 0
     with np.load(chips_path) as payload:
         windows = payload["windows_raw"].astype(np.int64)
     cache = np.load(cache_path, mmap_mode="r")
     if cache.shape[0] != len(windows):
-        return scene_dir.name, 0, samples
+        return scene_dir.name, 0, 0
+    if not _cache_is_current(scene_dir, chips_path, aef_path, len(windows)):
+        return scene_dir.name, 0, 0
     rng = np.random.default_rng(seed)
     picks = rng.choice(len(windows), size=min(samples, len(windows)), replace=False)
     bad = 0
@@ -216,20 +236,26 @@ def main() -> int:
 
     if args.verify:
         bad_scenes = 0
+        missing = 0
         checked = 0
         with ProcessPoolExecutor(max_workers=args.workers) as pool:
             futures = [pool.submit(verify_scene, p, args.samples) for p in scenes]
             for i, future in enumerate(futures, 1):
                 scene, picked, bad = future.result()
+                if picked == 0:
+                    missing += 1
+                    print(f"[{i}/{len(scenes)}] {scene}: cache missing or stale", flush=True)
+                    continue
                 checked += picked
                 if bad:
                     bad_scenes += 1
                     print(f"[{i}/{len(scenes)}] {scene}: {bad}/{picked} MISMATCH", flush=True)
         print(
-            f"verify: {checked} windows checked, {bad_scenes}/{len(scenes)} scenes mismatched",
+            f"verify: {checked} windows checked, {bad_scenes} mismatched, "
+            f"{missing} missing/stale, {len(scenes)} scenes",
             flush=True,
         )
-        return 0 if bad_scenes == 0 else 1
+        return 0 if (bad_scenes == 0 and missing == 0 and checked > 0) else 1
 
     written = cached = missing = chips = 0
     with ProcessPoolExecutor(max_workers=args.workers) as pool:

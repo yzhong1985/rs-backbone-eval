@@ -29,6 +29,7 @@ T10_ROI_ORDER = "4b8b197"  # T10: RoI features were permuted by FPN level (mAP 0
 T10_DETECTOR = "0a9993a"  # T10: anchor row order, NMS score indexing, RoI levels
 T9_PADDING = "0e88549"  # T9: padding counted as background instead of ignore
 T10_RPN_NMS = "e6de76c"  # T10: RPN batch cap and rotated final NMS
+T8_AEF_WINDOW = "69c5922"  # T8 R: AEF corner windows were read as x/y/w/h
 NORM_DECISION = "a808302"  # T9/T10: declared (LIM: ImageNet) normalization, seed-independent
 T11_TIME = "a948b6c"  # T11: day-offset time positions, AnySat UPerNet decoder, step counts
 T11_GPU = "e115ca0"  # T11: numpy standardisation (CPU/CUDA mix), OlmoEarth decoder/input_res
@@ -122,6 +123,12 @@ def required_fixes(task: str, model: str, regime: str, protocol: str | None = No
         # Boundless label reads turned tile padding into background class 0, so
         # pre-fix T9 training saw ~32% of tiles with a false background band.
         fixes.append(T9_PADDING)
+    if task == "T8" and protocol in {"lim_t8_r", "lim_t8_r_null_shuffle"}:
+        # R1 stores windows as [row0, col0, row1, col1] but the reader treated them
+        # as [x, y, w, h], so real-AEF and shuffled-AEF runs trained and were
+        # scored on a transposed ground area. Zero-AEF runs feed constant zeros
+        # and the image-only arms never read a window, hence the protocol scope.
+        fixes.append(T8_AEF_WINDOW)
     if task in {"T9", "T10"}:
         # Before a808302 the T9/T10 workers normalised with statistics sampled
         # per run seed (so the seeds of one cell saw different inputs) and LIM
