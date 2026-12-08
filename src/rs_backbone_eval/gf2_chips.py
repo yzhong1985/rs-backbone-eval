@@ -120,7 +120,8 @@ class Gf2Chips:
     def __len__(self) -> int:
         return len(self.chips)
 
-    def __getitem__(self, index: int) -> dict:
+    def image_at(self, index: int) -> np.ndarray:
+        """Read only the image chip (no label/AEF); used by channel statistics."""
         import rasterio
         from rasterio.windows import Window
 
@@ -128,7 +129,16 @@ class Gf2Chips:
         row = self.rows[chip.scene]
         window = Window(chip.col, chip.row, self.chip, self.chip)
         with rasterio.open(self.root / row["image_paths"][0]) as source:
-            image = source.read(window=window).astype(np.float32)[: self.bands]
+            return source.read(window=window).astype(np.float32)[: self.bands]
+
+    def __getitem__(self, index: int) -> dict:
+        import rasterio
+        from rasterio.windows import Window
+
+        chip = self.chips[index]
+        row = self.rows[chip.scene]
+        image = self.image_at(index)
+        window = Window(chip.col, chip.row, self.chip, self.chip)
         with rasterio.open(self.root / row["label_path"]) as source:
             label = source.read(1, window=window).astype(np.int64)
         # 0 is "unlabeled" in the release; 1..24 are the land-cover classes.
@@ -145,7 +155,7 @@ def channel_statistics(dataset: Gf2Chips, chips: list[Chip]) -> tuple[np.ndarray
     dataset.set_chips(chips)
     try:
         for index in range(len(dataset)):
-            image = dataset[index]["image"].reshape(dataset.bands, -1).astype(np.float64)
+            image = dataset.image_at(index).reshape(dataset.bands, -1).astype(np.float64)
             total += image.sum(axis=1)
             total_sq += (image**2).sum(axis=1)
             count += image.shape[1]

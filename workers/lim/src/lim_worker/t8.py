@@ -144,6 +144,7 @@ class T8AefChips(Gf2Chips):
         self.aef_root = Path(aef_root)
         self.mode = mode
         self._aef_cache: dict[int, tuple[dict[tuple[int, int], int], np.ndarray, Path]] = {}
+        self._aef_handles: dict[int, object] = {}
 
     def _scene_aef(self, scene: int) -> tuple[dict[tuple[int, int], int], np.ndarray, Path]:
         if scene not in self._aef_cache:
@@ -159,18 +160,26 @@ class T8AefChips(Gf2Chips):
             self._aef_cache[scene] = (index, windows, aef_path)
         return self._aef_cache[scene]
 
+    def _aef_handle(self, scene: int):
+        """Keep one raster handle per scene per worker; opening aef10.tif per chip
+        dominated the first R smoke (16 min in channel statistics)."""
+        if scene not in self._aef_handles:
+            import rasterio
+
+            _, _, path = self._scene_aef(scene)
+            self._aef_handles[scene] = rasterio.open(path)
+        return self._aef_handles[scene]
+
     def _read_window(self, scene: int, index: int, windows: np.ndarray) -> np.ndarray:
         x, y, w, h = (int(v) for v in windows[index])
         if w <= 0 or h <= 0:
             return np.full((AEF_DIM, AEF_SIZE, AEF_SIZE), -128, dtype=np.int8)
-        import rasterio
         from rasterio.windows import Window
 
-        _, _, path = self._scene_aef(scene)
-        with rasterio.open(path) as source:
-            if source.count != AEF_DIM:
-                raise ValueError(f"{path}: expected {AEF_DIM} AEF bands, got {source.count}")
-            codes = source.read(window=Window(x, y, w, h))
+        source = self._aef_handle(scene)
+        if source.count != AEF_DIM:
+            raise ValueError(f"{source.name}: expected {AEF_DIM} AEF bands, got {source.count}")
+        codes = source.read(window=Window(x, y, w, h))
         return _resize_codes(codes.astype(np.int8, copy=False))
 
     def _donor(self, chip: Chip, index: int) -> tuple[int, int, np.ndarray]:
