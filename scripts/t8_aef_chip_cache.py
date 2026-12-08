@@ -222,6 +222,13 @@ def main() -> int:
         default=Path("/home/yzhong/rs-eval-cache/t8-aef2017/extract"),
     )
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="acceptance list: verify every scene this manifest expects, not only "
+        "the directories that happen to hold a chips.npz",
+    )
     ap.add_argument("--force", action="store_true")
     ap.add_argument(
         "--verify",
@@ -230,8 +237,17 @@ def main() -> int:
     )
     ap.add_argument("--samples", type=int, default=16, help="windows per scene for --verify")
     args = ap.parse_args()
-    scenes = sorted(p for p in args.extract_root.iterdir() if p.is_dir())
-    scenes = [p for p in scenes if (p / "chips.npz").is_file()]
+    if args.manifest is not None:
+        ids = []
+        with args.manifest.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.strip():
+                    ids.append(json.loads(line)["sample_id"])
+        scenes = [args.extract_root / sample_id for sample_id in ids]
+    else:
+        scenes = sorted(p for p in args.extract_root.iterdir() if p.is_dir())
+    if not args.verify:
+        scenes = [p for p in scenes if (p / "chips.npz").is_file()]
     print(f"{len(scenes)} scenes under {args.extract_root}", flush=True)
 
     if args.verify:

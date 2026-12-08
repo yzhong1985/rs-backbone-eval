@@ -208,21 +208,23 @@ def test_builder_rebuilds_a_same_shape_cache_whose_bytes_changed(tmp_path):
     assert module.build_scene(scene, force=False)[2] == "written"
 
 
-def test_worker_ignores_a_cache_whose_bytes_changed(tmp_path):
-    pytest.importorskip("torch")
-    from lim_worker.t8 import T8AefChips
+def test_run_start_check_refuses_a_cache_whose_bytes_changed(tmp_path):
+    """The worker trusts the run-start check, so that check must be hard."""
+    from lim_worker.t8 import aef_extraction_fingerprint
 
     module = load_cache_module()
     scene = tmp_path / "SCENE"
     rows = [make_scene(scene, (2, 5, 6, 8))]
     assert module.build_scene(scene, force=True)[2] == "written"
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    assert aef_extraction_fingerprint(manifest, tmp_path, 2017)
+
     tampered = np.load(scene / AEF_CHIP_CACHE)
     tampered[:] = 99
     np.save(scene / AEF_CHIP_CACHE, tampered)
-
-    dataset = T8AefChips(tmp_path, rows, sizes=[(224, 224)], aef_root=tmp_path, mode="real")
-    dataset.set_chips(dataset.full_grid())
-    assert int(dataset[0]["aef"].max()) != 99
+    with pytest.raises(RuntimeError, match="cache bytes changed"):
+        aef_extraction_fingerprint(manifest, tmp_path, 2017)
 
 
 def test_verify_reports_a_missing_cache_as_zero_windows(tmp_path):
@@ -255,6 +257,14 @@ def test_extraction_fingerprint_pins_the_scene_sources(tmp_path):
     first = aef_extraction_fingerprint(manifest, tmp_path, 2017)
     assert first == aef_extraction_fingerprint(manifest, tmp_path, 2017)
 
+    # Removing only the metadata must not move the fingerprint: the worker still
+    # reads the same aef10.tif (review 2026-12-08 P1).
+    sidecar = tmp_path / "SCENE_A" / AEF_CHIP_CACHE_SIDECAR
+    keep = sidecar.read_text(encoding="utf-8")
+    sidecar.unlink()
+    assert aef_extraction_fingerprint(manifest, tmp_path, 2017) == first
+    sidecar.write_text(keep, encoding="utf-8")
+
     # A same-year re-extraction of one scene changes its pixels and its identity.
     import rasterio
 
@@ -266,3 +276,50 @@ def test_extraction_fingerprint_pins_the_scene_sources(tmp_path):
 
     with pytest.raises(ValueError, match="year"):
         aef_extraction_fingerprint(manifest, tmp_path, 2018)
+
+
+def test_fingerprint_tracks_pixels_even_when_the_sidecar_is_unchanged(tmp_path):
+    """The reviewer's case: edit aef10.tif, keep the cache metadata.
+
+    The worker falls back to the tif, so the fingerprint must follow the tif.
+    With cache verification on this is a hard error; diagnostics can still see
+    the new identity.
+    """
+    from lim_worker.t8 import aef_extraction_fingerprint
+
+    module = load_cache_module()
+    scene = tmp_path / "SCENE"
+    rows = [make_scene(scene, (2, 5, 6, 8))]
+    assert module.build_scene(scene, force=True)[2] == "written"
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    before = aef_extraction_fingerprint(manifest, tmp_path, 2017)
+
+    import rasterio
+
+    with rasterio.open(scene / "aef10.tif", "r+") as dst:
+        band = dst.read(1)
+        dst.write((band + 1).astype(np.int8), 1)
+
+    with pytest.raises(RuntimeError, match="built from other sources"):
+        aef_extraction_fingerprint(manifest, tmp_path, 2017)
+    after = aef_extraction_fingerprint(manifest, tmp_path, 2017, verify_cache=False)
+    assert after != before
+
+
+def test_verify_reports_a_missing_chips_npz(tmp_path):
+    module = load_cache_module()
+    scene = tmp_path / "SCENE"
+    make_scene(scene, (2, 5, 6, 8))
+    assert module.build_scene(scene, force=True)[2] == "written"
+    (scene / "chips.npz").unlink()
+    assert module.verify_scene(scene, samples=4)[1] == 0
+
+
+def test_zero_aef_arm_does_not_need_an_extraction_fingerprint():
+    from lim_worker.t8 import requires_aef_fingerprint
+
+    assert requires_aef_fingerprint("R", "real")
+    assert requires_aef_fingerprint("R", "shuffle")
+    assert not requires_aef_fingerprint("R", "zero")
+    assert not requires_aef_fingerprint("B0", "real")

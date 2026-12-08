@@ -21,6 +21,7 @@ import io
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -168,12 +169,10 @@ def open_chip_cache(
         return None
     if aef_meta.get("bytes") != stat.st_size or aef_meta.get("mtime_ns") != stat.st_mtime_ns:
         return None
-    # The shape check alone accepted a same-shape cache whose contents were
-    # edited; pin the published bytes (review 2026-12-08 P2). 16 MB per scene,
-    # hashed once per worker per run.
+    # The cache bytes themselves are pinned by aef_extraction_fingerprint() once
+    # per run: hashing 16 MB here would repeat in every DataLoader worker on every
+    # epoch (workers are rebuilt each epoch), so the run-start check owns content.
     if sidecar.get("cache_bytes") != cache_stat.st_size:
-        return None
-    if sidecar.get("cache_sha256") != _sha256_file(cache_path):
         return None
     loaded = np.load(cache_path, mmap_mode="r")
     if loaded.shape != (count, AEF_DIM, AEF_SIZE, AEF_SIZE):
@@ -181,55 +180,83 @@ def open_chip_cache(
     return loaded
 
 
-def _scene_source_identity(directory: Path) -> str:
-    """Cheap identity of one scene's two R1 sources.
+def _scene_identity(directory: Path, *, verify_cache: bool) -> str:
+    """Identity of one scene from the bytes actually on disk.
 
-    Prefers the chip-cache sidecar, which records the full ``aef10.tif`` sha256;
-    without a cache it falls back to the ``chips.npz`` hash plus the raster's
-    size and mtime, which still separates two extractions of the same scene.
+    The first version trusted the cache sidecar, so a stale cache (the worker
+    then falls back to ``aef10.tif``) and a missing sidecar could change what was
+    read without changing the fingerprint (review 2026-12-08 P1). Hash the two
+    R1 sources instead, and when a cache exists require it to match the sources
+    and bytes it claims; ``verify_cache=False`` is for diagnostics only.
     """
     chips_path = directory / "chips.npz"
     aef_path = directory / "aef10.tif"
-    sidecar_path = directory / AEF_CHIP_CACHE_SIDECAR
-    if sidecar_path.is_file():
-        try:
-            sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    chips_sha = _sha256_file(chips_path)
+    aef_sha = _sha256_file(aef_path)
+    if verify_cache:
+        sidecar_path = directory / AEF_CHIP_CACHE_SIDECAR
+        if sidecar_path.is_file():
+            try:
+                sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"{directory.name}: unreadable chip-cache sidecar") from exc
             source = sidecar.get("source") or {}
-            chips = (source.get("chips") or {}).get("sha256")
-            aef = (source.get("aef10") or {}).get("sha256")
-            if chips and aef:
-                return f"{chips}:{aef}"
-        except (OSError, ValueError):
-            pass
-    stat = aef_path.stat()
-    return f"{_sha256_file(chips_path)}:{stat.st_size}:{stat.st_mtime_ns}"
+            if (source.get("chips") or {}).get("sha256") != chips_sha or (
+                source.get("aef10") or {}
+            ).get("sha256") != aef_sha:
+                raise RuntimeError(
+                    f"{directory.name}: chip cache was built from other sources; "
+                    "rebuild it before running"
+                )
+            cache_path = directory / AEF_CHIP_CACHE
+            if sidecar.get("cache_version") != AEF_CHIP_CACHE_VERSION:
+                raise RuntimeError(f"{directory.name}: chip cache version is stale; rebuild it")
+            if not cache_path.is_file() or sidecar.get("cache_sha256") != _sha256_file(cache_path):
+                raise RuntimeError(f"{directory.name}: chip cache bytes changed; rebuild it")
+    return f"{chips_sha}:{aef_sha}"
 
 
-def aef_extraction_fingerprint(manifest: Path, aef_root: Path, year: int) -> str:
-    """Identity of the whole R1 extraction a run reads.
+def aef_extraction_fingerprint(
+    manifest: Path, aef_root: Path, year: int, *, verify_cache: bool = True
+) -> str:
+    """Identity of the whole R1 extraction a run reads, from the current files.
 
-    Covers the scene set (manifest), the declared AEF year and each scene's two
-    source fingerprints. The locked evaluate refuses a same-year extraction
-    whose fingerprint differs, so training and test cannot silently read two
-    different R1 copies (review 2026-12-08 P2).
+    Covers the scene set (manifest), the declared AEF year and the actual
+    ``chips.npz``/``aef10.tif`` bytes of every scene. With ``verify_cache`` a
+    stale chip cache is a hard error rather than a silent fallback, so training
+    and locked evaluation cannot disagree about which pixels they read.
     """
-    entries: list[str] = []
+    rows: list[dict] = []
     with Path(manifest).open("r", encoding="utf-8") as handle:
         for line in handle:
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            directory = Path(aef_root) / row["sample_id"]
-            summary_path = directory / "summary.json"
-            summary = json.loads(summary_path.read_text(encoding="utf-8"))
-            recorded = summary.get("aef_year")
-            if recorded is None or int(recorded) != int(year):
-                raise ValueError(
-                    f"{row['sample_id']}: extraction year {recorded!r}, expected {year}"
-                )
-            entries.append(f"{row['sample_id']}:{_scene_source_identity(directory)}")
-    entries.sort()
+            if line.strip():
+                rows.append(json.loads(line))
+    rows.sort(key=lambda row: row["sample_id"])
+
+    def one(row: dict) -> str:
+        directory = Path(aef_root) / row["sample_id"]
+        summary_path = directory / "summary.json"
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        recorded = summary.get("aef_year")
+        if recorded is None or int(recorded) != int(year):
+            raise ValueError(f"{row['sample_id']}: extraction year {recorded!r}, expected {year}")
+        return f"{row['sample_id']}:{_scene_identity(directory, verify_cache=verify_cache)}"
+
+    # Hashing ~400 MB per scene releases the GIL, so a thread pool turns a minute
+    # of serial I/O into a few seconds on NVMe.
+    workers = min(8, max(1, len(rows)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        entries = list(pool.map(one, rows))
     return hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
+
+
+def requires_aef_fingerprint(arm: str, aef_mode: str) -> bool:
+    """Whether evaluate must check the R1 extraction identity.
+
+    The zero-AEF arm never reads AEF pixels (its input is constant zeros), so an
+    older run of it stays re-evaluable; real and shuffled AEF runs may not.
+    """
+    return arm == "R" and aef_mode != "zero"
 
 
 class T8AefChips(Gf2Chips):
@@ -837,16 +864,17 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         if not aef_root.is_dir():
             raise FileNotFoundError(f"T8 AEF extraction root not found: {aef_root}")
         aef_year = protocol.aef_year or 2017
-        expected = tags.get("aef_fingerprint") or ""
-        if not expected:
-            raise RuntimeError(f"{train_run} has no recorded AEF extraction fingerprint")
-        current = aef_extraction_fingerprint(Path(request.manifest_path), aef_root, aef_year)
-        if current != expected:
-            raise RuntimeError(
-                f"{train_run} was trained on a different R1 extraction "
-                f"(fingerprint {expected[:12]} != {current[:12]})"
-            )
-        aef_fingerprint = current
+        if requires_aef_fingerprint(arm, aef_mode):
+            expected = tags.get("aef_fingerprint") or ""
+            if not expected:
+                raise RuntimeError(f"{train_run} has no recorded AEF extraction fingerprint")
+            current = aef_extraction_fingerprint(Path(request.manifest_path), aef_root, aef_year)
+            if current != expected:
+                raise RuntimeError(
+                    f"{train_run} was trained on a different R1 extraction "
+                    f"(fingerprint {expected[:12]} != {current[:12]})"
+                )
+            aef_fingerprint = current
     test_ds = chips_for(
         Path(request.manifest_path),
         "test",
