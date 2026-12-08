@@ -314,6 +314,7 @@ def test_estimate_offset_survives_a_half_emptied_by_the_intersection() -> None:
     )
     assert est["f_peak"] is None
     assert est["margin"] == 0.0
+    assert est["n"] == est["n_fit"] == est["n_eval"] == 0
 
 
 def test_estimate_offset_survives_a_single_class_train_half() -> None:
@@ -333,6 +334,7 @@ def test_estimate_offset_survives_a_single_class_train_half() -> None:
         features, labels, np.ones((h, w), dtype=bool), fit, eval_, stride=8, min_points=200
     )
     assert est["f_peak"] is None
+    assert est["n"] == est["n_fit"] == est["n_eval"] == 0
 
 
 def _fake_finished_scene(module, root, *, split="train"):
@@ -732,3 +734,28 @@ def test_sha_streams_instead_of_reading_the_whole_file(tmp_path, monkeypatch) ->
     tracemalloc.stop()
     assert digest == hashlib.sha256(payload).hexdigest()
     assert peak < 8 << 20, peak
+
+
+def test_resume_state_treats_a_null_probe_dem_list_as_stale(tmp_path) -> None:
+    """review round-8 P3: summary.json is untrusted. A null dem_tiles_probe
+    used to raise TypeError out of --all and stop every later scene; it must
+    mark only this scene stale."""
+    module = load_module()
+    import json
+
+    scene_dir, row, fbp, tiles, dem, summary = _fake_finished_scene(module, tmp_path)
+    summary["inputs"]["dem_tiles_probe"] = None
+    (scene_dir / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+
+    fresh, why = module._resume_state(
+        scene_dir / "summary.json",
+        scene_dir,
+        row,
+        year=2017,
+        script_sha=module._extract_fingerprint(),
+        fbp_root=fbp,
+        tiles_dir=tiles,
+        dem_dir=dem,
+    )
+    assert not fresh
+    assert "summary malformed" in why

@@ -794,6 +794,47 @@ def _resume_state(
 ) -> tuple[bool, str]:
     """(fresh, reason) describing whether a finished scene can be skipped.
 
+    review round-8 P3: summary.json is untrusted on-disk state. A malformed
+    field (e.g. ``dem_tiles_probe: null``) used to raise TypeError out of
+    --all and stop every later scene. Any structural/type error now marks
+    only this scene stale so the batch re-extracts it and continues.
+
+    The detailed checks live in _resume_checked; see its docstring.
+    """
+    try:
+        return _resume_checked(
+            summary_path,
+            scene_dir,
+            row,
+            year=year,
+            script_sha=script_sha,
+            fbp_root=fbp_root,
+            tiles_dir=tiles_dir,
+            dem_dir=dem_dir,
+            tile_bounds_fn=tile_bounds_fn,
+            dem_names_fn=dem_names_fn,
+            hash_cache=hash_cache,
+        )
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, OverflowError) as exc:
+        return False, f"summary malformed ({type(exc).__name__}: {exc})"
+
+
+def _resume_checked(
+    summary_path: Path,
+    scene_dir: Path,
+    row: dict,
+    *,
+    year: int,
+    script_sha: str,
+    fbp_root: Path,
+    tiles_dir: Path,
+    dem_dir: Path,
+    tile_bounds_fn=None,
+    dem_names_fn=None,
+    hash_cache: dict | None = None,
+) -> tuple[bool, str]:
+    """The detailed resume checks; may raise on a malformed summary.
+
     review round-5 P1/P2: the check covers per-product byte sizes AND content
     hashes, the image/label/RPC fingerprints, the DEM and AEF directories,
     the split, the year, the extract version and the script fingerprint.
