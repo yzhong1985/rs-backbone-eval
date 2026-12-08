@@ -323,3 +323,48 @@ def test_zero_aef_arm_does_not_need_an_extraction_fingerprint():
     assert requires_aef_fingerprint("R", "shuffle")
     assert not requires_aef_fingerprint("R", "zero")
     assert not requires_aef_fingerprint("B0", "real")
+
+
+def test_worker_ignores_an_equal_length_cache_replacement(tmp_path):
+    """review 2026-12-08 P2: a same-size swap after the run-start check."""
+    pytest.importorskip("torch")
+    from lim_worker.t8 import T8AefChips
+
+    module = load_cache_module()
+    scene = tmp_path / "SCENE"
+    rows = [make_scene(scene, (2, 5, 6, 8))]
+    assert module.build_scene(scene, force=True)[2] == "written"
+    replaced = np.full(np.load(scene / AEF_CHIP_CACHE).shape, 99, dtype=np.int8)
+    np.save(scene / AEF_CHIP_CACHE, replaced)
+
+    dataset = T8AefChips(tmp_path, rows, sizes=[(224, 224)], aef_root=tmp_path, mode="real")
+    dataset.set_chips(dataset.full_grid())
+    assert int(dataset[0]["aef"].max()) != 99
+
+
+def test_training_fingerprint_leaves_the_test_scenes_untouched(tmp_path):
+    """review 2026-12-08 P2: training must not open test imagery."""
+    from lim_worker.t8 import aef_extraction_fingerprint
+
+    module = load_cache_module()
+    rows = []
+    for name, split in (("SCENE_A", "train"), ("SCENE_B", "test")):
+        scene = tmp_path / name
+        make_scene(scene, (2, 5, 6, 8))
+        assert module.build_scene(scene, force=True)[2] == "written"
+        rows.append({"sample_id": name, "split": split})
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    train_only = aef_extraction_fingerprint(
+        manifest, tmp_path, 2017, splits=("train", "validation")
+    )
+    for name in ("chips.npz", "aef10.tif", "summary.json", AEF_CHIP_CACHE, AEF_CHIP_CACHE_SIDECAR):
+        (tmp_path / "SCENE_B" / name).unlink()
+
+    assert (
+        aef_extraction_fingerprint(manifest, tmp_path, 2017, splits=("train", "validation"))
+        == train_only
+    )
+    with pytest.raises(FileNotFoundError):
+        aef_extraction_fingerprint(manifest, tmp_path, 2017)

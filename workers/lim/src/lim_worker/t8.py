@@ -169,10 +169,13 @@ def open_chip_cache(
         return None
     if aef_meta.get("bytes") != stat.st_size or aef_meta.get("mtime_ns") != stat.st_mtime_ns:
         return None
-    # The cache bytes themselves are pinned by aef_extraction_fingerprint() once
-    # per run: hashing 16 MB here would repeat in every DataLoader worker on every
-    # epoch (workers are rebuilt each epoch), so the run-start check owns content.
+    # The run-start fingerprint owns content hashing (16 MB per scene would repeat
+    # in every DataLoader worker on every epoch), but an equal-length replacement
+    # after the check must still be caught: pin the size, mtime and inode shape of
+    # the published file (review 2026-12-08 P2).
     if sidecar.get("cache_bytes") != cache_stat.st_size:
+        return None
+    if sidecar.get("cache_mtime_ns") != cache_stat.st_mtime_ns:
         return None
     loaded = np.load(cache_path, mmap_mode="r")
     if loaded.shape != (count, AEF_DIM, AEF_SIZE, AEF_SIZE):
@@ -217,20 +220,32 @@ def _scene_identity(directory: Path, *, verify_cache: bool) -> str:
 
 
 def aef_extraction_fingerprint(
-    manifest: Path, aef_root: Path, year: int, *, verify_cache: bool = True
+    manifest: Path,
+    aef_root: Path,
+    year: int,
+    *,
+    splits: tuple[str, ...] | None = None,
+    verify_cache: bool = True,
 ) -> str:
-    """Identity of the whole R1 extraction a run reads, from the current files.
+    """Identity of the R1 extraction a run reads, from the current files.
 
-    Covers the scene set (manifest), the declared AEF year and the actual
-    ``chips.npz``/``aef10.tif`` bytes of every scene. With ``verify_cache`` a
-    stale chip cache is a hard error rather than a silent fallback, so training
-    and locked evaluation cannot disagree about which pixels they read.
+    Covers the chosen scenes (manifest, optionally filtered by split), the
+    declared AEF year and the actual ``chips.npz``/``aef10.tif`` bytes. Training
+    passes train/validation only so it never touches test imagery; the locked
+    evaluate re-checks those and fingerprints the test split separately
+    (review 2026-12-08 P2). With ``verify_cache`` a stale chip cache is a hard
+    error rather than a silent fallback.
     """
     rows: list[dict] = []
     with Path(manifest).open("r", encoding="utf-8") as handle:
         for line in handle:
             if line.strip():
                 rows.append(json.loads(line))
+    if splits is not None:
+        wanted = {split.lower() for split in splits}
+        rows = [row for row in rows if str(row.get("split", "")).lower() in wanted]
+        if not rows:
+            raise ValueError(f"manifest has no {sorted(wanted)} scenes")
     rows.sort(key=lambda row: row["sample_id"])
 
     def one(row: dict) -> str:
@@ -573,7 +588,10 @@ def train_t8(
     aef_fingerprint = ""
     if use_aef:
         aef_fingerprint = aef_extraction_fingerprint(
-            Path(manifest), Path(aef_root), aef_year or 2017
+            Path(manifest),
+            Path(aef_root),
+            aef_year or 2017,
+            splits=("train", "validation"),
         )
     train_ds = chips_for(
         manifest,
@@ -857,6 +875,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     aef_root = None
     aef_year = None
     aef_fingerprint = ""
+    aef_test_fingerprint = ""
     if arm == "R":
         aef_root = Path(
             os.environ.get("RS_EVAL_T8_AEF_ROOT", "/home/yzhong/rs-eval-cache/t8-aef2017/extract")
@@ -868,13 +887,23 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             expected = tags.get("aef_fingerprint") or ""
             if not expected:
                 raise RuntimeError(f"{train_run} has no recorded AEF extraction fingerprint")
-            current = aef_extraction_fingerprint(Path(request.manifest_path), aef_root, aef_year)
+            current = aef_extraction_fingerprint(
+                Path(request.manifest_path),
+                aef_root,
+                aef_year,
+                splits=("train", "validation"),
+            )
             if current != expected:
                 raise RuntimeError(
                     f"{train_run} was trained on a different R1 extraction "
                     f"(fingerprint {expected[:12]} != {current[:12]})"
                 )
             aef_fingerprint = current
+            # The test scenes were never opened during training; fingerprint them
+            # here so the evaluation record pins the pixels it actually scored.
+            aef_test_fingerprint = aef_extraction_fingerprint(
+                Path(request.manifest_path), aef_root, aef_year, splits=("test",)
+            )
     test_ds = chips_for(
         Path(request.manifest_path),
         "test",
@@ -914,6 +943,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
             "aef_root": str(aef_root) if aef_root is not None else "",
             "aef_fingerprint": aef_fingerprint,
+            "aef_test_fingerprint": aef_test_fingerprint,
             "smoke": "yes" if smoke else "no",
         }
     )

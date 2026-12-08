@@ -101,7 +101,10 @@ def _cache_is_current(scene_dir: Path, chips_path: Path, aef_path: Path, count: 
     aef_meta = source.get("aef10") or {}
     if aef_meta.get("bytes") != stat.st_size or aef_meta.get("mtime_ns") != stat.st_mtime_ns:
         return False
-    if sidecar.get("cache_bytes") != cache_path.stat().st_size:
+    stat = cache_path.stat()
+    if sidecar.get("cache_bytes") != stat.st_size:
+        return False
+    if sidecar.get("cache_mtime_ns") != stat.st_mtime_ns:
         return False
     if sidecar.get("cache_sha256") != _sha256(cache_path):
         return False
@@ -158,6 +161,7 @@ def build_scene(scene_dir: Path, force: bool) -> tuple[str, int, str]:
                 "aef_dim": int(bands),
                 "aef_size": AEF_SIZE,
                 "cache_bytes": stat.st_size,
+                "cache_mtime_ns": stat.st_mtime_ns,
                 "cache_sha256": _sha256(cache_path),
                 "crs": crs,
                 "source": _source_meta(chips_path, aef_path),
