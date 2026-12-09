@@ -208,3 +208,21 @@ def test_inject_mode_is_part_of_the_arm_identity():
 
     with pytest.raises(ValueError, match="inject_mode"):
         ArmModel("R", CHANNELS, NUM_CLASSES, inject_mode="bogus")
+
+
+def test_runner_t8_allowlist_is_single_sourced():
+    """The runner used to keep its own hardcoded T8 allowlist and drifted behind
+    t8.T8_TRAIN_PROTOCOLS; gate/FiLM/adaLN and the fine-tune pair were refused
+    with "runs under [...]" (2026-12-09). It must be the same set."""
+    from lim_worker import runner, t8
+
+    assert set(runner.TASK_PROTOCOLS["T8"]) == set(t8.T8_TRAIN_PROTOCOLS)
+    for protocol_id in (
+        "lim_t8_r_gate",
+        "lim_t8_r_film",
+        "lim_t8_r_adaln",
+        "lim_t8_finetune_r",
+        "lim_t8_finetune_zero",
+        "lim_t8_r_e100",
+    ):
+        assert protocol_id in runner.TASK_PROTOCOLS["T8"], protocol_id

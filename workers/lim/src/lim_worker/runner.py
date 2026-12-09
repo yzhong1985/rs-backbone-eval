@@ -22,6 +22,7 @@ from rs_backbone_eval.worker_runtime import RunWriter, emit_event
 if __package__ in (None, ""):  # executed as a plain script
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from lim_worker.mit import load_encoder, mit_huge
+    from lim_worker.t8 import T8_TRAIN_PROTOCOLS
     from lim_worker.t9 import LimSegmentation, load_rows, tile_geometry, train_t9
     from lim_worker.t10 import train_t10
     from rs_backbone_eval.data.isaid_io import read_rgb
@@ -29,6 +30,7 @@ else:
     from rs_backbone_eval.data.isaid_io import read_rgb
 
     from .mit import load_encoder, mit_huge
+    from .t8 import T8_TRAIN_PROTOCOLS
     from .t9 import LimSegmentation, load_rows, tile_geometry, train_t9
     from .t10 import train_t10
 
@@ -52,18 +54,12 @@ EVALUATE_PROTOCOL_IDS = FUSION_PROTOCOL_IDS | {"whu_ft_nir4", "whu_ft_dofa_head"
 # Each task has its own protocol family: sharing one would let a segmentation
 # run be recorded under a detection protocol id (and vice versa).
 TASK_PROTOCOLS = {
-    # T8 (Five-Billion-Pixels, GF-2 out of domain): LIM full fine-tune with a UPerNet head.
-    "T8": {
-        "lim_t8_finetune",
-        "lim_t8_finetune_cos",
-        "lim_t8_frozen",
-        "lim_t8_r",
-        "lim_t8_r_null_zero",
-        "lim_t8_r_null_shuffle",
-        "lim_t8_sweep_bb1e5_e20",
-        "lim_t8_sweep_bb5e5_e20",
-        "lim_t8_sweep_bb1e4_e20",
-    },
+    # T8 (Five-Billion-Pixels, GF-2 out of domain): single-sourced from
+    # t8.T8_TRAIN_PROTOCOLS. A hardcoded copy here drifted behind the arm specs
+    # once (2026-12-09: gate/FiLM/adaLN and the fine-tune pair were refused with
+    # "runs under [...], got lim_t8_r_gate"), so every T8 protocol change must
+    # land in t8.py only.
+    "T8": set(T8_TRAIN_PROTOCOLS),
     "T9": {"upernet_frozen", "upernet_finetune"},
     "T10": {"rotated_frozen", "rotated_finetune"},
     # T11 LIM variants: each protocol is its own temporal-aggregation recipe,
