@@ -1,7 +1,8 @@
 protocol_id: lim_t8_r_null_zero_e100
 # Zero-AEF structure control at the same double budget as lim_t8_r_e100.
 # R-e100 minus zero-e100 is the AEF content effect with the budget question
-# controlled. Pre-declared statistic: mean of the LAST 10 epochs.
+# controlled. Pre-declared readout: ep41-50 mean vs ep91-100 mean within the run;
+# best-epoch location is descriptive only.
 regime: frozen_probe
 train_backbone: false
 train_head: true

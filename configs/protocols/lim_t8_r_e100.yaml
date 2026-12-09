@@ -3,8 +3,11 @@ protocol_id: lim_t8_r_e100
 # AEF 2017 at stage 3/4, head lr 1e-3 constant) except epochs: 100. Motivation:
 # across seeds 17/42/73 the R arm's best validation epoch lands at 39-49, at
 # the budget edge, while B0 peaks around epoch 10 and decays. Pre-declared
-# statistic for the cross-budget comparison: the mean of the LAST 10 epochs
-# (best-val inflates with more epochs). Separate protocol id, never mixed with
+# cross-budget readout: compare the ep41-50 mean against the ep91-100 mean
+# WITHIN one run - equal windows on one curve, no selection-count bias - and
+# report the best epoch's location as descriptive only. Cross-budget
+# best-vs-best is forbidden: the max of 100 draws beats the max of 50 by
+# construction (~0.7 pt at sigma=3 pt). Separate protocol id, never mixed with
 # the 50-epoch cell. Panel: diagnostic.
 regime: frozen_probe
 train_backbone: false

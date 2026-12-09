@@ -2,7 +2,8 @@ protocol_id: lim_t8_frozen_e100
 # Image-only frozen baseline at the same double budget. B0 peaked at epoch 10-15
 # and decayed at 50 epochs; this run tells whether it keeps decaying, recovers,
 # or plateaus, so the R-e100 comparison has a same-budget baseline.
-# Pre-declared statistic: mean of the LAST 10 epochs.
+# Pre-declared readout: ep41-50 mean vs ep91-100 mean within the run;
+# best-epoch location is descriptive only.
 regime: frozen_probe
 train_backbone: false
 train_head: true
