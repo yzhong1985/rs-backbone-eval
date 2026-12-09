@@ -1,0 +1,19 @@
+protocol_id: lim_t8_finetune_r
+# LIM MiT-Huge full fine-tune on T8 (Five-Billion-Pixels) with real AEF 2017
+# injected at stage 3/4 through the same zero-initialised MLP injector as
+# lim_t8_r. Rates, warm-up/cosine schedule and 50-epoch budget are identical to
+# lim_t8_finetune_cos, so FT-R vs FT-B0 differs only in the AEF input. Panel:
+# temporal-mismatch diagnostic, never a headline/D1 cell.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+aef_year: 2017
+seeds: [17, 42, 73]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 50
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T8]
