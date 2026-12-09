@@ -727,6 +727,19 @@ def train_t8(
         if miou > best:
             best, best_epoch = miou, epoch + 1
             torch.save(state, out / "best.pt")
+    if use_aef:
+        # The start fingerprint is recorded, but the directory is not immutable:
+        # a mid-run cache rebuild would be read by later DataLoader workers while
+        # the ledger keeps the old identity. Fail the run instead of letting it
+        # complete on mixed data (review 2026-12-09 round 6).
+        after = aef_extraction_fingerprint(
+            Path(manifest),
+            Path(aef_root),
+            aef_year or 2017,
+            splits=("train", "validation"),
+        )
+        if after != aef_fingerprint:
+            raise RuntimeError("the R1 extraction changed during training; results are invalid")
     return {
         "best_mean_iou": best,
         "best_epoch": best_epoch,
@@ -970,6 +983,15 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     )
     started = time.time()
     miou = _evaluate(encoder, model, loader, mean, std, use_aef=arm == "R")
+    if requires_aef_fingerprint(arm, aef_mode):
+        after = aef_extraction_fingerprint(
+            Path(request.manifest_path), aef_root, aef_year, splits=("train", "validation")
+        )
+        after_test = aef_extraction_fingerprint(
+            Path(request.manifest_path), aef_root, aef_year, splits=("test",)
+        )
+        if after != aef_fingerprint or after_test != aef_test_fingerprint:
+            raise RuntimeError("the R1 extraction changed during evaluation; results are invalid")
     writer.attach_checkpoint(checkpoint)
     writer.add_metrics(
         to_metric_records(

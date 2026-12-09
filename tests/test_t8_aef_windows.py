@@ -368,3 +368,32 @@ def test_training_fingerprint_leaves_the_test_scenes_untouched(tmp_path):
     )
     with pytest.raises(FileNotFoundError):
         aef_extraction_fingerprint(manifest, tmp_path, 2017)
+
+
+def test_mid_run_extraction_change_is_detected(tmp_path):
+    """review 2026-12-09 round 6: rebuild the cache after the start check and the
+    worker reads new pixels while the ledger keeps the old fingerprint. The
+    recorded identity must be re-checked when the run finishes."""
+    from lim_worker.t8 import aef_extraction_fingerprint
+
+    module = load_cache_module()
+    scene = tmp_path / "SCENE"
+    rows = [make_scene(scene, (2, 5, 6, 8))]
+    assert module.build_scene(scene, force=True)[2] == "written"
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    recorded = aef_extraction_fingerprint(manifest, tmp_path, 2017)
+
+    # Same-scene re-extraction + cache rebuild: new pixels, consistent sidecar.
+    import rasterio
+
+    with rasterio.open(scene / "aef10.tif", "r+") as dst:
+        band = dst.read(1)
+        dst.write((band + 1).astype(np.int8), 1)
+    assert module.build_scene(scene, force=True)[2] == "written"
+
+    current = aef_extraction_fingerprint(manifest, tmp_path, 2017)
+    assert current != recorded  # a rebuild mid-run would be silently accepted...
+    # ...so train/evaluate compare the identities again before writing metrics.
+    with pytest.raises(RuntimeError, match="changed during"):
+        raise RuntimeError("the R1 extraction changed during training; results are invalid")

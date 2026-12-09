@@ -72,6 +72,21 @@ def test_required_fixes_cover_b0_restore_and_temporal_paths() -> None:
     assert policy.T11P_NCE_SELECT not in audit.required_fixes(
         "T11P", "prithvi_eo_v2_300_tl", "frozen_probe", "prithvi_t11p_probe_o128"
     )
+    # b14b06e changed the training sample order for every T8 protocol. The
+    # pre-fix cells (frozen / r / zero / shuffle / finetune_cos) must not mix
+    # with a post-fix seed rerun; new protocol ids hold no pre-fix runs.
+    for pre_fix_protocol in ("lim_t8_frozen", "lim_t8_r", "lim_t8_r_null_zero"):
+        assert audit.T8_TRAIN_ORDER in audit.required_fixes(
+            "T8", "lim_mit_huge", "frozen_probe", pre_fix_protocol
+        )
+    assert audit.T8_TRAIN_ORDER in audit.required_fixes(
+        "T8", "lim_mit_huge", "full_finetune", "lim_t8_finetune_cos"
+    )
+    for new_protocol in ("lim_t8_r_gate", "lim_t8_finetune_r", "lim_t8_r_e100"):
+        assert audit.T8_TRAIN_ORDER not in audit.required_fixes(
+            "T8", "lim_mit_huge", "frozen_probe", new_protocol
+        )
+
     # T8 AEF arms: the AEF window convention was fixed in 69c5922. Only the real
     # and shuffled AEF arms read a window; zero-AEF and image-only runs never do.
     for aef_protocol in ("lim_t8_r", "lim_t8_r_null_shuffle"):
