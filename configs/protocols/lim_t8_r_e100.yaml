@@ -1,0 +1,19 @@
+protocol_id: lim_t8_r_e100
+# T8 R at double budget: identical to lim_t8_r (frozen LIM + UPerNet head + real
+# AEF 2017 at stage 3/4, head lr 1e-3 constant) except epochs: 100. Motivation:
+# across seeds 17/42/73 the R arm's best validation epoch lands at 39-49, at
+# the budget edge, while B0 peaks around epoch 10 and decays. Pre-declared
+# statistic for the cross-budget comparison: the mean of the LAST 10 epochs
+# (best-val inflates with more epochs). Separate protocol id, never mixed with
+# the 50-epoch cell. Panel: diagnostic.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+aef_year: 2017
+seeds: [17]
+learning_rate: 0.001
+epochs: 100
+workers: [lim]
+tasks: [T8]

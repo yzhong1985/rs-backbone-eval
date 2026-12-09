@@ -1,0 +1,15 @@
+protocol_id: lim_t8_r_null_zero_e100
+# Zero-AEF structure control at the same double budget as lim_t8_r_e100.
+# R-e100 minus zero-e100 is the AEF content effect with the budget question
+# controlled. Pre-declared statistic: mean of the LAST 10 epochs.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+aef_year: 2017
+seeds: [17]
+learning_rate: 0.001
+epochs: 100
+workers: [lim]
+tasks: [T8]

@@ -66,6 +66,10 @@ T8_ARM_SPECS = {
     "lim_t8_r_adaln": {"arm": "R", "aef": "real", "inject": "adaln"},
     "lim_t8_r_null_zero": {"arm": "R", "aef": "zero", "inject": "mlp"},
     "lim_t8_r_null_shuffle": {"arm": "R", "aef": "shuffle", "inject": "mlp"},
+    # Double-budget variants: same recipes, epochs 100. Separate cells; the
+    # pre-declared cross-budget statistic is the mean of the last 10 epochs.
+    "lim_t8_r_e100": {"arm": "R", "aef": "real", "inject": "mlp"},
+    "lim_t8_r_null_zero_e100": {"arm": "R", "aef": "zero", "inject": "mlp"},
     # Full fine-tune pair: same recipe as lim_t8_finetune_cos, AEF on vs zero.
     "lim_t8_finetune_r": {"arm": "R", "aef": "real", "inject": "mlp"},
     "lim_t8_finetune_zero": {"arm": "R", "aef": "zero", "inject": "mlp"},
@@ -75,6 +79,7 @@ T8_TRAIN_PROTOCOLS = frozenset(
         "lim_t8_finetune",
         "lim_t8_finetune_cos",
         "lim_t8_frozen",
+        "lim_t8_frozen_e100",
         "lim_t8_sweep_bb1e5_e20",
         "lim_t8_sweep_bb5e5_e20",
         "lim_t8_sweep_bb1e4_e20",
@@ -83,7 +88,13 @@ T8_TRAIN_PROTOCOLS = frozenset(
 )
 # Protocols whose validation-selected checkpoint may be scored on the locked test split.
 T8_EVALUATE_PROTOCOLS = frozenset(
-    {"lim_t8_finetune", "lim_t8_finetune_cos", "lim_t8_frozen", *T8_ARM_SPECS}
+    {
+        "lim_t8_finetune",
+        "lim_t8_finetune_cos",
+        "lim_t8_frozen",
+        "lim_t8_frozen_e100",
+        *T8_ARM_SPECS,
+    }
 )
 # The R1 AEF window is ~18x18 cells for a 224 px GF-2 chip. Resize every window
 # to this fixed grid so chips from different scenes batch together; the

@@ -1,0 +1,15 @@
+protocol_id: lim_t8_frozen_e100
+# Image-only frozen baseline at the same double budget. B0 peaked at epoch 10-15
+# and decayed at 50 epochs; this run tells whether it keeps decaying, recovers,
+# or plateaus, so the R-e100 comparison has a same-budget baseline.
+# Pre-declared statistic: mean of the LAST 10 epochs.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+seeds: [17]
+learning_rate: 0.001
+epochs: 100
+workers: [lim]
+tasks: [T8]
