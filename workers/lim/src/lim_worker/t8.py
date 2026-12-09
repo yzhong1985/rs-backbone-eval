@@ -58,9 +58,14 @@ NUM_CLASSES = 25  # 0 (unused, ignored) and 1..24 land-cover classes
 # Protocols that train T8: the formal recipes, the learning-rate screen points,
 # and the AEF R arms (real / zero / shuffled).
 T8_ARM_SPECS = {
-    "lim_t8_r": {"arm": "R", "aef": "real"},
-    "lim_t8_r_null_zero": {"arm": "R", "aef": "zero"},
-    "lim_t8_r_null_shuffle": {"arm": "R", "aef": "shuffle"},
+    "lim_t8_r": {"arm": "R", "aef": "real", "inject": "mlp"},
+    # Same levels (stage 3/4, stride 16/32) and the same AEF decoder; only the
+    # conditioning module changes (gate / FiLM / adaLN-Zero).
+    "lim_t8_r_gate": {"arm": "R", "aef": "real", "inject": "gate"},
+    "lim_t8_r_film": {"arm": "R", "aef": "real", "inject": "film"},
+    "lim_t8_r_adaln": {"arm": "R", "aef": "real", "inject": "adaln"},
+    "lim_t8_r_null_zero": {"arm": "R", "aef": "zero", "inject": "mlp"},
+    "lim_t8_r_null_shuffle": {"arm": "R", "aef": "shuffle", "inject": "mlp"},
 }
 T8_TRAIN_PROTOCOLS = frozenset(
     {
@@ -100,9 +105,11 @@ def build_encoder(checkpoint: Path, in_chans: int = 4) -> torch.nn.Module:
     return encoder
 
 
-def build_model(checkpoint: Path, arm: str = "B0") -> tuple[torch.nn.Module, ArmModel]:
+def build_model(
+    checkpoint: Path, arm: str = "B0", inject: str = "mlp"
+) -> tuple[torch.nn.Module, ArmModel]:
     """Four-band encoder and a UPerNet head with NUM_CLASSES outputs."""
-    return build_encoder(checkpoint, 4), ArmModel(arm, CHANNELS, NUM_CLASSES)
+    return build_encoder(checkpoint, 4), ArmModel(arm, CHANNELS, NUM_CLASSES, inject_mode=inject)
 
 
 def _resize_codes(codes: np.ndarray, size: int = AEF_SIZE) -> np.ndarray:
@@ -564,6 +571,7 @@ def train_t8(
     aef_root: Path | None = None,
     aef_mode: str = "real",
     aef_year: int | None = None,
+    inject: str = "mlp",
     on_epoch=None,
 ) -> dict:
     """Train the four-band LIM encoder and UPerNet head on T8.
@@ -618,7 +626,7 @@ def train_t8(
     mean = torch.tensor(mean_np, device=device).view(1, 4, 1, 1)
     std = torch.tensor(std_np, device=device).view(1, 4, 1, 1)
 
-    encoder, model = build_model(checkpoint, arm)
+    encoder, model = build_model(checkpoint, arm, inject)
     encoder, model = encoder.to(device), model.to(device)
     # A frozen backbone gets no gradients and no optimizer state; only the head
     # (and, for R, the zero-initialised AEF injectors) is trained.
@@ -731,6 +739,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
     spec = T8_ARM_SPECS.get(protocol.protocol_id, {"arm": "B0", "aef": "real"})
     arm = spec["arm"]
     aef_mode = spec.get("aef", "real")
+    inject = spec.get("inject", "mlp")
     aef_root = None
     aef_year = None
     if arm == "R":
@@ -761,6 +770,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         aef_root=aef_root,
         aef_mode=aef_mode,
         aef_year=aef_year,
+        inject=inject,
         on_epoch=lambda epoch, miou: writer.add_curve("mean_iou", "validation", epoch, miou),
     )
     best_path = writer.run_dir / "t8" / "best.pt"
@@ -783,6 +793,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
             "input_bands": "4",
             "arm": arm,
             "aef_mode": aef_mode if arm == "R" else "none",
+            "inject_mode": inject if arm == "R" else "none",
             "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
             "aef_root": str(aef_root) if aef_root is not None else "",
             "aef_fingerprint": summary["aef_extraction_fingerprint"],
@@ -856,12 +867,18 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     spec = T8_ARM_SPECS.get(protocol.protocol_id, {"arm": "B0", "aef": "real"})
     arm = spec["arm"]
     aef_mode = spec.get("aef", "real")
+    inject = spec.get("inject", "mlp")
     tags = record.get("tags") or {}
     if arm == "R" and tags.get("arm") != "R":
         raise RuntimeError(f"{train_run} was not trained as the R arm")
+    if arm == "R" and tags.get("inject_mode", "mlp") != inject:
+        raise RuntimeError(
+            f"{train_run} trained inject_mode {tags.get('inject_mode', 'mlp')!r}, "
+            f"protocol asks for {inject!r}"
+        )
     encoder = mit_huge(in_chans=4)
     encoder.load_state_dict(state["encoder"], strict=True)
-    model = ArmModel(arm, CHANNELS, NUM_CLASSES)
+    model = ArmModel(arm, CHANNELS, NUM_CLASSES, inject_mode=inject)
     model.head.load_state_dict(state["head"], strict=True)
     if arm == "R":
         if state.get("injectors") is None:
@@ -940,6 +957,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             "evaluate_seconds": f"{time.time() - started:.1f}",
             "arm": arm,
             "aef_mode": aef_mode if arm == "R" else "none",
+            "inject_mode": inject if arm == "R" else "none",
             "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
             "aef_root": str(aef_root) if aef_root is not None else "",
             "aef_fingerprint": aef_fingerprint,

@@ -180,3 +180,31 @@ def test_locked_evaluate_covers_the_t8_aef_arms():
         assert supports_locked_evaluate("T8", protocol_id), protocol_id
     assert not supports_locked_evaluate("T8", "lim_t8_sweep_bb1e5_e20")
     assert not supports_locked_evaluate("T3", "lim_t8_frozen")
+
+
+@pytest.mark.parametrize("mode", ["gate", "film", "adaln"])
+def test_condition_injectors_start_as_an_exact_b0_model(mode):
+    """gate / FiLM / adaLN must also leave the initial logits identical to B0."""
+    from lim_worker.arms import ArmModel
+    from lim_worker.t8 import CHANNELS, NUM_CLASSES
+
+    model = ArmModel("R", CHANNELS, NUM_CLASSES, inject_mode=mode).eval()
+    feats = [
+        torch.randn(1, channels, 224 // stride, 224 // stride)
+        for channels, stride in zip(CHANNELS, (4, 8, 16, 32), strict=True)
+    ]
+    image = torch.zeros(1, 4, 224, 224)
+    aef = torch.randn(1, 64, 16, 16)
+    with torch.no_grad():
+        out = model(feats, image, aef)["logits"]
+        base = model.head(feats, output_size=(224, 224))
+    assert torch.allclose(out, base, atol=1e-6)
+    assert any(p.requires_grad for p in model.injectors.parameters())
+
+
+def test_inject_mode_is_part_of_the_arm_identity():
+    from lim_worker.arms import ArmModel
+    from lim_worker.t8 import CHANNELS, NUM_CLASSES
+
+    with pytest.raises(ValueError, match="inject_mode"):
+        ArmModel("R", CHANNELS, NUM_CLASSES, inject_mode="bogus")

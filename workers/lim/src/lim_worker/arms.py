@@ -167,6 +167,58 @@ class ZeroInjector(nn.Module):
         return self.net(x)
 
 
+class ConditionInjector(nn.Module):
+    """AEF conditioning variants; every mode starts as the identity.
+
+    ``mode``:
+    * ``gate``  - ``h + sigmoid(Wg(aef)) * MLP(aef)``: the model can shut AEF off;
+    * ``film``  - ``h + gamma(aef) * h + beta(aef)`` (Perez et al., AAAI 2018);
+    * ``adaln`` - ``h + gamma(aef) * LN_c(h) + beta(aef)`` (DiT's adaLN-Zero).
+
+    The last projection is zero-initialised in every mode, so step 0 equals B0
+    exactly, the same invariant as :class:`ZeroInjector`. LayerNorm here is over
+    the channel axis at each position (no affine of its own: gamma/beta come from
+    the AEF branch).
+    """
+
+    def __init__(self, in_dim: int, out_dim: int, mode: str, hidden: int = 128):
+        super().__init__()
+        if mode not in ("gate", "film", "adaln"):
+            raise ValueError(f"unknown conditioning mode {mode!r}")
+        self.mode = mode
+        self.trunk = nn.Sequential(
+            nn.Conv2d(in_dim, hidden, 1, bias=False),
+            nn.GroupNorm(_groups(hidden, 8), hidden),
+            nn.GELU(),
+        )
+        if mode == "gate":
+            self.delta = nn.Conv2d(hidden, out_dim, 1)
+            self.gate = nn.Conv2d(hidden, out_dim, 1)
+            nn.init.zeros_(self.delta.weight)
+            nn.init.zeros_(self.delta.bias)
+            # A negative bias starts the gate nearly closed; the residual branch
+            # is zero anyway, so the module is exactly the identity at step 0.
+            nn.init.zeros_(self.gate.weight)
+            nn.init.constant_(self.gate.bias, -4.0)
+        else:
+            self.mod = nn.Conv2d(hidden, 2 * out_dim, 1)
+            nn.init.zeros_(self.mod.weight)
+            nn.init.zeros_(self.mod.bias)
+
+    def forward(self, aef: torch.Tensor, feature: torch.Tensor) -> torch.Tensor:
+        if aef.shape[-2:] != feature.shape[-2:]:
+            aef = F.interpolate(aef, size=feature.shape[-2:], mode="bilinear", align_corners=False)
+        z = self.trunk(aef)
+        if self.mode == "gate":
+            return torch.sigmoid(self.gate(z)) * self.delta(z)
+        gamma, beta = self.mod(z).chunk(2, dim=1)
+        if self.mode == "film":
+            return gamma * feature + beta
+        channels = feature.shape[1]
+        normed = F.layer_norm(feature.permute(0, 2, 3, 1), (channels,)).permute(0, 3, 1, 2)
+        return gamma * normed + beta
+
+
 class QueryHead(nn.Module):
     """Bottleneck depthwise-separable head: feature level -> 64-d AEF query."""
 
@@ -401,12 +453,14 @@ class ArmModel(nn.Module):
         fpn_dim: int = 256,
         deep_levels: Sequence[int] = (2, 3),
         plugin: dict[str, Any] | None = None,
+        inject_mode: str = "mlp",
     ):
         super().__init__()
         if arm not in ARMS:
             raise ValueError(f"unknown arm {arm!r}; expected one of {ARMS}")
         self.arm = arm
         plugin = dict(plugin or {})
+        self.inject_mode = str(inject_mode)
         self.in_channels = [int(c) for c in in_channels]
         # a plugin config may narrow the deep levels (tests, ablations); R uses the same set
         self.deep_levels = tuple(int(i) for i in plugin.pop("deep_levels", deep_levels))
@@ -416,13 +470,25 @@ class ArmModel(nn.Module):
         self.plugin_enabled = True
         if arm == "R":
             # Same levels and injector as the plugin's deep path, so R and P
-            # differ only in where the 64-d vector comes from.
-            self.injectors = nn.ModuleDict(
-                {
-                    str(i): ZeroInjector(AEF_DIM, self.in_channels[i], "mlp")
-                    for i in self.deep_levels
-                }
-            )
+            # differ only in where the 64-d vector comes from. ``inject_mode``
+            # picks the conditioning module; mlp keeps the original class so
+            # existing checkpoints stay loadable.
+            if self.inject_mode == "mlp":
+                self.injectors = nn.ModuleDict(
+                    {
+                        str(i): ZeroInjector(AEF_DIM, self.in_channels[i], "mlp")
+                        for i in self.deep_levels
+                    }
+                )
+            elif self.inject_mode in ("gate", "film", "adaln"):
+                self.injectors = nn.ModuleDict(
+                    {
+                        str(i): ConditionInjector(AEF_DIM, self.in_channels[i], self.inject_mode)
+                        for i in self.deep_levels
+                    }
+                )
+            else:
+                raise ValueError(f"unknown inject_mode {self.inject_mode!r}")
         elif arm in PLUGIN_ARMS:
             self.plugin = RegionalPlugin(self.in_channels, deep_levels=self.deep_levels, **plugin)
 
@@ -469,7 +535,11 @@ class ArmModel(nn.Module):
             if aef is None:
                 raise RuntimeError("arm R needs the AEF input (zeros or shuffled for R_null)")
             for i in self.deep_levels:
-                levels[i] = levels[i] + self.injectors[str(i)](aef, levels[i].shape[-2:])
+                injector = self.injectors[str(i)]
+                if isinstance(injector, ZeroInjector):
+                    levels[i] = levels[i] + injector(aef, levels[i].shape[-2:])
+                else:
+                    levels[i] = levels[i] + injector(aef, levels[i])
         elif self.plugin is not None and self.plugin_enabled:
             plug = self.plugin(levels, image)
             levels = plug["fused"]

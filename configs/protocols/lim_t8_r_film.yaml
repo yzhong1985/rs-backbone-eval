@@ -1,0 +1,17 @@
+protocol_id: lim_t8_r_film
+# T8 R-film arm: same frozen LIM encoder, same UPerNet head, same real AEF 2017
+# decoder and the same deep levels (stage 3/4, stride 16/32) as lim_t8_r. Only
+# the conditioning module changes: film. The module is zero-initialised so
+# step 0 is bit-identical to B0. Panel: temporal-mismatch diagnostic, never a
+# headline/D1 cell.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+aef_year: 2017
+seeds: [17, 42, 73]
+learning_rate: 0.001
+epochs: 50
+workers: [lim]
+tasks: [T8]
