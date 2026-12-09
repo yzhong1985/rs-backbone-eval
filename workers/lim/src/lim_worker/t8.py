@@ -190,13 +190,16 @@ def open_chip_cache(
         return None
     if aef_meta.get("bytes") != stat.st_size or aef_meta.get("mtime_ns") != stat.st_mtime_ns:
         return None
-    # The run-start fingerprint owns content hashing (16 MB per scene would repeat
-    # in every DataLoader worker on every epoch), but an equal-length replacement
-    # after the check must still be caught: pin the size, mtime and inode shape of
-    # the published file (review 2026-12-08 P2).
+    # mtime_ns alone is not trustworthy: on tmpfs an equal-length rewrite can
+    # keep the same size AND mtime (review 2026-12-09 P2: 27/30 overwrites
+    # unchanged). Pin the bytes as well: 16 MB per scene, hashed once per worker
+    # process, roughly 0.3 s per epoch across the six workers. The run-start
+    # fingerprint owns the source hashes; this check owns the cache content.
     if sidecar.get("cache_bytes") != cache_stat.st_size:
         return None
     if sidecar.get("cache_mtime_ns") != cache_stat.st_mtime_ns:
+        return None
+    if sidecar.get("cache_sha256") != _sha256_file(cache_path):
         return None
     loaded = np.load(cache_path, mmap_mode="r")
     if loaded.shape != (count, AEF_DIM, AEF_SIZE, AEF_SIZE):
@@ -672,7 +675,19 @@ def train_t8(
     best, best_epoch, total_steps = -1.0, 0, 0
     for epoch in range(epochs):
         train_ds.set_chips(train_ds.draw(TRAIN_CHIPS_PER_SCENE, epoch_seed(seed, epoch)))
-        loader = DataLoader(train_ds, batch_size=micro_batch, shuffle=True, num_workers=workers)
+        # The shuffle must not depend on how much RNG the arm's modules consumed
+        # during init (review 2026-12-09 P2: seed 17 gave MLP a first batch of
+        # [1, 4] and the gate/FiLM/adaLN arms [17, 16], so mechanism comparisons
+        # would also compare optimisation order). A dedicated generator makes the
+        # batch sequence a function of (seed, epoch) only, identical for B0, R
+        # and every injector mode.
+        loader = DataLoader(
+            train_ds,
+            batch_size=micro_batch,
+            shuffle=True,
+            num_workers=workers,
+            generator=torch.Generator().manual_seed(epoch_seed(seed, epoch)),
+        )
         val_loader = DataLoader(val_ds, batch_size=micro_batch, num_workers=workers)
         loss, steps = _train_epoch(
             encoder,

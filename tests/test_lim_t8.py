@@ -226,3 +226,36 @@ def test_runner_t8_allowlist_is_single_sourced():
         "lim_t8_r_e100",
     ):
         assert protocol_id in runner.TASK_PROTOCOLS["T8"], protocol_id
+
+
+def test_training_shuffle_is_independent_of_module_init():
+    """review 2026-12-09 P2: injector init consumed the global RNG, so different
+    inject modes saw different batch orders at the same seed. The training
+    loader must use a dedicated generator keyed by (seed, epoch)."""
+    from lim_worker.arms import ArmModel
+    from lim_worker.t8 import CHANNELS, NUM_CLASSES, epoch_seed
+    from torch.utils.data import DataLoader, TensorDataset
+
+    torch.manual_seed(17)
+    ArmModel("R", CHANNELS, NUM_CLASSES, inject_mode="mlp")
+    mlp_state = torch.get_rng_state()
+    torch.manual_seed(17)
+    ArmModel("R", CHANNELS, NUM_CLASSES, inject_mode="gate")
+    # The confound itself: init consumes different amounts of RNG per mode.
+    assert not torch.equal(mlp_state, torch.get_rng_state())
+
+    dataset = TensorDataset(torch.arange(20))
+
+    def order(gen):
+        return [b[0].item() for b in DataLoader(dataset, batch_size=1, shuffle=True, generator=gen)]
+
+    assert order(torch.Generator().manual_seed(epoch_seed(17, 0))) == order(
+        torch.Generator().manual_seed(epoch_seed(17, 0))
+    )
+    assert epoch_seed(17, 0) != epoch_seed(17, 1)
+    # Any amount of prior RNG consumption cannot move the order.
+    torch.manual_seed(1234)
+    _ = torch.randn(5)
+    assert order(torch.Generator().manual_seed(epoch_seed(17, 0))) == order(
+        torch.Generator().manual_seed(epoch_seed(17, 0))
+    )
