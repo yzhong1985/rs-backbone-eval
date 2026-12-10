@@ -160,11 +160,7 @@ def rechip_scene(
         )
         corners = np.array(
             [[float(v) for v in line.split()[:2]] for line in out_xy.strip().splitlines()]
-        )
-        if corners.shape != (len(chips), 4, 2):
-            raise RuntimeError(
-                f"{scene}: gdaltransform returned {corners.shape} for {len(chips)} chips"
-            )
+        ).reshape(len(chips), 4, 2)
         transform6 = (res, 0.0, x0, 0.0, -res, y0)
         windows = windows_from_corners(corners, transform6, width, height)
         windows_corr = apply_offset(windows, dc, dr, width, height)
