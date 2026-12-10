@@ -497,6 +497,7 @@ def label_chip_filter(
     rows: list[dict],
     chip: int,
     *,
+    sizes: list[tuple[int, int]] | None = None,
     min_fraction: float = 0.5,
     min_classes: int = 2,
 ) -> dict[int, set[tuple[int, int]]]:
@@ -506,8 +507,10 @@ def label_chip_filter(
     contain at least two classes. The per-chip statistics are computed by
     ``scripts/t8_aef_rechip.py`` and stored in ``chips.npz``; this helper turns
     them into the ``valid_origins`` map ``Gf2Chips.draw`` understands. Every
-    scene must carry the arrays: a tree built before the filter existed raises
-    instead of silently training on unfiltered chips.
+    scene must carry the arrays and the ``chip_size`` marker; a 224 tree behind
+    a 512 protocol is refused before the thresholds are applied, and when
+    ``sizes`` is given every non-overlap training origin must exist (a partial
+    tree must not silently reduce B0's sample set; review 2026-12-10 round 5 P2).
     """
     valid: dict[int, set[tuple[int, int]]] = {}
     for scene, row in enumerate(rows):
@@ -517,6 +520,13 @@ def label_chip_filter(
                 raise ValueError(
                     f"{row['sample_id']}: chips.npz has no label statistics; rebuild the "
                     "re-chip tree with scripts/t8_aef_rechip.py --force"
+                )
+            recorded_chip = int(payload["chip_size"]) if "chip_size" in payload else 0
+            if recorded_chip != chip:
+                raise ValueError(
+                    f"{row['sample_id']}: filter root is a "
+                    f"{recorded_chip or 'unknown'}-chip tree, protocol expects {chip}; "
+                    "point RS_EVAL_T8_AEF_ROOT at the matching re-chip tree"
                 )
             recorded_version = (
                 int(payload["label_filter_version"]) if "label_filter_version" in payload else 0
@@ -531,6 +541,15 @@ def label_chip_filter(
             origins = payload["origins"].astype(np.int64)
             fraction = payload["label_fraction"].astype(np.float32)
             classes = payload["label_classes"].astype(np.int32)
+        if sizes is not None:
+            width, height = sizes[scene]
+            expected = set(grid(width, height, chip))
+            missing = expected - {(int(col), int(row_)) for col, row_ in origins}
+            if missing:
+                raise ValueError(
+                    f"{row['sample_id']}: filter root misses {len(missing)} of "
+                    f"{len(expected)} {chip}-chip training origins; rebuild it"
+                )
         valid[scene] = {
             (int(col), int(row_))
             for (col, row_), frac, count in zip(origins, fraction, classes, strict=False)
@@ -575,7 +594,7 @@ def chips_for(
             stride=stride,
         )
     if filter_root is not None:
-        dataset.set_valid_origins(label_chip_filter(filter_root, rows, chip))
+        dataset.set_valid_origins(label_chip_filter(filter_root, rows, chip, sizes=dataset.sizes))
     return dataset
 
 

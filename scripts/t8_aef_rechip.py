@@ -57,7 +57,7 @@ from t8_aef_extract import (  # noqa: E402
 
 from rs_backbone_eval.gf2_chips import AEF_LABEL_FILTER_VERSION, grid  # noqa: E402
 
-RECHIP_VERSION = "t8-aef-rechip-2026-12-10e"
+RECHIP_VERSION = "t8-aef-rechip-2026-12-10f"
 CARRIED_PRODUCTS = ("aef10.tif", "label10.tif", "coverage.tif")
 LABEL_FILTER_FRACTION = 0.5
 LABEL_FILTER_CLASSES = 2
@@ -252,6 +252,7 @@ def rechip_scene(
             label_fraction=label_fraction,
             label_classes=label_classes,
             label_filter_version=np.array(AEF_LABEL_FILTER_VERSION, dtype=np.int16),
+            chip_size=np.array(chip, dtype=np.int16),
         )
         empty_windows = int(
             ((windows[:, 2] <= windows[:, 0]) | (windows[:, 3] <= windows[:, 1])).sum()

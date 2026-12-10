@@ -353,9 +353,10 @@ def test_label_filter_keeps_only_annotated_multiclass_chips(tmp_path):
         label_fraction=np.array([0.9, 0.3], dtype=np.float32),
         label_classes=np.array([3, 1], dtype=np.uint8),
         label_filter_version=np.array(2, dtype=np.int16),
+        chip_size=np.array(224, dtype=np.int16),
     )
     (scene / "summary.json").write_text(json.dumps({"aef_year": 2017}), encoding="utf-8")
-    valid = label_chip_filter(tmp_path, [{"sample_id": "SCENE"}], 224)
+    valid = label_chip_filter(tmp_path, [{"sample_id": "SCENE"}], 224, sizes=[(448, 224)])
     assert valid == {0: {(0, 0)}}
 
 
@@ -428,6 +429,48 @@ def test_label_filter_refuses_old_bbox_statistics(tmp_path):
         corners=np.zeros((1, 4, 2), dtype=np.float64),
         label_fraction=np.array([0.9], dtype=np.float32),
         label_classes=np.array([3], dtype=np.uint8),
+        chip_size=np.array(224, dtype=np.int16),
     )
     with pytest.raises(ValueError, match="bbox convention"):
         label_chip_filter(tmp_path, [{"sample_id": "SCENE"}], 224)
+
+
+def test_label_filter_refuses_a_tree_of_another_chip_size(tmp_path):
+    """Review 2026-12-10 round 5 P2: a 224 tree must not filter a 512 run."""
+    import numpy as np
+    from lim_worker.t8 import label_chip_filter
+
+    scene = tmp_path / "SCENE"
+    scene.mkdir()
+    np.savez(
+        scene / "chips.npz",
+        origins=np.array([[0, 0]], dtype=np.int32),
+        windows_raw=np.zeros((1, 4), dtype=np.int32),
+        corners=np.zeros((1, 4, 2), dtype=np.float64),
+        label_fraction=np.array([0.9], dtype=np.float32),
+        label_classes=np.array([3], dtype=np.uint8),
+        label_filter_version=np.array(2, dtype=np.int16),
+        chip_size=np.array(224, dtype=np.int16),
+    )
+    with pytest.raises(ValueError, match="224-chip tree, protocol expects 512"):
+        label_chip_filter(tmp_path, [{"sample_id": "SCENE"}], 512, sizes=[(1024, 1024)])
+
+
+def test_label_filter_refuses_a_partial_training_grid(tmp_path):
+    import numpy as np
+    from lim_worker.t8 import label_chip_filter
+
+    scene = tmp_path / "SCENE"
+    scene.mkdir()
+    np.savez(
+        scene / "chips.npz",
+        origins=np.array([[0, 0]], dtype=np.int32),
+        windows_raw=np.zeros((1, 4), dtype=np.int32),
+        corners=np.zeros((1, 4, 2), dtype=np.float64),
+        label_fraction=np.array([0.9], dtype=np.float32),
+        label_classes=np.array([3], dtype=np.uint8),
+        label_filter_version=np.array(2, dtype=np.int16),
+        chip_size=np.array(224, dtype=np.int16),
+    )
+    with pytest.raises(ValueError, match="training origins"):
+        label_chip_filter(tmp_path, [{"sample_id": "SCENE"}], 224, sizes=[(448, 224)])
