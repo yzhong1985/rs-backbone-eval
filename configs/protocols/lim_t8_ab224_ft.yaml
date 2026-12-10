@@ -1,0 +1,21 @@
+protocol_id: lim_t8_ab224_ft
+# Resolution decision probe A (2026-12-10): native 224 px crops, 4 bands
+# (B,G,R,NIR; the same input as the T8 formal cells), full fine-tune,
+# 100 epochs x 32 chips/scene/epoch. Pixel budget is matched to
+# lim_t8_ab512_ft (19 epochs x 512^2): both see ~17.3B pixels.
+# Single seed first; add seed 42 only if A and B are within the declared
+# tie band. Panel: diagnostic; never a headline/D1 cell.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+chip_size: 224
+test_stride: 112
+seeds: [17]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 100
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T8]

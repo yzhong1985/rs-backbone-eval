@@ -1,0 +1,20 @@
+protocol_id: lim_t8_ab512_ft
+# Resolution decision probe B (2026-12-10): native 512 px crops, 4 bands,
+# full fine-tune, 19 epochs x 32 chips/scene/epoch. (512/224)^2 = 5.224,
+# so 100/5.224 = 19.14 epochs match probe A's ~17.3B pixels. Single seed
+# first; add seed 42 only if the declared tie band is hit. Panel:
+# diagnostic; never a headline/D1 cell.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+chip_size: 512
+test_stride: 256
+seeds: [17]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 19
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T8]

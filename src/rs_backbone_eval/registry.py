@@ -134,7 +134,7 @@ class ProtocolSpec(RegistryModel):
     # T8 test-time tiling step. None keeps the historical non-overlapping grid; a
     # smaller stride builds the paper's 50%-overlap test grid (512 -> 256). The
     # worker stitches each tile's owned rectangle so every pixel is scored once.
-    test_stride: Literal[256, 384] | None = None
+    test_stride: Literal[112, 256, 384] | None = None
     # T8 training-tile filter from the FBP paper: keep only tiles that are more
     # than 50% annotated and contain >=2 classes. The per-chip statistics come
     # from the 512 re-chip tree; old 224 protocols leave this off.
