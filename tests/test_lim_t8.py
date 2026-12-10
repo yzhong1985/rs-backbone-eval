@@ -352,6 +352,7 @@ def test_label_filter_keeps_only_annotated_multiclass_chips(tmp_path):
         corners=np.zeros((2, 4, 2), dtype=np.float64),
         label_fraction=np.array([0.9, 0.3], dtype=np.float32),
         label_classes=np.array([3, 1], dtype=np.uint8),
+        label_filter_version=np.array(2, dtype=np.int16),
     )
     (scene / "summary.json").write_text(json.dumps({"aef_year": 2017}), encoding="utf-8")
     valid = label_chip_filter(tmp_path, [{"sample_id": "SCENE"}], 224)
@@ -410,3 +411,23 @@ def test_training_filter_tag_must_match_the_protocol():
     assert _filter_tag_matches({}, False)
     assert not _filter_tag_matches({}, True)
     assert not _filter_tag_matches({"train_label_filter": "yes"}, False)
+
+
+def test_label_filter_refuses_old_bbox_statistics(tmp_path):
+    """Review 2026-12-10 round 4 P2: a chips.npz with only the old bbox
+    arrays must not be accepted by a filter-enabled protocol."""
+    import numpy as np
+    from lim_worker.t8 import label_chip_filter
+
+    scene = tmp_path / "SCENE"
+    scene.mkdir()
+    np.savez(
+        scene / "chips.npz",
+        origins=np.array([[0, 0]], dtype=np.int32),
+        windows_raw=np.zeros((1, 4), dtype=np.int32),
+        corners=np.zeros((1, 4, 2), dtype=np.float64),
+        label_fraction=np.array([0.9], dtype=np.float32),
+        label_classes=np.array([3], dtype=np.uint8),
+    )
+    with pytest.raises(ValueError, match="bbox convention"):
+        label_chip_filter(tmp_path, [{"sample_id": "SCENE"}], 224)

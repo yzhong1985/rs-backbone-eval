@@ -45,6 +45,10 @@ AEF_WINDOW_CONVENTION = "row0,col0,row1,col1"
 AEF_CHIP_CACHE = "aef_chips.npy"
 AEF_CHIP_CACHE_SIDECAR = "aef_chips.json"
 AEF_CHIP_CACHE_VERSION = 5
+# Version of the per-chip label statistics in chips.npz. 1 = axis-aligned AEF
+# bbox on label10.tif (27971b3); 2 = raw label window (col,row,chip,chip) that
+# training actually reads (bf4d9e7). The worker refuses anything older than 2.
+AEF_LABEL_FILTER_VERSION = 2
 
 
 def aef_window_bounds(window) -> tuple[int, int, int, int]:

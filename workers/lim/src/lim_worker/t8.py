@@ -36,6 +36,7 @@ from rs_backbone_eval.gf2_chips import (
     AEF_CHIP_CACHE,
     AEF_CHIP_CACHE_SIDECAR,
     AEF_CHIP_CACHE_VERSION,
+    AEF_LABEL_FILTER_VERSION,
     AEF_WINDOW_CONVENTION,
     IGNORE_INDEX,
     TRAIN_CHIPS_PER_SCENE,
@@ -516,6 +517,16 @@ def label_chip_filter(
                 raise ValueError(
                     f"{row['sample_id']}: chips.npz has no label statistics; rebuild the "
                     "re-chip tree with scripts/t8_aef_rechip.py --force"
+                )
+            recorded_version = (
+                int(payload["label_filter_version"]) if "label_filter_version" in payload else 0
+            )
+            if recorded_version < AEF_LABEL_FILTER_VERSION:
+                raise ValueError(
+                    f"{row['sample_id']}: label statistics were built with the old "
+                    f"bbox convention (version {recorded_version}); rebuild the re-chip "
+                    "tree with scripts/t8_aef_rechip.py so the filter sees the raw label "
+                    "window training reads"
                 )
             origins = payload["origins"].astype(np.int64)
             fraction = payload["label_fraction"].astype(np.float32)

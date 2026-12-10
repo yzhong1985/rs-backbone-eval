@@ -425,9 +425,18 @@ def test_t8_512_filter_fix_is_scoped_to_the_512_protocols() -> None:
         assert audit.T8_512_FILTER in audit.required_fixes(
             "T8", "lim_mit_huge", "full_finetune", protocol
         )
-    # T8_AEF_ORIENT uses the same commit hash and applies to lim_t8_finetune_r,
-    # so only protocols outside both scopes can prove the filter branch itself.
+    # Protocols outside both the filter and orientation scopes prove the
+    # branch itself.
     for protocol in ("lim_t8_frozen", "lim_t8_finetune_cos"):
         assert audit.T8_512_FILTER not in audit.required_fixes(
             "T8", "lim_mit_huge", "frozen_probe", protocol
         )
+
+
+def test_512_filter_boundary_is_bf4d9e7() -> None:
+    """27971b3 enabled the filter with bbox statistics; only bf4d9e7 uses the
+    raw label window, so a 27971b3 512 run must be stale (round 4 P2)."""
+    fixes = audit.required_fixes("T8", "lim_mit_huge", "full_finetune", "lim_t8_finetune_cos_512")
+    ancestry = audit.Ancestry(ROOT)
+    assert ancestry.verdict("27971b3", fixes) == audit.STALE
+    assert ancestry.verdict("bf4d9e7", fixes) == audit.OK

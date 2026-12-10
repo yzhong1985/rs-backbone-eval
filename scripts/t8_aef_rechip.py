@@ -55,9 +55,9 @@ from t8_aef_extract import (  # noqa: E402
     windows_from_corners,
 )
 
-from rs_backbone_eval.gf2_chips import grid  # noqa: E402
+from rs_backbone_eval.gf2_chips import AEF_LABEL_FILTER_VERSION, grid  # noqa: E402
 
-RECHIP_VERSION = "t8-aef-rechip-2026-12-10d"
+RECHIP_VERSION = "t8-aef-rechip-2026-12-10e"
 CARRIED_PRODUCTS = ("aef10.tif", "label10.tif", "coverage.tif")
 LABEL_FILTER_FRACTION = 0.5
 LABEL_FILTER_CLASSES = 2
@@ -116,6 +116,7 @@ def rechip_scene(
             "source_extract": str(source.resolve()),
             "source_chips_sha256": _sha256(src_dir / "chips.npz"),
             "source_label_sha256": _sha256(fbp_root / manifest_row["label_path"]),
+            "label_filter_version": AEF_LABEL_FILTER_VERSION,
             "rechip_version": RECHIP_VERSION,
         }
 
@@ -250,6 +251,7 @@ def rechip_scene(
             corners=corners.astype(np.float64),
             label_fraction=label_fraction,
             label_classes=label_classes,
+            label_filter_version=np.array(AEF_LABEL_FILTER_VERSION, dtype=np.int16),
         )
         empty_windows = int(
             ((windows[:, 2] <= windows[:, 0]) | (windows[:, 3] <= windows[:, 1])).sum()
@@ -265,6 +267,8 @@ def rechip_scene(
             "label_filter": {
                 "fraction_gt": LABEL_FILTER_FRACTION,
                 "classes_ge": LABEL_FILTER_CLASSES,
+                "stats": "raw_label_window",
+                "version": AEF_LABEL_FILTER_VERSION,
                 "kept": int(keep.sum()),
                 "total": int(len(keep)),
             },

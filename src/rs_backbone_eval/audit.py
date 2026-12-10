@@ -31,7 +31,7 @@ T9_PADDING = "0e88549"  # T9: padding counted as background instead of ignore
 T10_RPN_NMS = "e6de76c"  # T10: RPN batch cap and rotated final NMS
 T8_AEF_WINDOW = "69c5922"  # T8 R: AEF corner windows were read as x/y/w/h
 T8_AEF_ORIENT = "27971b3"  # T8 R: AEF was resized from the bbox, losing chip orientation
-T8_512_FILTER = "27971b3"  # T8 512: protocols enabled the paper training-tile filter
+T8_512_FILTER = "bf4d9e7"  # T8 512: filter statistics switched to the raw label window
 T8_TRAIN_ORDER = "b14b06e"  # T8: arm-independent training shuffle (sample order)
 NORM_DECISION = "a808302"  # T9/T10: declared (LIM: ImageNet) normalization, seed-independent
 T11_TIME = "a948b6c"  # T11: day-offset time positions, AnySat UPerNet decoder, step counts
@@ -137,9 +137,10 @@ def required_fixes(task: str, model: str, regime: str, protocol: str | None = No
         "lim_t8_finetune_r_512",
     }:
         # The 512 protocols originally trained on every grid chip; 27971b3
-        # enabled the paper's >50%-annotated / >=2-class filter. Old weights
-        # are a different training distribution and cannot be scored under the
-        # new protocol (review 2026-12-10 round 3 P2).
+        # enabled the filter but still counted on the label10 bbox, and
+        # bf4d9e7 moved the statistics to the raw label window training reads.
+        # Only runs from bf4d9e7 on match the declared filter (review
+        # 2026-12-10 round 4 P2).
         fixes.append(T8_512_FILTER)
     if task == "T8" and protocol in {
         "lim_t8_r",
