@@ -136,22 +136,6 @@ def build_model(
     return build_encoder(checkpoint, 4), ArmModel(arm, CHANNELS, NUM_CLASSES, inject_mode=inject)
 
 
-def _resize_codes(codes: np.ndarray, size: int = AEF_SIZE) -> np.ndarray:
-    """Nearest-neighbour resize of int8 AEF codes to a fixed ``size`` grid.
-
-    Nearest (not bilinear) keeps the quantised AEF codes exact; the injector
-    later interpolates the decoded features to the stride-16/32 maps.
-    """
-    h, w = codes.shape[-2:]
-    if h == 0 or w == 0:
-        return np.full((AEF_DIM, size, size), AEF_FILL, dtype=np.int8)
-    if (h, w) == (size, size):
-        return codes
-    yi = (np.arange(size) * h // size).clip(0, h - 1)
-    xi = (np.arange(size) * w // size).clip(0, w - 1)
-    return codes[:, yi[:, None], xi[None, :]]
-
-
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
