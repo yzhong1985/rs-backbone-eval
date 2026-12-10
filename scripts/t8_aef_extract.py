@@ -77,7 +77,7 @@ OFFSET_MARGIN_GATE = 0.01
 ESTIMATE_STRIDE = 4
 MIN_ESTIMATE_POINTS = 20000
 DEM_MARGIN_DEG = 0.3
-EXTRACT_VERSION = "t8-aef-extract-2026-12-08b"
+EXTRACT_VERSION = "t8-aef-extract-2026-12-10c"
 
 
 def utm_zone(lon: float) -> int:
@@ -695,6 +695,7 @@ def extract_scene(
         origins=np.array(chips, dtype=np.int32),
         windows_raw=windows.astype(np.int32),
         windows_corr=windows_corr.astype(np.int32),
+        corners=corners.astype(np.float64),
     )
     products_bytes = {
         "aef10.tif": aef_tif.stat().st_size,

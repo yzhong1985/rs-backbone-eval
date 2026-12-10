@@ -81,7 +81,7 @@ def _record_fixes(record) -> list[str]:
     if (
         record.task_id == "T13"
         and getattr(record, "protocol_id", None) in T13_FUSION_PROTOCOLS
-        and (record.tags or {}).get("test_evaluated") == "yes"
+        and (getattr(record, "tags", None) or {}).get("test_evaluated") == "yes"
     ):
         fixes.append(T13_BOUNDARY)
     return fixes
@@ -300,13 +300,47 @@ class Ancestry:
         return OK if all(self.has(fix, base) for fix in fixes) else STALE
 
 
+def _evaluate_train_run(record) -> str | None:
+    """Source training run of a locked evaluate record, if this is one."""
+    tags = getattr(record, "tags", None) or {}
+    if tags.get("test_evaluated") == "yes":
+        return tags.get("train_run")
+    return None
+
+
+def _verdict_with_source(record, by_id: dict[str, object], ancestry: Ancestry) -> str:
+    """Verdict that also checks the training run behind an evaluate record.
+
+    An evaluate run's own commit only proves the scoring code is current; the
+    weights come from the training run, so its fixes must hold too (review
+    2026-12-10 P1). A missing source record is UNKNOWN and therefore excluded.
+    """
+    fixes = _record_fixes(record)
+    commits = [record.git_commit]
+    source_id = _evaluate_train_run(record)
+    if source_id:
+        source = by_id.get(source_id)
+        if source is None:
+            return UNKNOWN
+        commits.append(source.git_commit)
+        for fix in _record_fixes(source):
+            if fix not in fixes:
+                fixes.append(fix)
+    verdicts = [ancestry.verdict(commit, fixes) for commit in commits]
+    if STALE in verdicts:
+        return STALE
+    if UNKNOWN in verdicts:
+        return UNKNOWN
+    return OK
+
+
 def stale_run_ids(records, repo: Path) -> set[str]:
     """Run ids whose recorded commit predates a fix that changed their metric."""
     ancestry = Ancestry(repo)
+    by_id = {record.run_id: record for record in records}
     stale: set[str] = set()
     for record in records:
-        fixes = _record_fixes(record)
-        if ancestry.verdict(record.git_commit, fixes) == STALE:
+        if _verdict_with_source(record, by_id, ancestry) == STALE:
             stale.add(record.run_id)
     return stale
 
@@ -318,12 +352,13 @@ def excluded_run_ids(records, repo: Path) -> set[str]:
     the stored metric) and ``UNKNOWN`` (no recorded ``git_commit``, so
     comparability cannot be established). The report and the portal both use
     this set; before this, a completed record without a commit silently became
-    a result (review 2026-10-22, second round).
+    a result (review 2026-10-22, second round). Evaluate records also inherit the
+    verdict of their ``tags.train_run`` source (review 2026-12-10 P1).
     """
     ancestry = Ancestry(repo)
+    by_id = {record.run_id: record for record in records}
     excluded: set[str] = set()
     for record in records:
-        fixes = _record_fixes(record)
-        if ancestry.verdict(record.git_commit, fixes) != OK:
+        if _verdict_with_source(record, by_id, ancestry) != OK:
             excluded.add(record.run_id)
     return excluded

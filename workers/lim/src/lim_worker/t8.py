@@ -48,6 +48,7 @@ from rs_backbone_eval.gf2_chips import (
     epoch_seed,
     grid,
     load_split,
+    sample_oriented,
 )
 from rs_backbone_eval.schedule import build_scheduler
 
@@ -373,7 +374,7 @@ class T8AefChips(Gf2Chips):
 
     def _scene_aef(
         self, scene: int
-    ) -> tuple[dict[tuple[int, int], int], np.ndarray, Path, np.ndarray | None]:
+    ) -> tuple[dict[tuple[int, int], int], np.ndarray, np.ndarray, Path, np.ndarray | None]:
         if scene not in self._aef_cache:
             row = self.rows[scene]
             directory = self.aef_root / row["sample_id"]
@@ -381,6 +382,18 @@ class T8AefChips(Gf2Chips):
             with np.load(chips_path) as payload:
                 origins = payload["origins"].astype(np.int64)
                 windows = payload["windows_raw"].astype(np.int64)
+                if "corners" not in payload:
+                    raise ValueError(
+                        f"{row['sample_id']}: chips.npz has no corner coordinates; "
+                        "rebuild the tree with scripts/t8_aef_rechip.py (the old "
+                        "bbox-only windows cannot preserve the chip orientation)"
+                    )
+                corners = payload["corners"].astype(np.float64)
+            if corners.shape != (len(windows), 4, 2):
+                raise ValueError(
+                    f"{row['sample_id']}: corners {corners.shape} do not match "
+                    f"{len(windows)} chip windows"
+                )
             index = {(int(col), int(row_)): i for i, (col, row_) in enumerate(origins)}
             aef_path = directory / "aef10.tif"
             if not aef_path.is_file():
@@ -400,7 +413,7 @@ class T8AefChips(Gf2Chips):
                         f"{self.aef_year}"
                     )
             cache = open_chip_cache(directory, chips_path, aef_path, len(windows))
-            self._aef_cache[scene] = (index, windows, aef_path, cache)
+            self._aef_cache[scene] = (index, windows, corners, aef_path, cache)
         return self._aef_cache[scene]
 
     def _aef_handle(self, scene: int):
@@ -408,11 +421,13 @@ class T8AefChips(Gf2Chips):
         if scene not in self._aef_handles:
             import rasterio
 
-            _, _, path, _ = self._scene_aef(scene)
+            _, _, _, path, _ = self._scene_aef(scene)
             self._aef_handles[scene] = rasterio.open(path)
         return self._aef_handles[scene]
 
-    def _read_window(self, scene: int, index: int, windows: np.ndarray) -> np.ndarray:
+    def _read_window(
+        self, scene: int, index: int, windows: np.ndarray, corners: np.ndarray
+    ) -> np.ndarray:
         col_off, row_off, width, height = aef_window_bounds(windows[index])
         if width <= 0 or height <= 0:
             return np.full((AEF_DIM, AEF_SIZE, AEF_SIZE), AEF_FILL, dtype=np.int8)
@@ -422,43 +437,98 @@ class T8AefChips(Gf2Chips):
         if source.count != AEF_DIM:
             raise ValueError(f"{source.name}: expected {AEF_DIM} AEF bands, got {source.count}")
         codes = source.read(window=Window(col_off, row_off, width, height))
-        return _resize_codes(codes.astype(np.int8, copy=False))
+        return sample_oriented(
+            codes.astype(np.int8, copy=False),
+            corners[index],
+            source.transform,
+            col_off,
+            row_off,
+            AEF_SIZE,
+            AEF_FILL,
+        )
 
     def _window(
-        self, scene: int, index: int, windows: np.ndarray, cache: np.ndarray | None
+        self,
+        scene: int,
+        index: int,
+        windows: np.ndarray,
+        corners: np.ndarray,
+        cache: np.ndarray | None,
     ) -> np.ndarray:
         if cache is not None:
             return np.asarray(cache[index], dtype=np.int8)
-        return self._read_window(scene, index, windows)
+        return self._read_window(scene, index, windows, corners)
 
-    def _donor(self, chip: Chip, index: int) -> tuple[int, int, np.ndarray, np.ndarray | None]:
+    def _donor(
+        self, chip: Chip, index: int
+    ) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray | None]:
         count = len(self.rows)
         if count < 2:
             raise ValueError("the shuffled-AEF control needs at least two scenes")
         donor = (chip.scene + max(count // 2, 1)) % count
-        donor_index, donor_windows, _, donor_cache = self._scene_aef(donor)
+        donor_index, donor_windows, donor_corners, _, donor_cache = self._scene_aef(donor)
         position = donor_index.get((chip.col, chip.row))
         if position is None:
             # The donor scene can be smaller; keep a deterministic window from
             # the different scene rather than falling back to the same one.
             position = index % len(donor_windows)
-        return donor, position, donor_windows, donor_cache
+        return donor, position, donor_windows, donor_corners, donor_cache
 
     def __getitem__(self, index: int) -> dict:
         item = super().__getitem__(index)
-        chip = self.chips[index]
-        index_map, windows, _, cache = self._scene_aef(chip.scene)
         if self.mode == "zero":
+            # The zero arm never reads AEF pixels, so it also does not need the
+            # corner coordinates (old extraction trees stay re-evaluable).
             item["aef"] = np.zeros((AEF_DIM, AEF_SIZE, AEF_SIZE), dtype=np.int8)
-        elif self.mode == "shuffle":
-            donor, position, donor_windows, donor_cache = self._donor(chip, index)
-            item["aef"] = self._window(donor, position, donor_windows, donor_cache)
+            return item
+        chip = self.chips[index]
+        index_map, windows, corners, _, cache = self._scene_aef(chip.scene)
+        if self.mode == "shuffle":
+            donor, position, donor_windows, donor_corners, donor_cache = self._donor(chip, index)
+            item["aef"] = self._window(donor, position, donor_windows, donor_corners, donor_cache)
         else:
             position = index_map.get((chip.col, chip.row))
             if position is None:
                 raise KeyError(f"{self.rows[chip.scene]['sample_id']}: no AEF window for {chip}")
-            item["aef"] = self._window(chip.scene, position, windows, cache)
+            item["aef"] = self._window(chip.scene, position, windows, corners, cache)
         return item
+
+
+def label_chip_filter(
+    extract_root: Path,
+    rows: list[dict],
+    chip: int,
+    *,
+    min_fraction: float = 0.5,
+    min_classes: int = 2,
+) -> dict[int, set[tuple[int, int]]]:
+    """Origins passing the paper's training-tile filter.
+
+    Tong et al. keep only 512-px tiles that are more than 50% annotated and
+    contain at least two classes. The per-chip statistics are computed by
+    ``scripts/t8_aef_rechip.py`` and stored in ``chips.npz``; this helper turns
+    them into the ``valid_origins`` map ``Gf2Chips.draw`` understands. Every
+    scene must carry the arrays: a tree built before the filter existed raises
+    instead of silently training on unfiltered chips.
+    """
+    valid: dict[int, set[tuple[int, int]]] = {}
+    for scene, row in enumerate(rows):
+        path = Path(extract_root) / row["sample_id"] / "chips.npz"
+        with np.load(path) as payload:
+            if "label_fraction" not in payload or "label_classes" not in payload:
+                raise ValueError(
+                    f"{row['sample_id']}: chips.npz has no label statistics; rebuild the "
+                    "re-chip tree with scripts/t8_aef_rechip.py --force"
+                )
+            origins = payload["origins"].astype(np.int64)
+            fraction = payload["label_fraction"].astype(np.float32)
+            classes = payload["label_classes"].astype(np.int32)
+        valid[scene] = {
+            (int(col), int(row_))
+            for (col, row_), frac, count in zip(origins, fraction, classes, strict=False)
+            if frac > min_fraction and count >= min_classes
+        }
+    return valid
 
 
 def chips_for(
@@ -471,22 +541,34 @@ def chips_for(
     aef_mode: str = "real",
     aef_year: int | None = None,
     chip: int = 224,
+    stride: int | None = None,
+    filter_root: Path | None = None,
 ) -> Gf2Chips:
-    """Chip dataset for one split. ``limit`` caps the scene count for smoke runs."""
+    """Chip dataset for one split. ``limit`` caps the scene count for smoke runs.
+
+    ``stride`` builds the overlapping test grid (None keeps non-overlap).
+    ``filter_root`` applies the paper's annotated/class filter to training
+    draws; validation and test pass None.
+    """
     rows = load_split(manifest, split)
     if limit:
         rows = rows[:limit]
     if aef_root is None:
-        return Gf2Chips(scene_root, rows, bands=4, chip=chip)
-    return T8AefChips(
-        scene_root,
-        rows,
-        bands=4,
-        aef_root=aef_root,
-        mode=aef_mode,
-        aef_year=aef_year,
-        chip=chip,
-    )
+        dataset: Gf2Chips = Gf2Chips(scene_root, rows, bands=4, chip=chip, stride=stride)
+    else:
+        dataset = T8AefChips(
+            scene_root,
+            rows,
+            bands=4,
+            aef_root=aef_root,
+            mode=aef_mode,
+            aef_year=aef_year,
+            chip=chip,
+            stride=stride,
+        )
+    if filter_root is not None:
+        dataset.set_valid_origins(label_chip_filter(filter_root, rows, chip))
+    return dataset
 
 
 def normalise(image: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torch.Tensor:
@@ -549,10 +631,9 @@ def _train_epoch(
     for batch in loader:
         target = batch["label"].cuda()
         if int((target != IGNORE_INDEX).sum()) == 0:
-            # Nothing to learn from this micro-batch, but it still counts toward the schedule
-            # horizon, which is sized from the loader's batch count.
-            if scheduler is not None:
-                scheduler.step()
+            # No optimizer step happens, so the scheduler must not advance either
+            # (review 2026-12-10: the skip branch used to step it, which desynced
+            # the declared step horizon).
             continue
         image = normalise(batch["image"].cuda().float(), mean, std)
         aef = None
@@ -585,6 +666,18 @@ def _train_epoch(
     return total / max(micro, 1), steps
 
 
+def _matrix_mean_iou(matrix: torch.Tensor) -> float:
+    """mIoU of a confusion matrix, refusing an empty fold.
+
+    A fold with no valid pixels used to return 0.0, which looked like a real
+    (terrible) score and could select or reject a checkpoint for the wrong
+    reason (review 2026-12-10 §7).
+    """
+    if int(matrix.sum()) == 0:
+        raise RuntimeError("evaluation fold has no valid pixels; refusing to score 0.0")
+    return mean_iou(matrix)
+
+
 @torch.no_grad()
 def _evaluate(encoder, model, loader, mean, std, use_aef=False) -> float:
     """Mean IoU on a validation loader. The test split never reaches this function."""
@@ -602,8 +695,20 @@ def _evaluate(encoder, model, loader, mean, std, use_aef=False) -> float:
             logits = forward(encoder, model, image, aef)
         if not torch.isfinite(logits).all():
             raise RuntimeError("non-finite validation logits; no checkpoint is selected")
-        matrix += confusion(logits.argmax(dim=1).cpu(), batch["label"])
-    return mean_iou(matrix)
+        pred = logits.argmax(dim=1).cpu()
+        target = batch["label"]
+        if "score_box" in batch:
+            # Overlapping test grid: each tile is scored only on the rectangle it
+            # owns, so the stitched rectangles cover every pixel exactly once.
+            for sample, box in enumerate(batch["score_box"].tolist()):
+                x0, y0, x1, y1 = box
+                matrix += confusion(
+                    pred[sample : sample + 1, y0:y1, x0:x1],
+                    target[sample : sample + 1, y0:y1, x0:x1],
+                )
+        else:
+            matrix += confusion(pred, target)
+    return _matrix_mean_iou(matrix)
 
 
 def train_t8(
@@ -630,6 +735,7 @@ def train_t8(
     aef_year: int | None = None,
     inject: str = "mlp",
     chip_size: int = 224,
+    chip_filter_root: Path | None = None,
     on_epoch=None,
 ) -> dict:
     """Train the four-band LIM encoder and UPerNet head on T8.
@@ -639,7 +745,8 @@ def train_t8(
     ``last.pt`` is written every epoch. The test split is not read here.
     ``chip_size`` is the protocol's chip edge (224 historical, 512 for the
     resolution probe); for the R arm the AEF root must be the matching re-chip
-    tree, which :class:`T8AefChips` verifies at construction.
+    tree, which :class:`T8AefChips` verifies at construction. ``chip_filter_root``
+    applies the paper's >50%-annotated / >=2-class filter to training draws only.
     """
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required for T8 training")
@@ -671,6 +778,7 @@ def train_t8(
         aef_mode=aef_mode,
         aef_year=aef_year if use_aef else None,
         chip=chip_size,
+        filter_root=chip_filter_root,
     )
     val_ds = chips_for(
         manifest,
@@ -840,6 +948,15 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
     # The chip size comes from the protocol (single source); the ARM spec never
     # carries it, so the two cannot drift.
     chip_size = protocol.chip_size or 224
+    # The paper's training-tile filter reads the re-chip tree's label statistics;
+    # the B0 arm needs the tree too even though it never reads AEF pixels.
+    chip_filter_root = None
+    if protocol.train_label_filter:
+        chip_filter_root = Path(
+            os.environ.get("RS_EVAL_T8_AEF_ROOT", "/home/yzhong/rs-eval-cache/t8-aef2017/extract")
+        ).resolve()
+        if not chip_filter_root.is_dir():
+            raise FileNotFoundError(f"T8 AEF extraction root not found: {chip_filter_root}")
     started = time.time()
     summary = train_t8(
         Path(request.manifest_path),
@@ -863,6 +980,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         aef_year=aef_year,
         inject=inject,
         chip_size=chip_size,
+        chip_filter_root=chip_filter_root,
         on_epoch=lambda epoch, miou: writer.add_curve("mean_iou", "validation", epoch, miou),
     )
     best_path = writer.run_dir / "t8" / "best.pt"
@@ -887,6 +1005,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
             "aef_mode": aef_mode if arm == "R" else "none",
             "inject_mode": inject if arm == "R" else "none",
             "chip_size": str(protocol.chip_size or 224),
+            "train_label_filter": "yes" if protocol.train_label_filter else "no",
             "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
             "aef_root": str(aef_root) if aef_root is not None else "",
             "aef_fingerprint": summary["aef_extraction_fingerprint"],
@@ -928,6 +1047,24 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         raise RuntimeError(f"{train_run} is {record.get('status')}, not completed")
     if (record.get("tags") or {}).get("superseded"):
         raise RuntimeError(f"{train_run} is superseded")
+    # The evaluate step must not launder a pre-fix training run: the recorded
+    # commit has to be a descendant of every fix that changed the stored metric
+    # (review 2026-12-10 P1: an old frozen run could otherwise get a new test
+    # score and pass the ledger audit, which only saw the evaluate commit).
+    from rs_backbone_eval import audit as audit_module
+
+    repo = Path(audit_module.__file__).resolve().parents[2]
+    fixes = audit_module.required_fixes(
+        record["task_id"],
+        record["model_id"],
+        (record.get("training") or {}).get("regime", ""),
+        record.get("protocol_id"),
+    )
+    verdict = audit_module.Ancestry(repo).verdict(record.get("git_commit"), fixes)
+    if verdict != audit_module.OK:
+        raise RuntimeError(
+            f"{train_run} predates a required fix ({verdict}); retrain it before evaluating"
+        )
     checkpoint = runs_root / train_run / "t8" / "best.pt"
     if not checkpoint.is_file():
         raise FileNotFoundError(f"no best.pt for {train_run}")
@@ -953,7 +1090,8 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     # Read the bytes once: the hash and the load use the same bytes, so the file cannot be
     # swapped between the check and the load.
     blob = checkpoint.read_bytes()
-    if hashlib.sha256(blob).hexdigest() != record.get("model_checkpoint_sha256"):
+    blob_sha = hashlib.sha256(blob).hexdigest()
+    if blob_sha != record.get("model_checkpoint_sha256"):
         raise RuntimeError(f"best.pt of {train_run} does not match its recorded checkpoint hash")
     state = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
     del blob
@@ -1023,6 +1161,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             aef_test_fingerprint = aef_extraction_fingerprint(
                 Path(request.manifest_path), aef_root, aef_year, splits=("test",)
             )
+    test_stride = protocol.test_stride or chip_size
     test_ds = chips_for(
         Path(request.manifest_path),
         "test",
@@ -1032,6 +1171,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         aef_mode=aef_mode,
         aef_year=aef_year,
         chip=chip_size,
+        stride=test_stride if test_stride < chip_size else None,
     )
     # The whole test split, every scene covered by its full chip grid, each chip scored once.
     test_ds.set_chips(test_ds.full_grid())
@@ -1053,7 +1193,11 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         )
         if after != aef_fingerprint or after_test != aef_test_fingerprint:
             raise RuntimeError("the R1 extraction changed during evaluation; results are invalid")
-    writer.attach_checkpoint(checkpoint)
+    # The bytes scored are the bytes recorded: verify the file still hashes to
+    # the blob that was loaded, then record that digest without re-reading.
+    if _sha256_file(checkpoint) != blob_sha:
+        raise RuntimeError("the checkpoint changed during evaluation; results are invalid")
+    writer.attach_checkpoint_digest(blob_sha)
     writer.add_metrics(
         to_metric_records(
             {"mean_iou": miou}, primary_name="mean_iou", direction="maximize", split="test"
@@ -1071,6 +1215,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             "aef_mode": aef_mode if arm == "R" else "none",
             "inject_mode": inject if arm == "R" else "none",
             "chip_size": str(chip_size),
+            "test_stride": str(test_stride),
             "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
             "aef_root": str(aef_root) if aef_root is not None else "",
             "aef_fingerprint": aef_fingerprint,

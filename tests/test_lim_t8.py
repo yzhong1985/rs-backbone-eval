@@ -119,12 +119,14 @@ def test_aef_chips_read_windows_and_build_the_null_modes(tmp_path):
             height=8,
             count=AEF_DIM,
             dtype="int8",
+            transform=rasterio.Affine(1, 0, 0, 0, -1, 8),
         ) as dst:
             dst.write(codes)
         np.savez(
             directory / "chips.npz",
             origins=np.array([[0, 0]], dtype=np.int32),
             windows_raw=np.array([[0, 0, 8, 8]], dtype=np.int32),
+            corners=np.array([[[0, 8], [8, 8], [0, 0], [8, 0]]], dtype=np.float64),
         )
         return {
             "sample_id": name,
@@ -319,3 +321,32 @@ def test_t8_aef_chips_validate_the_chip_grid_against_the_extraction(tmp_path):
     save_origins([(c * 224, r * 224) for r in range(4) for c in range(4)])
     with pytest.raises(ValueError, match="not a 512-chip re-chip"):
         T8AefChips(tmp_path, [row], sizes=[(1024, 1024)], aef_root=tmp_path, mode="real", chip=512)
+
+
+def test_label_filter_keeps_only_annotated_multiclass_chips(tmp_path):
+    import json
+
+    import numpy as np
+    from lim_worker.t8 import label_chip_filter
+
+    scene = tmp_path / "SCENE"
+    scene.mkdir()
+    np.savez(
+        scene / "chips.npz",
+        origins=np.array([[0, 0], [224, 0]], dtype=np.int32),
+        windows_raw=np.zeros((2, 4), dtype=np.int32),
+        corners=np.zeros((2, 4, 2), dtype=np.float64),
+        label_fraction=np.array([0.9, 0.3], dtype=np.float32),
+        label_classes=np.array([3, 1], dtype=np.uint8),
+    )
+    (scene / "summary.json").write_text(json.dumps({"aef_year": 2017}), encoding="utf-8")
+    valid = label_chip_filter(tmp_path, [{"sample_id": "SCENE"}], 224)
+    assert valid == {0: {(0, 0)}}
+
+
+def test_empty_evaluation_matrix_is_refused():
+    from lim_worker.t8 import NUM_CLASSES, _matrix_mean_iou
+
+    matrix = torch.zeros(NUM_CLASSES, NUM_CLASSES, dtype=torch.long)
+    with pytest.raises(RuntimeError, match="no valid pixels"):
+        _matrix_mean_iou(matrix)

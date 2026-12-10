@@ -202,6 +202,13 @@ class RunWriter:
         self._record.model_checkpoint_sha256 = digest.hexdigest()
         self.persist()
 
+    def attach_checkpoint_digest(self, digest_hex: str) -> None:
+        """Record a digest computed from the bytes already loaded (no re-read)."""
+        if len(digest_hex) != 64:
+            raise ValueError(f"not a sha256 hex digest: {digest_hex!r}")
+        self._record.model_checkpoint_sha256 = digest_hex
+        self.persist()
+
     @classmethod
     def load(cls, path: Path) -> RunRecord:
         with path.open("r", encoding="utf-8") as handle:

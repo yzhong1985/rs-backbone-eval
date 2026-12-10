@@ -61,13 +61,19 @@ def make_scene(directory: Path, window: tuple[int, int, int, int]) -> dict:
         dst.write(np.ones((1, 224, 224), dtype=np.uint8))
     with rasterio.open(
         directory / "aef10.tif", "w", driver="GTiff", width=GRID, height=GRID,
-        count=BANDS, dtype="int8",
+        count=BANDS, dtype="int8", transform=rasterio.Affine(1, 0, 0, 0, -1, GRID),
     ) as dst:  # fmt: skip
         dst.write(position_codes())
+    r0, c0, r1, c1 = window
+    corners = np.array(
+        [[[c0, GRID - r0], [c1, GRID - r0], [c0, GRID - r1], [c1, GRID - r1]]],
+        dtype=np.float64,
+    )
     np.savez(
         directory / "chips.npz",
         origins=np.array([[0, 0]], dtype=np.int32),
         windows_raw=np.array([window], dtype=np.int32),
+        corners=corners,
     )
     (directory / "summary.json").write_text(json.dumps({"aef_year": 2017}), encoding="utf-8")
     return {
@@ -423,3 +429,40 @@ def load_extract_module():
     assert spec.loader is not None
     spec.loader.exec_module(module)
     return module
+
+
+def test_oriented_sampling_follows_the_rotated_chip_not_the_bbox():
+    """Review 2026-12-10 P1: a rotated chip's top-left must sample its own
+    corner, not the top-left of the axis-aligned bounding box."""
+    import rasterio as rio
+
+    from rs_backbone_eval.gf2_chips import sample_oriented
+
+    # A 12x12 north-up raster whose value is the column index, so every sample
+    # is identifiable.
+    codes = np.repeat(np.arange(12, dtype=np.int8)[None, None, :], 12, axis=1)
+    transform = rio.Affine(1, 0, 0, 0, -1, 12)
+    # Diamond chip: TL=(6,11), TR=(11,6), BL=(1,6), BR=(6,1). Its bbox top-left
+    # is (1,11), column 1; the chip's own top-left is column 6.
+    corners = np.array([[6, 11], [11, 6], [1, 6], [6, 1]], dtype=np.float64)
+    out = sample_oriented(codes[None], corners, transform, 0, 0, 3, fill=-128)
+    assert out.shape == (1, 3, 3)
+    assert int(out[0, 0, 0]) >= 5, out[0, 0].tolist()
+    # The centre of the diamond is still around column 6.
+    assert int(out[0, 1, 1]) >= 5, out[0, 1].tolist()
+
+
+def test_overlap_grid_ownership_covers_every_pixel_once():
+    from rs_backbone_eval.gf2_chips import _axis_owner, grid
+
+    width, chip, stride = 1000, 512, 256
+    starts = [x for x, _ in grid(width, 1, chip, stride)]
+    assert starts == [0, 256, 488]
+    owned = []
+    for start in starts:
+        x0, x1 = _axis_owner(width, chip, stride, start)
+        owned.append((start + x0, start + x1))
+    assert owned[0][0] == 0
+    assert owned[-1][1] == width
+    for (_, end), (begin, _) in zip(owned, owned[1:], strict=False):
+        assert end == begin, owned

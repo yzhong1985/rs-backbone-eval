@@ -57,8 +57,10 @@ from t8_aef_extract import (  # noqa: E402
 
 from rs_backbone_eval.gf2_chips import grid  # noqa: E402
 
-RECHIP_VERSION = "t8-aef-rechip-2026-12-10"
+RECHIP_VERSION = "t8-aef-rechip-2026-12-10b"
 CARRIED_PRODUCTS = ("aef10.tif", "label10.tif", "coverage.tif")
+LABEL_FILTER_FRACTION = 0.5
+LABEL_FILTER_CLASSES = 2
 
 
 def _run(cmd: list[str], stdin: str | None = None) -> str:
@@ -114,14 +116,47 @@ def rechip_scene(
             "rechip_version": RECHIP_VERSION,
         }
 
+    def products_match(directory: Path, summary: dict) -> bool:
+        products = summary.get("products_sha256") or {}
+        for name in (*CARRIED_PRODUCTS, "chips.npz"):
+            path = directory / name
+            if name not in products or not path.is_file() or _sha256(path) != products[name]:
+                return False
+        return True
+
+    source_chips_sha = _sha256(src_dir / "chips.npz")
     if dst_chips.is_file() and dst_summary.is_file() and not force:
-        try:
-            recorded = json.loads(dst_summary.read_text(encoding="utf-8"))["rechip"]
-        except (OSError, ValueError, KeyError):
-            recorded = {}
-        if recorded.get("chip_size") == chip and recorded.get("rechip_version") == RECHIP_VERSION:
+        cache_ok = True
+        for name in CARRIED_PRODUCTS:
+            if not (dst_dir / name).is_file():
+                cache_ok = False
+                break
+        if cache_ok:
+            try:
+                dst_record = json.loads(dst_summary.read_text(encoding="utf-8"))
+                recorded = dst_record["rechip"]
+            except (OSError, ValueError, KeyError):
+                cache_ok = False
+            else:
+                cache_ok = (
+                    recorded.get("chip_size") == chip
+                    and recorded.get("rechip_version") == RECHIP_VERSION
+                    and recorded.get("source_extract") == str(source.resolve())
+                    and recorded.get("source_chips_sha256") == source_chips_sha
+                    and products_match(dst_dir, dst_record)
+                )
+        if cache_ok:
             with np.load(dst_chips) as payload:
                 return scene, len(payload["origins"]), "cached"
+
+    # The source products must be the ones its summary claims before anything is
+    # copied: a half-written or swapped source must never be re-chipped.
+    if not products_match(src_dir, src_summary):
+        raise RuntimeError(f"{scene}: source products do not match summary.json")
+    if force:
+        for name in (*CARRIED_PRODUCTS, "chips.npz"):
+            (dst_dir / name).unlink(missing_ok=True)
+        dst_summary.unlink(missing_ok=True)
 
     work = work_root / f".work-{scene}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     work.mkdir(parents=True, exist_ok=True)
@@ -167,13 +202,33 @@ def rechip_scene(
 
         dst_dir.mkdir(parents=True, exist_ok=True)
         for name in CARRIED_PRODUCTS:
-            if not (dst_dir / name).is_file():
-                _link_or_copy(src_dir / name, dst_dir / name)
+            (dst_dir / name).unlink(missing_ok=True)
+            _link_or_copy(src_dir / name, dst_dir / name)
+        # Per-chip label statistics for the paper's training-tile filter
+        # (>50% annotated and >=2 classes). labels live on the same 10 m grid as
+        # aef10.tif, so the AEF corner window doubles as the label window.
+        from rasterio.windows import Window
+
+        label_fraction = np.zeros(len(windows), dtype=np.float32)
+        label_classes = np.zeros(len(windows), dtype=np.uint8)
+        with rasterio.open(src_dir / "label10.tif") as labels:
+            for index, (r0, c0, r1, c1) in enumerate(windows):
+                if r1 <= r0 or c1 <= c0:
+                    continue
+                values = labels.read(1, window=Window(c0, r0, c1 - c0, r1 - r0))
+                labeled = values[values > 0]
+                if labeled.size:
+                    label_fraction[index] = labeled.size / values.size
+                    label_classes[index] = len(np.unique(labeled))
+        keep = (label_fraction > LABEL_FILTER_FRACTION) & (label_classes >= LABEL_FILTER_CLASSES)
         np.savez_compressed(
             dst_chips,
             origins=np.array(chips, dtype=np.int32),
             windows_raw=windows.astype(np.int32),
             windows_corr=windows_corr.astype(np.int32),
+            corners=corners.astype(np.float64),
+            label_fraction=label_fraction,
+            label_classes=label_classes,
         )
         empty_windows = int(
             ((windows[:, 2] <= windows[:, 0]) | (windows[:, 3] <= windows[:, 1])).sum()
@@ -184,7 +239,15 @@ def rechip_scene(
         summary["empty_windows"] = empty_windows
         summary["products_bytes"]["chips.npz"] = dst_chips.stat().st_size
         summary["products_sha256"]["chips.npz"] = _sha256(dst_chips)
-        summary["rechip"] = done_record()
+        summary["rechip"] = {
+            **done_record(),
+            "label_filter": {
+                "fraction_gt": LABEL_FILTER_FRACTION,
+                "classes_ge": LABEL_FILTER_CLASSES,
+                "kept": int(keep.sum()),
+                "total": int(len(keep)),
+            },
+        }
         tmp = dst_dir / "summary.json.tmp"
         tmp.write_text(json.dumps(summary, indent=1), encoding="utf-8")
         os.replace(tmp, dst_summary)
@@ -215,6 +278,13 @@ def main() -> int:
         ap.error("--fbp-root is required (or set RS_EVAL_FBP_ROOT)")
     if args.chip not in (224, 512):
         ap.error("--chip must be 224 or 512 (the registry only declares these)")
+    source = args.source.resolve()
+    dest = args.dest.resolve()
+    if dest == source or source in dest.parents or dest in source.parents:
+        ap.error(
+            f"--dest {dest} overlaps --source {source}; re-chip must write a separate tree "
+            "(symlink aliases are resolved before this check)"
+        )
 
     rows = {}
     with args.manifest.open("r", encoding="utf-8") as handle:
@@ -228,15 +298,15 @@ def main() -> int:
         ap.error(f"scenes not in the manifest: {missing}")
 
     args.work.mkdir(parents=True, exist_ok=True)
-    print(f"{len(scenes)} scenes, chip {args.chip}, {args.source} -> {args.dest}", flush=True)
+    print(f"{len(scenes)} scenes, chip {args.chip}, {source} -> {dest}", flush=True)
     written = cached = 0
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         futures = [
             pool.submit(
                 rechip_scene,
                 scene,
-                source=args.source,
-                dest=args.dest,
+                source=source,
+                dest=dest,
                 fbp_root=args.fbp_root,
                 dem_dir=args.dem_dir,
                 chip=args.chip,

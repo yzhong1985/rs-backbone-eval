@@ -306,3 +306,52 @@ def test_e20_probes_require_the_budget_fix() -> None:
     # 8-epoch protocols keep their declared budget and are not affected
     plain = required_fixes("T11P", "anysat_base", "frozen_probe", "anysat_t11p_probe_s128")
     assert PRITHVI_ANYSAT_T11P_BUDGET not in plain
+
+
+def test_evaluate_record_inherits_the_training_run_verdict(monkeypatch) -> None:
+    """Review 2026-12-10 P1: a current evaluate run must not launder weights
+    trained before a required fix."""
+    from types import SimpleNamespace
+
+    def fake_verdict(self, commit, fixes):
+        return audit.STALE if commit == "old" else audit.OK
+
+    monkeypatch.setattr(audit.Ancestry, "verdict", fake_verdict)
+    training = SimpleNamespace(regime="frozen_probe")
+    old_train = SimpleNamespace(
+        run_id="train-old",
+        task_id="T8",
+        model_id="lim_mit_huge",
+        protocol_id="lim_t8_frozen",
+        git_commit="old",
+        training=training,
+        tags={},
+    )
+    new_eval = SimpleNamespace(
+        run_id="eval-new",
+        task_id="T8",
+        model_id="lim_mit_huge",
+        protocol_id="lim_t8_frozen",
+        git_commit="new",
+        training=training,
+        tags={"test_evaluated": "yes", "train_run": "train-old"},
+    )
+    assert audit.excluded_run_ids([old_train, new_eval], ROOT) == {"train-old", "eval-new"}
+    assert audit.stale_run_ids([old_train, new_eval], ROOT) == {"train-old", "eval-new"}
+
+
+def test_evaluate_record_with_a_missing_source_is_excluded(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(audit.Ancestry, "verdict", lambda self, commit, fixes: audit.OK)
+    training = SimpleNamespace(regime="frozen_probe")
+    orphan = SimpleNamespace(
+        run_id="eval-orphan",
+        task_id="T8",
+        model_id="lim_mit_huge",
+        protocol_id="lim_t8_frozen",
+        git_commit="new",
+        training=training,
+        tags={"test_evaluated": "yes", "train_run": "missing"},
+    )
+    assert audit.excluded_run_ids([orphan], ROOT) == {"eval-orphan"}

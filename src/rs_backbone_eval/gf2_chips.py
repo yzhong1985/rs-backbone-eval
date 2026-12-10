@@ -44,7 +44,7 @@ AEF_WINDOW_CONVENTION = "row0,col0,row1,col1"
 # builder and the training reader cannot drift apart.
 AEF_CHIP_CACHE = "aef_chips.npy"
 AEF_CHIP_CACHE_SIDECAR = "aef_chips.json"
-AEF_CHIP_CACHE_VERSION = 4
+AEF_CHIP_CACHE_VERSION = 5
 
 
 def aef_window_bounds(window) -> tuple[int, int, int, int]:
@@ -60,11 +60,57 @@ class Chip:
     row: int
 
 
-def grid(width: int, height: int, chip: int = CHIP) -> list[tuple[int, int]]:
-    """Top-left corners of the non-overlapping chips that fit in a scene."""
-    return [
-        (col * chip, row * chip) for row in range(height // chip) for col in range(width // chip)
-    ]
+def grid(
+    width: int, height: int, chip: int = CHIP, stride: int | None = None
+) -> list[tuple[int, int]]:
+    """Top-left corners of the chips that fit in a scene.
+
+    ``stride=None`` keeps the historical non-overlapping grid (step = ``chip``);
+    the edge strip narrower than one chip is not covered. A smaller ``stride``
+    produces the overlapping test grid: starts every ``stride`` pixels plus a
+    final start anchored at ``size - chip`` so the last strip is covered too.
+    """
+    xs = _axis_starts(width, chip, stride)
+    ys = _axis_starts(height, chip, stride)
+    return [(x, y) for y in ys for x in xs]
+
+
+def _axis_starts(size: int, chip: int, stride: int | None) -> list[int]:
+    if stride is None:
+        return [i * chip for i in range(size // chip)]
+    if stride <= 0 or stride > chip:
+        raise ValueError(f"stride {stride} must be in (0, {chip}]")
+    if size <= chip:
+        return [0]
+    starts = list(range(0, size - chip + 1, stride))
+    if starts[-1] != size - chip:
+        starts.append(size - chip)
+    return starts
+
+
+def _axis_owner(size: int, chip: int, stride: int | None, start: int) -> tuple[int, int]:
+    """Pixel range ``[0, chip)`` a tile owns when predictions are stitched.
+
+    With ``stride=None`` the whole tile is scored (non-overlap). Otherwise the
+    tiles are cut at the midpoints between neighbouring tile centres, so every
+    pixel is scored exactly once and interior pixels keep the full chip context.
+    """
+    if stride is None:
+        return 0, chip
+    if size <= chip:
+        return 0, size
+    starts = _axis_starts(size, chip, stride)
+    index = starts.index(start)
+    centres = [value + chip / 2 for value in starts]
+    bounds = (
+        [0.0] + [(centres[i] + centres[i + 1]) / 2 for i in range(len(centres) - 1)] + [float(size)]
+    )
+    # Integer global boundaries shared by neighbouring tiles, so stitching can
+    # never leave a one-pixel gap or double-count a column.
+    edges = [0] + [int(round(value)) for value in bounds[1:-1]] + [size]
+    for i in range(1, len(edges)):
+        edges[i] = max(edges[i], edges[i - 1])
+    return edges[index] - start, edges[index + 1] - start
 
 
 def epoch_seed(seed: int, epoch: int) -> int:
@@ -96,15 +142,25 @@ class Gf2Chips:
         rows: list[dict],
         *,
         chip: int = CHIP,
+        stride: int | None = None,
         sizes: list[tuple[int, int]] | None = None,
         bands: int = 4,
     ) -> None:
         self.root = Path(root)
         self.rows = rows
         self.chip = chip
+        # ``stride`` is the test-time tiling step. None keeps the historical
+        # non-overlapping grid; a smaller value (e.g. chip // 2) builds the
+        # paper's 50%-overlap test grid. Training always draws from the
+        # non-overlapping grid, whatever this is set to.
+        self.stride = stride
         self.bands = bands
         self.sizes = sizes if sizes is not None else [self._size(row) for row in rows]
         self.chips: list[Chip] = []
+        # Optional per-scene set of (col, row) origins allowed in ``draw``.
+        # The T8 label filter (paper: >50% annotated and >=2 classes) sets this
+        # for training; validation and test never use it.
+        self.valid_origins: dict[int, set[tuple[int, int]]] | None = None
 
     def _size(self, row: dict) -> tuple[int, int]:
         import rasterio
@@ -116,7 +172,7 @@ class Gf2Chips:
         return [
             Chip(scene, col, row)
             for scene, (width, height) in enumerate(self.sizes)
-            for col, row in grid(width, height, self.chip)
+            for col, row in grid(width, height, self.chip, self.stride)
         ]
 
     def draw(self, per_scene: int, seed: int) -> list[Chip]:
@@ -125,11 +181,20 @@ class Gf2Chips:
         chips: list[Chip] = []
         for scene, (width, height) in enumerate(self.sizes):
             corners = grid(width, height, self.chip)
+            if self.valid_origins is not None:
+                allowed = self.valid_origins.get(scene, set())
+                corners = [corner for corner in corners if corner in allowed]
             take = min(per_scene, len(corners))
+            if take == 0:
+                continue
             for index in sorted(rng.choice(len(corners), size=take, replace=False).tolist()):
                 col, row = corners[index]
                 chips.append(Chip(scene, col, row))
         return chips
+
+    def set_valid_origins(self, valid: dict[int, set[tuple[int, int]]] | None) -> Gf2Chips:
+        self.valid_origins = valid
+        return self
 
     def set_chips(self, chips: list[Chip]) -> Gf2Chips:
         self.chips = list(chips)
@@ -164,7 +229,74 @@ class Gf2Chips:
             label = source.read(1, window=window).astype(np.int64)
         # 0 is "unlabeled" in the release; 1..24 are the land-cover classes.
         label = np.where(label <= 0, IGNORE_INDEX, label)
-        return {"image": image, "label": label, "group": self.group_of(chip)}
+        item = {"image": image, "label": label, "group": self.group_of(chip)}
+        if self.stride is not None and self.stride < self.chip:
+            width, height = self.sizes[chip.scene]
+            x0, x1 = _axis_owner(width, self.chip, self.stride, chip.col)
+            y0, y1 = _axis_owner(height, self.chip, self.stride, chip.row)
+            # Only this sub-rectangle of the tile is scored; stitching the
+            # owned rectangles covers every pixel exactly once.
+            item["score_box"] = (max(0, x0), max(0, y0), min(self.chip, x1), min(self.chip, y1))
+        return item
+
+
+def sample_oriented(
+    codes: np.ndarray,
+    corners_xy: np.ndarray,
+    transform,
+    col_off: int,
+    row_off: int,
+    size: int,
+    fill: int = -128,
+) -> np.ndarray:
+    """Nearest-neighbour sampling of a rotated chip footprint.
+
+    ``codes`` is the AEF block read from the axis-aligned bounding window whose
+    raster origin is ``(col_off, row_off)``; ``corners_xy`` are the four UTM
+    corners of the chip in TL, TR, BL, BR order (the order produced by
+    ``scripts/t8_aef_extract.py``). Each output cell centre is mapped into the
+    quad by bilinear interpolation of the corners, converted to a raster cell
+    and sampled nearest. This keeps the chip's row/column orientation, which
+    the old bbox-resize path lost for rotated footprints (review 2026-12-10 P1).
+
+    ``transform`` is the north-up affine of the AEF raster (``a>0``, ``e<0``,
+    no rotation); the extraction grid is built that way.
+    """
+    bands = codes.shape[0]
+    out = np.full((bands, size, size), fill, dtype=np.int8)
+    if corners_xy is None or codes.size == 0:
+        return out
+    a = float(transform.a if hasattr(transform, "a") else transform[0])
+    b = float(transform.b if hasattr(transform, "b") else transform[1])
+    c = float(transform.c if hasattr(transform, "c") else transform[2])
+    e = float(transform.e if hasattr(transform, "e") else transform[4])
+    f = float(transform.f if hasattr(transform, "f") else transform[5])
+    if abs(b) > 1e-9 or e >= 0 or a <= 0:
+        raise ValueError("sample_oriented expects a north-up AEF grid (a>0, e<0, no rotation)")
+    corners = np.asarray(corners_xy, dtype=np.float64).reshape(4, 2)
+    top_left, top_right, bottom_left, bottom_right = corners
+    coords = (np.arange(size) + 0.5) / size
+    u = coords[None, :]
+    v = coords[:, None]
+    x = (
+        (1 - u) * (1 - v) * top_left[0]
+        + u * (1 - v) * top_right[0]
+        + (1 - u) * v * bottom_left[0]
+        + u * v * bottom_right[0]
+    )
+    y = (
+        (1 - u) * (1 - v) * top_left[1]
+        + u * (1 - v) * top_right[1]
+        + (1 - u) * v * bottom_left[1]
+        + u * v * bottom_right[1]
+    )
+    cols = np.floor((x - c) / a).astype(np.int64) - col_off
+    rows = np.floor((y - f) / e).astype(np.int64) - row_off
+    valid = (cols >= 0) & (cols < codes.shape[2]) & (rows >= 0) & (rows < codes.shape[1])
+    cols = np.clip(cols, 0, codes.shape[2] - 1)
+    rows = np.clip(rows, 0, codes.shape[1] - 1)
+    out[:, valid] = codes[:, rows[valid], cols[valid]]
+    return out
 
 
 def channel_statistics(dataset: Gf2Chips, chips: list[Chip]) -> tuple[np.ndarray, np.ndarray]:

@@ -40,21 +40,25 @@ from rs_backbone_eval.gf2_chips import (
     AEF_CHIP_CACHE_VERSION,
     AEF_WINDOW_CONVENTION,
     aef_window_bounds,
+    sample_oriented,
 )
 
 AEF_SIZE = 16
 AEF_FILL = -128
 
 
-def _resize(codes: np.ndarray) -> np.ndarray:
-    h, w = codes.shape[-2:]
-    if h == 0 or w == 0:
-        return np.full((codes.shape[0], AEF_SIZE, AEF_SIZE), AEF_FILL, dtype=np.int8)
-    if (h, w) == (AEF_SIZE, AEF_SIZE):
-        return codes.astype(np.int8, copy=False)
-    yi = (np.arange(AEF_SIZE) * h // AEF_SIZE).clip(0, h - 1)
-    xi = (np.arange(AEF_SIZE) * w // AEF_SIZE).clip(0, w - 1)
-    return codes[:, yi[:, None], xi[None, :]].astype(np.int8, copy=False)
+def _sample(
+    codes: np.ndarray, corners: np.ndarray, transform, col_off: int, row_off: int
+) -> np.ndarray:
+    return sample_oriented(
+        codes.astype(np.int8, copy=False),
+        corners,
+        transform,
+        col_off,
+        row_off,
+        AEF_SIZE,
+        AEF_FILL,
+    )
 
 
 def _sha256(path: Path) -> str:
@@ -126,6 +130,9 @@ def build_scene(scene_dir: Path, force: bool) -> tuple[str, int, str]:
         return scene_dir.name, 0, "missing"
     with np.load(chips_path) as payload:
         windows = payload["windows_raw"].astype(np.int64)
+        if "corners" not in payload:
+            return scene_dir.name, len(windows), "missing-corners"
+        corners = payload["corners"].astype(np.float64)
     cache_path = scene_dir / AEF_CHIP_CACHE
     if (
         cache_path.is_file()
@@ -142,7 +149,7 @@ def build_scene(scene_dir: Path, force: bool) -> tuple[str, int, str]:
             if width <= 0 or height <= 0:
                 continue
             codes = source.read(window=Window(col_off, row_off, width, height))
-            out[index] = _resize(codes)
+            out[index] = _sample(codes, corners[index], source.transform, col_off, row_off)
         crs = None if source.crs is None else str(source.crs)
 
     tmp = scene_dir / (AEF_CHIP_CACHE + ".tmp.npy")
@@ -197,6 +204,9 @@ def verify_scene(scene_dir: Path, samples: int, seed: int = 20261208) -> tuple[s
         return scene_dir.name, 0, 0
     with np.load(chips_path) as payload:
         windows = payload["windows_raw"].astype(np.int64)
+        if "corners" not in payload:
+            return scene_dir.name, 0, 0
+        corners = payload["corners"].astype(np.float64)
     cache = np.load(cache_path, mmap_mode="r")
     if cache.shape[0] != len(windows):
         return scene_dir.name, 0, 0
@@ -212,7 +222,7 @@ def verify_scene(scene_dir: Path, samples: int, seed: int = 20261208) -> tuple[s
                 expected = np.full((source.count, AEF_SIZE, AEF_SIZE), AEF_FILL, dtype=np.int8)
             else:
                 codes = source.read(window=Window(col_off, row_off, width, height))
-                expected = _resize(codes)
+                expected = _sample(codes, corners[int(index)], source.transform, col_off, row_off)
             if not np.array_equal(np.asarray(cache[int(index)]), expected):
                 bad += 1
     return scene_dir.name, len(picks), bad
