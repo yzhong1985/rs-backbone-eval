@@ -399,3 +399,14 @@ def test_overlap_score_box_collates_to_b_by_4(tmp_path):
     batch = default_collate([dataset[0], dataset[1]])
     assert batch["score_box"].shape == (2, 4)
     assert batch["score_box"].dtype == torch.long
+
+
+def test_training_filter_tag_must_match_the_protocol():
+    from lim_worker.t8 import _filter_tag_matches
+
+    assert _filter_tag_matches({"train_label_filter": "yes"}, True)
+    assert _filter_tag_matches({"train_label_filter": "no"}, False)
+    # Old records predate the tag and were unfiltered.
+    assert _filter_tag_matches({}, False)
+    assert not _filter_tag_matches({}, True)
+    assert not _filter_tag_matches({"train_label_filter": "yes"}, False)

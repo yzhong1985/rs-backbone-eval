@@ -479,6 +479,18 @@ class T8AefChips(Gf2Chips):
         return item
 
 
+def _filter_tag_matches(tags: dict, expected: bool) -> bool:
+    """Whether a training record used the filter the protocol now declares.
+
+    The tag was added with the filter itself; runs before it default to "no".
+    A 512 protocol that enabled the filter must refuse old unfiltered weights
+    instead of silently scoring a different training distribution (review
+    2026-12-10 round 3 P2).
+    """
+    recorded = (tags or {}).get("train_label_filter") or "no"
+    return recorded == ("yes" if expected else "no")
+
+
 def label_chip_filter(
     extract_root: Path,
     rows: list[dict],
@@ -1103,6 +1115,12 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         raise RuntimeError(
             f"{train_run} was trained at chip {tags.get('chip_size', '224')}, "
             f"protocol declares {chip_size}"
+        )
+    if not _filter_tag_matches(tags, protocol.train_label_filter):
+        raise RuntimeError(
+            f"{train_run} trained with train_label_filter="
+            f"{tags.get('train_label_filter', 'no')!r}, protocol declares "
+            f"{'yes' if protocol.train_label_filter else 'no'!r}"
         )
     encoder = mit_huge(in_chans=4)
     encoder.load_state_dict(state["encoder"], strict=True)

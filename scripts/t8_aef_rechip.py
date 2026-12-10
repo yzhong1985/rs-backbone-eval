@@ -57,7 +57,7 @@ from t8_aef_extract import (  # noqa: E402
 
 from rs_backbone_eval.gf2_chips import grid  # noqa: E402
 
-RECHIP_VERSION = "t8-aef-rechip-2026-12-10c"
+RECHIP_VERSION = "t8-aef-rechip-2026-12-10d"
 CARRIED_PRODUCTS = ("aef10.tif", "label10.tif", "coverage.tif")
 LABEL_FILTER_FRACTION = 0.5
 LABEL_FILTER_CLASSES = 2
@@ -115,6 +115,7 @@ def rechip_scene(
             "stride": stride,
             "source_extract": str(source.resolve()),
             "source_chips_sha256": _sha256(src_dir / "chips.npz"),
+            "source_label_sha256": _sha256(fbp_root / manifest_row["label_path"]),
             "rechip_version": RECHIP_VERSION,
         }
 
@@ -126,7 +127,15 @@ def rechip_scene(
                 return False
         return True
 
+    # Verify the source against its summary BEFORE any cached return: a source
+    # TIFF replaced without updating the summary must not keep serving an old
+    # target, and a missing/half-written source must fail closed (review
+    # 2026-12-10 round 3 P2).
+    if not products_match(src_dir, src_summary):
+        raise RuntimeError(f"{scene}: source products do not match summary.json")
     source_chips_sha = _sha256(src_dir / "chips.npz")
+    label_path = fbp_root / manifest_row["label_path"]
+    source_label_sha = _sha256(label_path)
     if dst_chips.is_file() and dst_summary.is_file() and not force:
         cache_ok = True
         for name in CARRIED_PRODUCTS:
@@ -146,6 +155,7 @@ def rechip_scene(
                     and recorded.get("rechip_version") == RECHIP_VERSION
                     and recorded.get("source_extract") == str(source.resolve())
                     and recorded.get("source_chips_sha256") == source_chips_sha
+                    and recorded.get("source_label_sha256") == source_label_sha
                     and products_match(dst_dir, dst_record)
                 )
                 if cache_ok:
@@ -163,10 +173,6 @@ def rechip_scene(
             with np.load(dst_chips) as payload:
                 return scene, len(payload["origins"]), "cached"
 
-    # The source products must be the ones its summary claims before anything is
-    # copied: a half-written or swapped source must never be re-chipped.
-    if not products_match(src_dir, src_summary):
-        raise RuntimeError(f"{scene}: source products do not match summary.json")
     if force:
         for name in (*CARRIED_PRODUCTS, "chips.npz"):
             (dst_dir / name).unlink(missing_ok=True)

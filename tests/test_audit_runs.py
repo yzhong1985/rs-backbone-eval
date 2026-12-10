@@ -418,3 +418,16 @@ def test_evaluate_only_fix_is_not_applied_to_the_source_training_run(monkeypatch
     audit.verdicts_by_run([train, evaluate], ROOT)
     assert audit.T13_BOUNDARY not in seen["old"]
     assert audit.T13_BOUNDARY in seen["new"]
+
+
+def test_t8_512_filter_fix_is_scoped_to_the_512_protocols() -> None:
+    for protocol in ("lim_t8_finetune_cos_512", "lim_t8_finetune_r_512"):
+        assert audit.T8_512_FILTER in audit.required_fixes(
+            "T8", "lim_mit_huge", "full_finetune", protocol
+        )
+    # T8_AEF_ORIENT uses the same commit hash and applies to lim_t8_finetune_r,
+    # so only protocols outside both scopes can prove the filter branch itself.
+    for protocol in ("lim_t8_frozen", "lim_t8_finetune_cos"):
+        assert audit.T8_512_FILTER not in audit.required_fixes(
+            "T8", "lim_mit_huge", "frozen_probe", protocol
+        )
