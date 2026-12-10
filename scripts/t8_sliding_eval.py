@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -48,7 +49,11 @@ from rs_backbone_eval.gf2_chips import Gf2Chips, load_split  # noqa: E402
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--run-id", required=True)
-    ap.add_argument("--runs-root", type=Path, default=Path("/geodata/rs-eval/runs"))
+    ap.add_argument(
+        "--runs-root",
+        type=Path,
+        default=Path(os.environ.get("RS_EVAL_RUNS_ROOT", "/geodata/rs-eval/runs")),
+    )
     ap.add_argument("--manifest", type=Path, default=None)
     ap.add_argument("--scene-root", type=Path, default=None)
     ap.add_argument("--split", default="validation", choices=["train", "validation", "test"])
