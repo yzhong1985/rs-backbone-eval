@@ -57,7 +57,7 @@ from t8_aef_extract import (  # noqa: E402
 
 from rs_backbone_eval.gf2_chips import grid  # noqa: E402
 
-RECHIP_VERSION = "t8-aef-rechip-2026-12-10b"
+RECHIP_VERSION = "t8-aef-rechip-2026-12-10c"
 CARRIED_PRODUCTS = ("aef10.tif", "label10.tif", "coverage.tif")
 LABEL_FILTER_FRACTION = 0.5
 LABEL_FILTER_CLASSES = 2
@@ -94,6 +94,7 @@ def rechip_scene(
     fbp_root: Path,
     dem_dir: Path | None,
     chip: int,
+    stride: int | None,
     manifest_row: dict,
     work_root: Path,
     force: bool,
@@ -111,6 +112,7 @@ def rechip_scene(
     def done_record() -> dict:
         return {
             "chip_size": chip,
+            "stride": stride,
             "source_extract": str(source.resolve()),
             "source_chips_sha256": _sha256(src_dir / "chips.npz"),
             "rechip_version": RECHIP_VERSION,
@@ -140,11 +142,23 @@ def rechip_scene(
             else:
                 cache_ok = (
                     recorded.get("chip_size") == chip
+                    and recorded.get("stride") == stride
                     and recorded.get("rechip_version") == RECHIP_VERSION
                     and recorded.get("source_extract") == str(source.resolve())
                     and recorded.get("source_chips_sha256") == source_chips_sha
                     and products_match(dst_dir, dst_record)
                 )
+                if cache_ok:
+                    # The inherited TIFFs must be the CURRENT source products, not
+                    # merely consistent with the target's own old summary. A source
+                    # aef10.tif replaced together with its summary used to pass the
+                    # old check (review 2026-12-10 P1).
+                    src_products = src_summary.get("products_sha256") or {}
+                    dst_products = dst_record.get("products_sha256") or {}
+                    cache_ok = all(
+                        dst_products.get(name) == src_products.get(name)
+                        for name in CARRIED_PRODUCTS
+                    )
         if cache_ok:
             with np.load(dst_chips) as payload:
                 return scene, len(payload["origins"]), "cached"
@@ -188,7 +202,7 @@ def rechip_scene(
         te = (x0, y0 - height * res, x0 + width * res, y0)
         dem_vrt, _ = dem_vrt_for(te, zone=zone, dem_dir=dem, work=work)
 
-        chips = grid(img_w, img_h, chip)
+        chips = grid(img_w, img_h, chip, stride)
         out_xy = _run(
             ["gdaltransform", "-rpc", "-to", f"RPC_DEM={dem_vrt}", "-t_srs", srs, str(scene_vrt)],
             stdin="\n".join(chip_corner_lines(chips, chip)),
@@ -205,21 +219,22 @@ def rechip_scene(
             (dst_dir / name).unlink(missing_ok=True)
             _link_or_copy(src_dir / name, dst_dir / name)
         # Per-chip label statistics for the paper's training-tile filter
-        # (>50% annotated and >=2 classes). labels live on the same 10 m grid as
-        # aef10.tif, so the AEF corner window doubles as the label window.
-        from rasterio.windows import Window
-
-        label_fraction = np.zeros(len(windows), dtype=np.float32)
-        label_classes = np.zeros(len(windows), dtype=np.uint8)
-        with rasterio.open(src_dir / "label10.tif") as labels:
-            for index, (r0, c0, r1, c1) in enumerate(windows):
-                if r1 <= r0 or c1 <= c0:
-                    continue
-                values = labels.read(1, window=Window(c0, r0, c1 - c0, r1 - r0))
-                labeled = values[values > 0]
-                if labeled.size:
-                    label_fraction[index] = labeled.size / values.size
-                    label_classes[index] = len(np.unique(labeled))
+        # (>50% annotated and >=2 classes), computed on the RAW label window
+        # (col, row, chip, chip) that training actually reads. The old version
+        # used the axis-aligned AEF bbox on label10.tif, so a class outside a
+        # rotated chip could pass the ">=2 classes" test and change the sample
+        # set (review 2026-12-10 P2).
+        label_path = fbp_root / manifest_row["label_path"]
+        with rasterio.open(label_path) as labels:
+            label_image = labels.read(1)
+        label_fraction = np.zeros(len(chips), dtype=np.float32)
+        label_classes = np.zeros(len(chips), dtype=np.uint8)
+        for index, (col, row) in enumerate(chips):
+            patch = label_image[row : row + chip, col : col + chip]
+            labeled = patch[patch > 0]
+            if labeled.size:
+                label_fraction[index] = labeled.size / patch.size
+                label_classes[index] = len(np.unique(labeled))
         keep = (label_fraction > LABEL_FILTER_FRACTION) & (label_classes >= LABEL_FILTER_CLASSES)
         np.savez_compressed(
             dst_chips,
@@ -268,6 +283,12 @@ def main() -> int:
     ap.add_argument("--fbp-root", type=Path, default=Path(os.environ.get("RS_EVAL_FBP_ROOT", "")))
     ap.add_argument("--manifest", type=Path, required=True)
     ap.add_argument("--chip", type=int, default=512)
+    ap.add_argument(
+        "--stride",
+        type=int,
+        default=None,
+        help="test-grid stride; e.g. 256 for 50%% overlap. Includes the non-overlap starts.",
+    )
     ap.add_argument("--dem-dir", type=Path, default=None)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--force", action="store_true")
@@ -278,6 +299,8 @@ def main() -> int:
         ap.error("--fbp-root is required (or set RS_EVAL_FBP_ROOT)")
     if args.chip not in (224, 512):
         ap.error("--chip must be 224 or 512 (the registry only declares these)")
+    if args.stride is not None and not 0 < args.stride <= args.chip:
+        ap.error("--stride must be in (0, --chip]")
     source = args.source.resolve()
     dest = args.dest.resolve()
     if dest == source or source in dest.parents or dest in source.parents:
@@ -298,7 +321,10 @@ def main() -> int:
         ap.error(f"scenes not in the manifest: {missing}")
 
     args.work.mkdir(parents=True, exist_ok=True)
-    print(f"{len(scenes)} scenes, chip {args.chip}, {source} -> {dest}", flush=True)
+    print(
+        f"{len(scenes)} scenes, chip {args.chip}, stride {args.stride}, {source} -> {dest}",
+        flush=True,
+    )
     written = cached = 0
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         futures = [
@@ -310,6 +336,7 @@ def main() -> int:
                 fbp_root=args.fbp_root,
                 dem_dir=args.dem_dir,
                 chip=args.chip,
+                stride=args.stride,
                 manifest_row=rows[scene],
                 work_root=args.work,
                 force=args.force,

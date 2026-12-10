@@ -382,3 +382,39 @@ def test_t8_aef_orient_fix_is_scoped_to_real_and_shuffled_aef() -> None:
         assert audit.T8_AEF_ORIENT not in audit.required_fixes(
             "T8", "lim_mit_huge", "frozen_probe", protocol
         )
+
+
+def test_evaluate_only_fix_is_not_applied_to_the_source_training_run(monkeypatch) -> None:
+    """T13 Boundary IoU changes only the evaluate metric; the source training
+    commit must not be judged against it (review 2026-12-10 P2)."""
+    from types import SimpleNamespace
+
+    seen: dict[str, tuple[str, ...]] = {}
+
+    def fake_verdict(self, commit, fixes):
+        seen[commit] = tuple(fixes)
+        return audit.OK
+
+    monkeypatch.setattr(audit.Ancestry, "verdict", fake_verdict)
+    training = SimpleNamespace(regime="full_finetune")
+    train = SimpleNamespace(
+        run_id="train-old",
+        task_id="T13",
+        model_id="lim_mit_huge",
+        protocol_id="whu_ft_nir",
+        git_commit="old",
+        training=training,
+        tags={},
+    )
+    evaluate = SimpleNamespace(
+        run_id="eval-new",
+        task_id="T13",
+        model_id="lim_mit_huge",
+        protocol_id="whu_ft_nir",
+        git_commit="new",
+        training=training,
+        tags={"test_evaluated": "yes", "train_run": "train-old"},
+    )
+    audit.verdicts_by_run([train, evaluate], ROOT)
+    assert audit.T13_BOUNDARY not in seen["old"]
+    assert audit.T13_BOUNDARY in seen["new"]

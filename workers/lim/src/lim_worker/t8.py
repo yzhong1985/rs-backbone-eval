@@ -348,12 +348,13 @@ class T8AefChips(Gf2Chips):
             directory = self.aef_root / row["sample_id"]
             with np.load(directory / "chips.npz") as payload:
                 origins = {(int(col), int(row_)) for col, row_ in payload["origins"]}
-            expected = set(grid(width, height, self.chip))
+            expected = set(grid(width, height, self.chip, self.stride))
             if not expected <= origins:
                 raise ValueError(
-                    f"{row['sample_id']}: the AEF extraction is not a {self.chip}-chip "
-                    f"re-chip ({len(expected - origins)} of {len(expected)} chip origins "
-                    f"missing from chips.npz); point RS_EVAL_T8_AEF_ROOT at the matching tree"
+                    f"{row['sample_id']}: the AEF extraction does not cover the "
+                    f"{self.chip}-chip grid (stride {self.stride}; "
+                    f"{len(expected - origins)} of {len(expected)} origins missing from "
+                    f"chips.npz); point RS_EVAL_T8_AEF_ROOT at the matching tree"
                 )
 
     def _scene_aef(
@@ -684,7 +685,10 @@ def _evaluate(encoder, model, loader, mean, std, use_aef=False) -> float:
         if "score_box" in batch:
             # Overlapping test grid: each tile is scored only on the rectangle it
             # owns, so the stitched rectangles cover every pixel exactly once.
-            for sample, box in enumerate(batch["score_box"].tolist()):
+            boxes = batch["score_box"]
+            if isinstance(boxes, (list, tuple)):
+                boxes = torch.stack([torch.as_tensor(box) for box in boxes])
+            for sample, box in enumerate(boxes.tolist()):
                 x0, y0, x1, y1 = box
                 matrix += confusion(
                     pred[sample : sample + 1, y0:y1, x0:x1],

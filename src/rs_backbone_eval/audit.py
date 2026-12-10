@@ -328,27 +328,36 @@ def _evaluate_train_run(record) -> str | None:
 def _verdict_with_source(record, by_id: dict[str, object], ancestry: Ancestry) -> str:
     """Verdict that also checks the training run behind an evaluate record.
 
-    An evaluate run's own commit only proves the scoring code is current; the
-    weights come from the training run, so its fixes must hold too (review
-    2026-12-10 P1). A missing source record is UNKNOWN and therefore excluded.
+    The two records are judged with their OWN fixes, never a merged list: the
+    T13 Boundary-IoU fix only changes an evaluate record, so applying it to the
+    source training commit would wrongly exclude valid old weights re-scored
+    with the new metric (review 2026-12-10 P2). A missing source record is
+    UNKNOWN and therefore excluded.
     """
-    fixes = _record_fixes(record)
-    commits = [record.git_commit]
+    verdicts = [ancestry.verdict(record.git_commit, _record_fixes(record))]
     source_id = _evaluate_train_run(record)
     if source_id:
         source = by_id.get(source_id)
         if source is None:
             return UNKNOWN
-        commits.append(source.git_commit)
-        for fix in _record_fixes(source):
-            if fix not in fixes:
-                fixes.append(fix)
-    verdicts = [ancestry.verdict(commit, fixes) for commit in commits]
+        verdicts.append(ancestry.verdict(source.git_commit, _record_fixes(source)))
     if STALE in verdicts:
         return STALE
     if UNKNOWN in verdicts:
         return UNKNOWN
     return OK
+
+
+def verdicts_by_run(records, repo: Path) -> dict[str, str]:
+    """Per-record verdicts, including the evaluate source check.
+
+    The report and the CLI both need the same answer; keeping the source
+    resolution here stops ``scripts/audit_runs.py`` from judging only the
+    evaluate record's own commit (review 2026-12-10 P2).
+    """
+    ancestry = Ancestry(repo)
+    by_id = {record.run_id: record for record in records}
+    return {record.run_id: _verdict_with_source(record, by_id, ancestry) for record in records}
 
 
 def stale_run_ids(records, repo: Path) -> set[str]:

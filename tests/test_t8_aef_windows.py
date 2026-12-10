@@ -103,8 +103,12 @@ def test_chip_cache_matches_a_direct_read_of_a_non_origin_window(tmp_path):
     cache = np.load(scene / AEF_CHIP_CACHE)
     codes = position_codes()
     expected = codes[:, 2:6, 5:8]
-    yi = (np.arange(16) * expected.shape[1] // 16).clip(0, expected.shape[1] - 1)
-    xi = (np.arange(16) * expected.shape[2] // 16).clip(0, expected.shape[2] - 1)
+    # The oriented sampler reads cell centres; the old bbox resize used cell
+    # left edges. Expect the centre mapping here (review 2026-12-10).
+    yi = np.floor((np.arange(16) + 0.5) * expected.shape[1] / 16).astype(int)
+    xi = np.floor((np.arange(16) + 0.5) * expected.shape[2] / 16).astype(int)
+    yi = yi.clip(0, expected.shape[1] - 1)
+    xi = xi.clip(0, expected.shape[2] - 1)
     assert np.array_equal(cache[0], expected[:, yi[:, None], xi[None, :]])
 
     # The pre-fix reading (x/y/w/h) would have read a different block.
@@ -125,8 +129,12 @@ def test_chip_reader_uses_the_same_window_convention(tmp_path):
     assert item.shape == (AEF_DIM, AEF_SIZE, AEF_SIZE)
     codes = position_codes()
     expected = codes[:, 2:6, 5:8]
-    yi = (np.arange(16) * expected.shape[1] // 16).clip(0, expected.shape[1] - 1)
-    xi = (np.arange(16) * expected.shape[2] // 16).clip(0, expected.shape[2] - 1)
+    # The oriented sampler reads cell centres; the old bbox resize used cell
+    # left edges. Expect the centre mapping here (review 2026-12-10).
+    yi = np.floor((np.arange(16) + 0.5) * expected.shape[1] / 16).astype(int)
+    xi = np.floor((np.arange(16) + 0.5) * expected.shape[2] / 16).astype(int)
+    yi = yi.clip(0, expected.shape[1] - 1)
+    xi = xi.clip(0, expected.shape[2] - 1)
     assert np.array_equal(item, expected[:, yi[:, None], xi[None, :]])
 
 
@@ -445,7 +453,7 @@ def test_oriented_sampling_follows_the_rotated_chip_not_the_bbox():
     # Diamond chip: TL=(6,11), TR=(11,6), BL=(1,6), BR=(6,1). Its bbox top-left
     # is (1,11), column 1; the chip's own top-left is column 6.
     corners = np.array([[6, 11], [11, 6], [1, 6], [6, 1]], dtype=np.float64)
-    out = sample_oriented(codes[None], corners, transform, 0, 0, 3, fill=-128)
+    out = sample_oriented(codes, corners, transform, 0, 0, 3, fill=-128)
     assert out.shape == (1, 3, 3)
     assert int(out[0, 0, 0]) >= 5, out[0, 0].tolist()
     # The centre of the diamond is still around column 6.

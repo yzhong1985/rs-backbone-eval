@@ -319,8 +319,22 @@ def test_t8_aef_chips_validate_the_chip_grid_against_the_extraction(tmp_path):
 
     # a 224 tree misses most 512-grid origins: refuse before training starts
     save_origins([(c * 224, r * 224) for r in range(4) for c in range(4)])
-    with pytest.raises(ValueError, match="not a 512-chip re-chip"):
+    with pytest.raises(ValueError, match="does not cover the 512-chip grid"):
         T8AefChips(tmp_path, [row], sizes=[(1024, 1024)], aef_root=tmp_path, mode="real", chip=512)
+
+    # A non-overlap 512 tree also lacks the 256-step positions the overlap
+    # evaluation reads; construction must refuse it (review 2026-12-10 P1).
+    save_origins([(0, 0), (512, 0), (0, 512), (512, 512)])
+    with pytest.raises(ValueError, match="stride 256"):
+        T8AefChips(
+            tmp_path,
+            [row],
+            sizes=[(1024, 1024)],
+            aef_root=tmp_path,
+            mode="real",
+            chip=512,
+            stride=256,
+        )
 
 
 def test_label_filter_keeps_only_annotated_multiclass_chips(tmp_path):
@@ -350,3 +364,38 @@ def test_empty_evaluation_matrix_is_refused():
     matrix = torch.zeros(NUM_CLASSES, NUM_CLASSES, dtype=torch.long)
     with pytest.raises(RuntimeError, match="no valid pixels"):
         _matrix_mean_iou(matrix)
+
+
+def test_overlap_score_box_collates_to_b_by_4(tmp_path):
+    """Review 2026-12-10 P1: a tuple score_box became a list of four tensors
+    under default_collate; the dataset must return a 1-D array instead."""
+    import numpy as np
+    from torch.utils.data import default_collate
+
+    from rs_backbone_eval.gf2_chips import Gf2Chips
+
+    image = tmp_path / "image.tif"
+    label = tmp_path / "label.tif"
+    import rasterio
+
+    with rasterio.open(
+        image, "w", driver="GTiff", width=1024, height=1024, count=4, dtype="uint8"
+    ) as dst:
+        dst.write(np.zeros((4, 1024, 1024), dtype=np.uint8))
+    with rasterio.open(
+        label, "w", driver="GTiff", width=1024, height=1024, count=1, dtype="uint8"
+    ) as dst:
+        dst.write(np.ones((1, 1024, 1024), dtype=np.uint8))
+    rows = [
+        {
+            "sample_id": "S",
+            "image_paths": ["image.tif"],
+            "label_path": "label.tif",
+            "group_id": "g",
+        }
+    ]
+    dataset = Gf2Chips(tmp_path, rows, sizes=[(1024, 1024)], chip=512, stride=256)
+    dataset.set_chips(dataset.full_grid())
+    batch = default_collate([dataset[0], dataset[1]])
+    assert batch["score_box"].shape == (2, 4)
+    assert batch["score_box"].dtype == torch.long

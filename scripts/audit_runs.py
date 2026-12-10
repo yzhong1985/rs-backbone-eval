@@ -19,6 +19,7 @@ import glob
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -44,11 +45,13 @@ from rs_backbone_eval.audit import (  # noqa: E402
     T10_GRAD,
     T10_ROI_ORDER,
     T11P_ORDER,
+    T13_BOUNDARY,
     UNKNOWN,
     Ancestry,
     excluded_run_ids,
     required_fixes,
     stale_run_ids,
+    verdicts_by_run,
 )
 from rs_backbone_eval.matrix import stopped_short_of_budget  # noqa: E402
 
@@ -59,6 +62,7 @@ __all__ = [
     "P0_TRAIN",
     "B0_RESTORE",
     "T4_METRIC",
+    "T13_BOUNDARY",
     "T8_AEF_ORIENT",
     "T8_AEF_WINDOW",
     "T8_TRAIN_ORDER",
@@ -79,6 +83,7 @@ __all__ = [
     "STALE",
     "Ancestry",
     "excluded_run_ids",
+    "verdicts_by_run",
     "required_fixes",
     "stale_run_ids",
     "main",
@@ -88,8 +93,6 @@ __all__ = [
 def main() -> int:
     runs_root = Path(sys.argv[1] if len(sys.argv) > 1 else "/geodata/rs-eval/runs")
     repo = Path(sys.argv[2] if len(sys.argv) > 2 else ".")
-    ancestry = Ancestry(repo)
-
     runs = []
     for path in sorted(glob.glob(str(runs_root / "*" / "run.json"))):
         record = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -133,6 +136,19 @@ def main() -> int:
     # A superseded run is already excluded from every conclusion, so it is not
     # re-judged here; the ledger keeps it for the audit trail.
     live = [run for run in runs if not run["superseded"]]
+    audit_records = [
+        SimpleNamespace(
+            run_id=run["run_id"],
+            task_id=run["task"],
+            model_id=run["model"],
+            protocol_id=run["protocol"],
+            git_commit=run["commit"],
+            training=SimpleNamespace(regime=run["regime"]),
+            tags=run["tags"],
+        )
+        for run in runs
+    ]
+    verdicts = verdicts_by_run(audit_records, repo)
 
     # A record whose regime is full_finetune but which only trained the head is
     # internally inconsistent: the label promises a B1 run while the weights say
@@ -170,16 +186,10 @@ def main() -> int:
                 for fix in required_fixes(task or "", model or "", regime or "", proto or None)
             )
         )
-        verdicts = [
-            ancestry.verdict(
-                r["commit"],
-                required_fixes(task or "", model or "", regime or "", r.get("protocol")),
-            )
-            for r in formal
-        ]
-        n_ok = verdicts.count(OK)
-        n_stale = verdicts.count(STALE)
-        n_unknown = verdicts.count(UNKNOWN)
+        group_verdicts = [verdicts[r["run_id"]] for r in formal]
+        n_ok = group_verdicts.count(OK)
+        n_stale = group_verdicts.count(STALE)
+        n_unknown = group_verdicts.count(UNKNOWN)
         unknown_total += n_unknown
         stale_total += n_stale
         if not formal:

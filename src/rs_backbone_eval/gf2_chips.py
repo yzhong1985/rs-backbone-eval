@@ -236,7 +236,13 @@ class Gf2Chips:
             y0, y1 = _axis_owner(height, self.chip, self.stride, chip.row)
             # Only this sub-rectangle of the tile is scored; stitching the
             # owned rectangles covers every pixel exactly once.
-            item["score_box"] = (max(0, x0), max(0, y0), min(self.chip, x1), min(self.chip, y1))
+            # A 1-D numpy array (not a tuple): default_collate turns it into a
+            # [B, 4] tensor, while a tuple would become a list of four tensors
+            # (review 2026-12-10 P1).
+            item["score_box"] = np.asarray(
+                (max(0, x0), max(0, y0), min(self.chip, x1), min(self.chip, y1)),
+                dtype=np.int64,
+            )
         return item
 
 
