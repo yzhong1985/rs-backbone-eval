@@ -355,3 +355,30 @@ def test_evaluate_record_with_a_missing_source_is_excluded(monkeypatch) -> None:
         tags={"test_evaluated": "yes", "train_run": "missing"},
     )
     assert audit.excluded_run_ids([orphan], ROOT) == {"eval-orphan"}
+
+
+def test_t8_aef_orient_fix_is_scoped_to_real_and_shuffled_aef() -> None:
+    real = {
+        "lim_t8_r",
+        "lim_t8_r_film",
+        "lim_t8_r_gate",
+        "lim_t8_r_adaln",
+        "lim_t8_r_null_shuffle",
+        "lim_t8_r_e100",
+        "lim_t8_finetune_r",
+        "lim_t8_finetune_film",
+        "lim_t8_finetune_r_512",
+    }
+    for protocol in real:
+        assert audit.T8_AEF_ORIENT in audit.required_fixes(
+            "T8", "lim_mit_huge", "frozen_probe", protocol
+        )
+    for protocol in (
+        "lim_t8_frozen",
+        "lim_t8_finetune_cos",
+        "lim_t8_r_null_zero",
+        "lim_t8_finetune_zero",
+    ):
+        assert audit.T8_AEF_ORIENT not in audit.required_fixes(
+            "T8", "lim_mit_huge", "frozen_probe", protocol
+        )
