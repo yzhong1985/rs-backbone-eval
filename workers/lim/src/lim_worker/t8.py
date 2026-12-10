@@ -93,6 +93,7 @@ T8_TRAIN_PROTOCOLS = frozenset(
         "lim_t8_frozen_e100",
         "lim_t8_ab224_ft",
         "lim_t8_ab512_ft",
+        "lim_t8_ab512_ft_e80",
         "lim_t8_sweep_bb1e5_e20",
         "lim_t8_sweep_bb5e5_e20",
         "lim_t8_sweep_bb1e4_e20",
@@ -108,6 +109,7 @@ T8_EVALUATE_PROTOCOLS = frozenset(
         "lim_t8_frozen_e100",
         "lim_t8_ab224_ft",
         "lim_t8_ab512_ft",
+        "lim_t8_ab512_ft_e80",
         *T8_ARM_SPECS,
     }
 )

@@ -1,0 +1,20 @@
+protocol_id: lim_t8_ab512_ft_e80
+# Wall-clock-matched follow-up to lim_t8_ab512_ft (19 ep). 512 training is
+# ~0.075 h/epoch on the 5090, so 80 epochs is ~6 h — the same wall time as
+# 224@100ep (6.09 h). This is NOT the pixel-matched A/B (80 ep sees ~4x the
+# pixels); it answers whether the 19-epoch 512 was simply undertrained.
+# Panel: diagnostic; never a headline/D1 cell.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+chip_size: 512
+test_stride: 256
+seeds: [17]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 80
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T8]

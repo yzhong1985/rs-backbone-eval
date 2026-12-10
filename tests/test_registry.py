@@ -70,6 +70,7 @@ def test_registry_contains_expected_matrix() -> None:
         "whu_ft_nir4",
         "lim_t8_ab224_ft",
         "lim_t8_ab512_ft",
+        "lim_t8_ab512_ft_e80",
         "lim_t8_finetune",
         "lim_t8_finetune_cos",
         "lim_t8_finetune_r",
