@@ -474,3 +474,25 @@ def test_label_filter_refuses_a_partial_training_grid(tmp_path):
     )
     with pytest.raises(ValueError, match="training origins"):
         label_chip_filter(tmp_path, [{"sample_id": "SCENE"}], 224, sizes=[(448, 224)])
+
+
+def test_label_filter_refuses_misaligned_statistics(tmp_path):
+    """Review 2026-12-10 P3: zip(strict=False) silently dropped the trailing
+    origin when the statistics arrays had different lengths."""
+    import numpy as np
+    from lim_worker.t8 import label_chip_filter
+
+    scene = tmp_path / "SCENE"
+    scene.mkdir()
+    np.savez(
+        scene / "chips.npz",
+        origins=np.array([[0, 0], [224, 0], [448, 0], [672, 0]], dtype=np.int32),
+        windows_raw=np.zeros((4, 4), dtype=np.int32),
+        corners=np.zeros((4, 4, 2), dtype=np.float64),
+        label_fraction=np.array([0.9, 0.9, 0.9], dtype=np.float32),
+        label_classes=np.array([3, 3, 3], dtype=np.uint8),
+        label_filter_version=np.array(2, dtype=np.int16),
+        chip_size=np.array(224, dtype=np.int16),
+    )
+    with pytest.raises(ValueError, match="statistics are misaligned"):
+        label_chip_filter(tmp_path, [{"sample_id": "SCENE"}], 224, sizes=[(896, 224)])

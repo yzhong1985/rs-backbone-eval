@@ -541,6 +541,14 @@ def label_chip_filter(
             origins = payload["origins"].astype(np.int64)
             fraction = payload["label_fraction"].astype(np.float32)
             classes = payload["label_classes"].astype(np.int32)
+        if not (len(origins) == len(fraction) == len(classes)):
+            # A malformed product must not silently drop its trailing origins
+            # (review 2026-12-10 P3): zip(strict=False) used to keep the
+            # shortest array.
+            raise ValueError(
+                f"{row['sample_id']}: chips.npz statistics are misaligned "
+                f"(origins {len(origins)}, fraction {len(fraction)}, classes {len(classes)})"
+            )
         if sizes is not None:
             width, height = sizes[scene]
             expected = set(grid(width, height, chip))
@@ -552,7 +560,7 @@ def label_chip_filter(
                 )
         valid[scene] = {
             (int(col), int(row_))
-            for (col, row_), frac, count in zip(origins, fraction, classes, strict=False)
+            for (col, row_), frac, count in zip(origins, fraction, classes, strict=True)
             if frac > min_fraction and count >= min_classes
         }
     return valid
