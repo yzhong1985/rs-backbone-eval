@@ -1,0 +1,20 @@
+protocol_id: lim_t8_finetune_film
+# LIM MiT-Huge full fine-tune on T8 with real AEF 2017 injected through the
+# FiLM conditioning module (gamma/beta per channel, zero-initialised so step 0
+# equals B0). Same rates, warm-up/cosine schedule and 50-epoch budget as
+# lim_t8_finetune_cos / _r / _zero; the only difference from _r is the
+# conditioning module. Motivated by the frozen screen, where FiLM beat the
+# additive MLP injector by ~4 pt on every seed tested. Panel: diagnostic.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+aef_year: 2017
+seeds: [17, 42, 73]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 50
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T8]

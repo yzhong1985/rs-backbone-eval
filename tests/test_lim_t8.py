@@ -174,8 +174,12 @@ def test_locked_evaluate_covers_the_t8_aef_arms():
         "lim_t8_finetune",
         "lim_t8_finetune_cos",
         "lim_t8_r",
+        "lim_t8_r_film",
         "lim_t8_r_null_zero",
         "lim_t8_r_null_shuffle",
+        "lim_t8_finetune_r",
+        "lim_t8_finetune_film",
+        "lim_t8_finetune_zero",
     ):
         assert supports_locked_evaluate("T8", protocol_id), protocol_id
     assert not supports_locked_evaluate("T8", "lim_t8_sweep_bb1e5_e20")

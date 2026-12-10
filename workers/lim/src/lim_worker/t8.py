@@ -72,6 +72,7 @@ T8_ARM_SPECS = {
     "lim_t8_r_null_zero_e100": {"arm": "R", "aef": "zero", "inject": "mlp"},
     # Full fine-tune pair: same recipe as lim_t8_finetune_cos, AEF on vs zero.
     "lim_t8_finetune_r": {"arm": "R", "aef": "real", "inject": "mlp"},
+    "lim_t8_finetune_film": {"arm": "R", "aef": "real", "inject": "film"},
     "lim_t8_finetune_zero": {"arm": "R", "aef": "zero", "inject": "mlp"},
 }
 T8_TRAIN_PROTOCOLS = frozenset(
