@@ -1,0 +1,21 @@
+protocol_id: lim_t8_finetune_cos_512
+# LIM MiT-Huge full fine-tune on T8 at a 512 px chip edge (resolution probe,
+# RTX 5090). Same recipe as lim_t8_finetune_cos (head 1e-3, backbone 5e-5,
+# warmup1-cosine, 50 epochs); the only difference is chip_size, which changes
+# the chip grid, the AEF window set (a 512 re-chip tree from
+# scripts/t8_aef_rechip.py) and the context per sample. Diagnostic panel: the
+# 512 cells are never comparable to the 224 cells (different chip grid and
+# validation draw); the clean reading is within-512 FT-R vs FT-B0.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+chip_size: 512
+seeds: [17, 42, 73]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 50
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T8]

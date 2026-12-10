@@ -124,6 +124,13 @@ class ProtocolSpec(RegistryModel):
     # Annual AEF year the T13 teacher reads. None keeps the historical 2019 grid, so existing
     # protocols are unchanged; a different year is a different experimental condition.
     aef_year: int | None = Field(default=None, ge=2017, le=2025)
+    # T8 chip (crop) edge in pixels. None keeps the historical 224 grid. A different
+    # chip size is a different experimental condition: the chip grid, the AEF window
+    # set (a 512 re-chip tree from scripts/t8_aef_rechip.py) and the effective
+    # context per sample all change, so it must be its own protocol, never a run-time
+    # override. The worker takes it from here (single source, review: the runner
+    # allowlist lesson) and records it in the run tags.
+    chip_size: Literal[224, 512] | None = None
     # Workers that actually implement this protocol. A protocol with stage or
     # cache semantics must name them: otherwise a worker that ignores the
     # semantics still records the run under this protocol id and the cell is

@@ -174,6 +174,51 @@ def apply_offset(windows: np.ndarray, dc: int, dr: int, width: int, height: int)
     return shifted
 
 
+def dem_vrt_for(
+    te: tuple[float, float, float, float], *, zone: int, dem_dir: Path, work: Path
+) -> tuple[Path, list[Path]]:
+    """A VRT over the Copernicus GLO-30 tiles covering a UTM extent, with the
+    ``DEM_MARGIN_DEG`` apron. Module level so the re-chip tool reuses the same
+    tile-selection math instead of copying it."""
+    from rasterio.warp import transform_bounds
+
+    bounds4326 = transform_bounds(f"EPSG:326{zone:02d}", "EPSG:4326", *te, densify_pts=21)
+    names, files = set(), []
+    for la in range(
+        math.floor(bounds4326[1] - DEM_MARGIN_DEG),
+        math.floor(bounds4326[3] + DEM_MARGIN_DEG) + 1,
+    ):
+        for lo in range(
+            math.floor(bounds4326[0] - DEM_MARGIN_DEG),
+            math.floor(bounds4326[2] + DEM_MARGIN_DEG) + 1,
+        ):
+            names.add(
+                f"N{abs(la):02d}_00_E{abs(lo):03d}_00"
+                if la >= 0
+                else f"S{abs(la):02d}_00_W{abs(lo):03d}_00"
+            )
+    for n in sorted(names):
+        f = dem_dir / f"Copernicus_DSM_COG_10_{n}_DEM.tif"
+        if not f.exists():
+            raise RuntimeError(f"missing DEM tile {n} ({f})")
+        files.append(f)
+    vrt = work / "dem.vrt"
+    _run(["gdalbuildvrt", "-q", str(vrt), *[str(f) for f in files]])
+    return vrt, files
+
+
+def chip_corner_lines(chips: list[tuple[int, int]], chip: int) -> list[str]:
+    """gdaltransform stdin lines: the four pixel corners of every chip.
+
+    Module level so the re-chip tool (a different chip size) enumerates corners
+    exactly like the original extraction instead of copying the loop."""
+    lines: list[str] = []
+    for c0, r0 in chips:
+        for dc, dr in ((0, 0), (chip, 0), (0, chip), (chip, chip)):
+            lines.append(f"{c0 + dc} {r0 + dr}")
+    return lines
+
+
 def estimate_offset(
     features: np.ndarray,
     labels: np.ndarray,
@@ -410,33 +455,6 @@ def extract_scene(
         build_vrt(meta, image.resolve(), img_w, img_h, img_bands, img_dtype), encoding="utf-8"
     )
 
-    def dem_vrt_for(te: tuple[float, float, float, float]) -> tuple[Path, list[Path]]:
-        from rasterio.warp import transform_bounds
-
-        bounds4326 = transform_bounds(f"EPSG:326{zone:02d}", "EPSG:4326", *te, densify_pts=21)
-        names, files = set(), []
-        for la in range(
-            math.floor(bounds4326[1] - DEM_MARGIN_DEG),
-            math.floor(bounds4326[3] + DEM_MARGIN_DEG) + 1,
-        ):
-            for lo in range(
-                math.floor(bounds4326[0] - DEM_MARGIN_DEG),
-                math.floor(bounds4326[2] + DEM_MARGIN_DEG) + 1,
-            ):
-                names.add(
-                    f"N{abs(la):02d}_00_E{abs(lo):03d}_00"
-                    if la >= 0
-                    else f"S{abs(la):02d}_00_W{abs(lo):03d}_00"
-                )
-        for n in sorted(names):
-            f = dem_dir / f"Copernicus_DSM_COG_10_{n}_DEM.tif"
-            if not f.exists():
-                raise RuntimeError(f"missing DEM tile {n} ({f})")
-            files.append(f)
-        vrt = work / "dem.vrt"
-        _run(["gdalbuildvrt", "-q", str(vrt), *[str(f) for f in files]])
-        return vrt, files
-
     # first pass: a coarse grid warp just to learn the scene's UTM extent
     probe = work / "probe_utm.tif"
     _run(
@@ -463,7 +481,7 @@ def extract_scene(
     # rebuild from the final extent afterwards: the recorded grid (and the
     # resume re-derivation) is the FINAL extent, and the probe extent differs
     # by edge tiles (caught by the round-6 resume re-derivation).
-    dem_vrt_probe, dem_files_probe = dem_vrt_for(te_probe)
+    dem_vrt_probe, dem_files_probe = dem_vrt_for(te_probe, zone=zone, dem_dir=dem_dir, work=work)
     scene_utm = work / "scene_utm.tif"
     _run(
         [
@@ -490,7 +508,7 @@ def extract_scene(
         ts = (ds.width, ds.height)
         transform = tuple(ds.transform)[:6]
         crs = ds.crs
-    dem_vrt, dem_files = dem_vrt_for(te)
+    dem_vrt, dem_files = dem_vrt_for(te, zone=zone, dem_dir=dem_dir, work=work)
     # review round-7 P2: the bootstrap warp needs DEM tiles too, and they can
     # differ from the final-extent selection by edge tiles. A summary that
     # only records the final set passes resume after a bootstrap-only tile is
@@ -612,10 +630,7 @@ def extract_scene(
     from rs_backbone_eval.gf2_chips import grid  # noqa: E402
 
     chips = grid(img_w, img_h)
-    corner_lines = []
-    for c0, r0 in chips:
-        for dc, dr in ((0, 0), (CHIP, 0), (0, CHIP), (CHIP, CHIP)):
-            corner_lines.append(f"{c0 + dc} {r0 + dr}")
+    corner_lines = chip_corner_lines(chips, CHIP)
     # forward -rpc is pixel -> georef; -t_srs converts to the scene's UTM
     out_xy = _run(
         ["gdaltransform", "-rpc", "-to", f"RPC_DEM={dem_vrt}", "-t_srs", srs, str(scene_vrt)],

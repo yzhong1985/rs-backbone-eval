@@ -397,3 +397,29 @@ def test_mid_run_extraction_change_is_detected(tmp_path):
     # ...so train/evaluate compare the identities again before writing metrics.
     with pytest.raises(RuntimeError, match="changed during"):
         raise RuntimeError("the R1 extraction changed during training; results are invalid")
+
+
+def test_chip_corner_lines_enumerate_four_corners_per_chip():
+    """The re-chip tool reuses this enumeration, so the exact line format and
+    the per-chip corner offsets are pinned here."""
+    extract = load_extract_module()
+    assert extract.chip_corner_lines([(0, 0), (512, 0)], 512) == [
+        "0 0",
+        "512 0",
+        "0 512",
+        "512 512",
+        "512 0",
+        "1024 0",
+        "512 512",
+        "1024 512",
+    ]
+
+
+def load_extract_module():
+    spec = importlib.util.spec_from_file_location(
+        "t8_aef_extract", Path(__file__).resolve().parents[1] / "scripts" / "t8_aef_extract.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module

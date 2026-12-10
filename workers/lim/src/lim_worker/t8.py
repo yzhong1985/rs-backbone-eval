@@ -46,6 +46,7 @@ from rs_backbone_eval.gf2_chips import (
     aef_window_bounds,
     channel_statistics,
     epoch_seed,
+    grid,
     load_split,
 )
 from rs_backbone_eval.schedule import build_scheduler
@@ -74,6 +75,13 @@ T8_ARM_SPECS = {
     "lim_t8_finetune_r": {"arm": "R", "aef": "real", "inject": "mlp"},
     "lim_t8_finetune_film": {"arm": "R", "aef": "real", "inject": "film"},
     "lim_t8_finetune_zero": {"arm": "R", "aef": "zero", "inject": "mlp"},
+    # Resolution probe (RTX 5090): the same recipes as lim_t8_finetune_cos / _r at
+    # chip_size 512. The chip size itself is the protocol field (single source);
+    # these entries only carry the arm identity. The R arm reads a 512 re-chip
+    # extraction tree (scripts/t8_aef_rechip.py), so the runs are a diagnostic
+    # panel, never comparable to the 224 cells.
+    "lim_t8_finetune_cos_512": {"arm": "B0", "aef": "real"},
+    "lim_t8_finetune_r_512": {"arm": "R", "aef": "real", "inject": "mlp"},
 }
 T8_TRAIN_PROTOCOLS = frozenset(
     {
@@ -334,10 +342,34 @@ class T8AefChips(Gf2Chips):
         # so every scene summary must confirm the year before its windows are used
         # (review 2026-12-08 P2).
         self.aef_year = aef_year
+        self._validate_chip_grid()
         self._aef_cache: dict[
             int, tuple[dict[tuple[int, int], int], np.ndarray, Path, np.ndarray | None]
         ] = {}
         self._aef_handles: dict[int, object] = {}
+
+    def _validate_chip_grid(self) -> None:
+        """Fail fast when the extraction tree is not a re-chip at ``self.chip``.
+
+        The origins in ``chips.npz`` must cover every corner of the chip grid the
+        dataset draws from (``Gf2Chips.grid(self.chip)``). A 224 tree behind a
+        512 protocol would otherwise surface as a per-chip KeyError deep inside
+        the first epoch; a 512 tree behind a 224 protocol would drop most chips
+        the same way. Both are configuration errors, so they are raised here,
+        before any model or optimiser state exists.
+        """
+        for scene, (width, height) in enumerate(self.sizes):
+            row = self.rows[scene]
+            directory = self.aef_root / row["sample_id"]
+            with np.load(directory / "chips.npz") as payload:
+                origins = {(int(col), int(row_)) for col, row_ in payload["origins"]}
+            expected = set(grid(width, height, self.chip))
+            if not expected <= origins:
+                raise ValueError(
+                    f"{row['sample_id']}: the AEF extraction is not a {self.chip}-chip "
+                    f"re-chip ({len(expected - origins)} of {len(expected)} chip origins "
+                    f"missing from chips.npz); point RS_EVAL_T8_AEF_ROOT at the matching tree"
+                )
 
     def _scene_aef(
         self, scene: int
@@ -438,15 +470,22 @@ def chips_for(
     aef_root: Path | None = None,
     aef_mode: str = "real",
     aef_year: int | None = None,
+    chip: int = 224,
 ) -> Gf2Chips:
     """Chip dataset for one split. ``limit`` caps the scene count for smoke runs."""
     rows = load_split(manifest, split)
     if limit:
         rows = rows[:limit]
     if aef_root is None:
-        return Gf2Chips(scene_root, rows, bands=4)
+        return Gf2Chips(scene_root, rows, bands=4, chip=chip)
     return T8AefChips(
-        scene_root, rows, bands=4, aef_root=aef_root, mode=aef_mode, aef_year=aef_year
+        scene_root,
+        rows,
+        bands=4,
+        aef_root=aef_root,
+        mode=aef_mode,
+        aef_year=aef_year,
+        chip=chip,
     )
 
 
@@ -590,6 +629,7 @@ def train_t8(
     aef_mode: str = "real",
     aef_year: int | None = None,
     inject: str = "mlp",
+    chip_size: int = 224,
     on_epoch=None,
 ) -> dict:
     """Train the four-band LIM encoder and UPerNet head on T8.
@@ -597,6 +637,9 @@ def train_t8(
     ``arm="B0"`` is the image-only baseline; ``arm="R"`` adds the zero-initialised
     AEF injectors at the deep levels. Validation mean IoU picks ``best.pt``;
     ``last.pt`` is written every epoch. The test split is not read here.
+    ``chip_size`` is the protocol's chip edge (224 historical, 512 for the
+    resolution probe); for the R arm the AEF root must be the matching re-chip
+    tree, which :class:`T8AefChips` verifies at construction.
     """
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required for T8 training")
@@ -627,6 +670,7 @@ def train_t8(
         aef_root=aef_root if use_aef else None,
         aef_mode=aef_mode,
         aef_year=aef_year if use_aef else None,
+        chip=chip_size,
     )
     val_ds = chips_for(
         manifest,
@@ -636,6 +680,7 @@ def train_t8(
         aef_root=aef_root if use_aef else None,
         aef_mode=aef_mode,
         aef_year=aef_year if use_aef else None,
+        chip=chip_size,
     )
     val_ds.set_chips(val_ds.draw(VALIDATION_CHIPS_PER_SCENE, VALIDATION_DRAW_SEED))
     # Statistics from one fixed draw of training chips, in release band order.
@@ -792,6 +837,9 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         if not aef_root.is_dir():
             raise FileNotFoundError(f"T8 AEF extraction root not found: {aef_root}")
         aef_year = protocol.aef_year or 2017
+    # The chip size comes from the protocol (single source); the ARM spec never
+    # carries it, so the two cannot drift.
+    chip_size = protocol.chip_size or 224
     started = time.time()
     summary = train_t8(
         Path(request.manifest_path),
@@ -814,6 +862,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         aef_mode=aef_mode,
         aef_year=aef_year,
         inject=inject,
+        chip_size=chip_size,
         on_epoch=lambda epoch, miou: writer.add_curve("mean_iou", "validation", epoch, miou),
     )
     best_path = writer.run_dir / "t8" / "best.pt"
@@ -837,6 +886,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
             "arm": arm,
             "aef_mode": aef_mode if arm == "R" else "none",
             "inject_mode": inject if arm == "R" else "none",
+            "chip_size": str(protocol.chip_size or 224),
             "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
             "aef_root": str(aef_root) if aef_root is not None else "",
             "aef_fingerprint": summary["aef_extraction_fingerprint"],
@@ -919,6 +969,15 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             f"{train_run} trained inject_mode {tags.get('inject_mode', 'mlp')!r}, "
             f"protocol asks for {inject!r}"
         )
+    # The test grid must be scored at the chip edge the training run used. Old runs
+    # predate the tag and were all 224, which matches every protocol without
+    # chip_size, so the default keeps them re-evaluable.
+    chip_size = protocol.chip_size or 224
+    if int(tags.get("chip_size", "224")) != chip_size:
+        raise RuntimeError(
+            f"{train_run} was trained at chip {tags.get('chip_size', '224')}, "
+            f"protocol declares {chip_size}"
+        )
     encoder = mit_huge(in_chans=4)
     encoder.load_state_dict(state["encoder"], strict=True)
     model = ArmModel(arm, CHANNELS, NUM_CLASSES, inject_mode=inject)
@@ -972,6 +1031,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         aef_root=aef_root,
         aef_mode=aef_mode,
         aef_year=aef_year,
+        chip=chip_size,
     )
     # The whole test split, every scene covered by its full chip grid, each chip scored once.
     test_ds.set_chips(test_ds.full_grid())
@@ -1010,6 +1070,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             "arm": arm,
             "aef_mode": aef_mode if arm == "R" else "none",
             "inject_mode": inject if arm == "R" else "none",
+            "chip_size": str(chip_size),
             "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
             "aef_root": str(aef_root) if aef_root is not None else "",
             "aef_fingerprint": aef_fingerprint,

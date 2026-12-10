@@ -180,6 +180,8 @@ def test_locked_evaluate_covers_the_t8_aef_arms():
         "lim_t8_finetune_r",
         "lim_t8_finetune_film",
         "lim_t8_finetune_zero",
+        "lim_t8_finetune_cos_512",
+        "lim_t8_finetune_r_512",
     ):
         assert supports_locked_evaluate("T8", protocol_id), protocol_id
     assert not supports_locked_evaluate("T8", "lim_t8_sweep_bb1e5_e20")
@@ -263,3 +265,57 @@ def test_training_shuffle_is_independent_of_module_init():
     assert order(torch.Generator().manual_seed(epoch_seed(17, 0))) == order(
         torch.Generator().manual_seed(epoch_seed(17, 0))
     )
+
+
+def test_t8_aef_chips_validate_the_chip_grid_against_the_extraction(tmp_path):
+    """A 512 protocol behind a 224 extraction tree must fail at construction,
+    not as a per-chip KeyError inside the first epoch."""
+    import json
+
+    rasterio = pytest.importorskip("rasterio")
+    import numpy as np
+    from lim_worker.t8 import AEF_DIM, T8AefChips
+
+    directory = tmp_path / "SCENE_A"
+    directory.mkdir()
+    for name, count, dtype, fill in (
+        ("image.tif", 4, "uint8", 0),
+        ("label.tif", 1, "uint8", 1),
+    ):
+        with rasterio.open(
+            directory / name, "w", driver="GTiff", width=1024, height=1024,
+            count=count, dtype=dtype,
+        ) as dst:  # fmt: skip
+            dst.write(np.full((count, 1024, 1024), fill, dtype=dtype))
+    with rasterio.open(
+        directory / "aef10.tif", "w", driver="GTiff", width=10, height=10,
+        count=AEF_DIM, dtype="int8",
+    ) as dst:  # fmt: skip
+        dst.write(np.zeros((AEF_DIM, 10, 10), dtype=np.int8))
+    (directory / "summary.json").write_text(json.dumps({"aef_year": 2017}), encoding="utf-8")
+    row = {
+        "sample_id": "SCENE_A",
+        "image_paths": ["SCENE_A/image.tif"],
+        "label_path": "SCENE_A/label.tif",
+        "group_id": "g-a",
+    }
+
+    def save_origins(pairs):
+        np.savez(
+            directory / "chips.npz",
+            origins=np.array(pairs, dtype=np.int32),
+            windows_raw=np.zeros((len(pairs), 4), dtype=np.int32),
+        )
+
+    # a matching 512 re-chip tree covers every corner of the 512 grid
+    save_origins([(0, 0), (512, 0), (0, 512), (512, 512)])
+    dataset = T8AefChips(
+        tmp_path, [row], sizes=[(1024, 1024)], aef_root=tmp_path, mode="real", chip=512
+    )
+    dataset.set_chips(dataset.full_grid())
+    assert len(dataset) == 4
+
+    # a 224 tree misses most 512-grid origins: refuse before training starts
+    save_origins([(c * 224, r * 224) for r in range(4) for c in range(4)])
+    with pytest.raises(ValueError, match="not a 512-chip re-chip"):
+        T8AefChips(tmp_path, [row], sizes=[(1024, 1024)], aef_root=tmp_path, mode="real", chip=512)

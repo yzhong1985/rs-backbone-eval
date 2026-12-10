@@ -1,0 +1,22 @@
+protocol_id: lim_t8_finetune_r_512
+# LIM MiT-Huge full fine-tune on T8 at a 512 px chip edge, with real AEF 2017
+# injected through the same zero-initialised MLP injector as lim_t8_finetune_r.
+# Rates, warm-up/cosine schedule and 50-epoch budget are identical to
+# lim_t8_finetune_cos_512, so the within-512 pair differs only in the AEF input.
+# The R arm reads a 512 re-chip extraction tree (scripts/t8_aef_rechip.py);
+# point RS_EVAL_T8_AEF_ROOT at it. Diagnostic panel, same non-comparability
+# rules as lim_t8_finetune_cos_512.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+chip_size: 512
+aef_year: 2017
+seeds: [17, 42, 73]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 50
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T8]

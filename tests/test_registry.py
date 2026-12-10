@@ -73,6 +73,8 @@ def test_registry_contains_expected_matrix() -> None:
         "lim_t8_finetune_r",
         "lim_t8_finetune_film",
         "lim_t8_finetune_zero",
+        "lim_t8_finetune_cos_512",
+        "lim_t8_finetune_r_512",
         "lim_t8_frozen",
         "lim_t8_frozen_e100",
         "lim_t8_r",
@@ -302,3 +304,29 @@ def test_every_aef_protocol_is_mapped_to_a_head() -> None:
             mapping = ast.literal_eval(node.value)
     assert mapping is not None, "PROTOCOL_HEADS assignment not found"
     assert aef == set(mapping), f"unmapped protocols: {sorted(aef - set(mapping))}"
+
+
+def test_chip_size_is_constrained_to_the_declared_grids() -> None:
+    """chip_size must be a declared grid edge (224 historical, 512 probe); any
+    other value is a registry typo, not an experimental condition."""
+    import pytest
+    from pydantic import ValidationError
+
+    from rs_backbone_eval.registry import ProtocolSpec
+
+    def spec(**overrides):
+        base = {
+            "protocol_id": "probe",
+            "regime": "full_finetune",
+            "train_backbone": True,
+            "train_head": True,
+            "train_input_adapter": False,
+            "seeds": [17],
+        }
+        return ProtocolSpec(**{**base, **overrides})
+
+    assert spec().chip_size is None
+    assert spec(chip_size=224).chip_size == 224
+    assert spec(chip_size=512).chip_size == 512
+    with pytest.raises(ValidationError):
+        spec(chip_size=333)
