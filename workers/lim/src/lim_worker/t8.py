@@ -1220,10 +1220,17 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     # predate the tag and were all 224, which matches every protocol without
     # chip_size, so the default keeps them re-evaluable.
     chip_size = protocol.chip_size or 224
+    scheme = protocol.label_scheme or "fbp24"
+    num_classes, label_lut = LABEL_SCHEMES[scheme]
     if int(tags.get("chip_size", "224")) != chip_size:
         raise RuntimeError(
             f"{train_run} was trained at chip {tags.get('chip_size', '224')}, "
             f"protocol declares {chip_size}"
+        )
+    if (tags.get("label_scheme") or "fbp24") != scheme:
+        raise RuntimeError(
+            f"{train_run} trained label_scheme {tags.get('label_scheme', 'fbp24')!r}, "
+            f"protocol declares {scheme!r}"
         )
     if not _filter_tag_matches(tags, protocol.train_label_filter):
         raise RuntimeError(
@@ -1233,7 +1240,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         )
     encoder = mit_huge(in_chans=4)
     encoder.load_state_dict(state["encoder"], strict=True)
-    model = ArmModel(arm, CHANNELS, NUM_CLASSES, inject_mode=inject)
+    model = ArmModel(arm, CHANNELS, num_classes, inject_mode=inject)
     model.head.load_state_dict(state["head"], strict=True)
     if arm == "R":
         if state.get("injectors") is None:
@@ -1287,6 +1294,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         aef_year=aef_year,
         chip=chip_size,
         stride=test_stride if test_stride < chip_size else None,
+        label_lut=label_lut,
     )
     # The whole test split, every scene covered by its full chip grid, each chip scored once.
     test_ds.set_chips(test_ds.full_grid())
@@ -1298,7 +1306,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         num_workers=_int_env("LIM_WORKER_NUM_WORKERS", 6),
     )
     started = time.time()
-    miou = _evaluate(encoder, model, loader, mean, std, use_aef=arm == "R")
+    miou = _evaluate(encoder, model, loader, mean, std, use_aef=arm == "R", num_classes=num_classes)
     if requires_aef_fingerprint(arm, aef_mode):
         after = aef_extraction_fingerprint(
             Path(request.manifest_path), aef_root, aef_year, splits=("train", "validation")
@@ -1330,6 +1338,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             "aef_mode": aef_mode if arm == "R" else "none",
             "inject_mode": inject if arm == "R" else "none",
             "chip_size": str(chip_size),
+            "label_scheme": scheme,
             "test_stride": str(test_stride),
             "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
             "aef_root": str(aef_root) if aef_root is not None else "",
