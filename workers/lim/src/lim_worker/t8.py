@@ -94,6 +94,11 @@ T8_ARM_SPECS = {
     # real AEF 2017; both use the same label look-up.
     "lim_t8_gid5_ftb0": {"arm": "B0", "aef": "real"},
     "lim_t8_gid5_ftr": {"arm": "R", "aef": "real", "inject": "mlp"},
+    # GID-5 conditioning screen (2026-12-11): same five-class retrain, only
+    # the AEF conditioning module changes.
+    "lim_t8_gid5_adaln": {"arm": "R", "aef": "real", "inject": "adaln"},
+    "lim_t8_gid5_film": {"arm": "R", "aef": "real", "inject": "film"},
+    "lim_t8_gid5_gate": {"arm": "R", "aef": "real", "inject": "gate"},
     # Resolution probe (RTX 5090): the same recipes as lim_t8_finetune_cos / _r at
     # chip_size 512. The chip size itself is the protocol field (single source);
     # these entries only carry the arm identity. The R arm reads a 512 re-chip

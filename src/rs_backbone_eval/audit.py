@@ -155,6 +155,9 @@ def required_fixes(task: str, model: str, regime: str, protocol: str | None = No
         "lim_t8_finetune_gate",
         "lim_t8_finetune_r_512",
         "lim_t8_gid5_ftr",
+        "lim_t8_gid5_adaln",
+        "lim_t8_gid5_film",
+        "lim_t8_gid5_gate",
     }:
         # 27971b3 replaced the bbox resize with oriented corner sampling, so every
         # real/shuffled AEF run before it injected the bounding-box content (the

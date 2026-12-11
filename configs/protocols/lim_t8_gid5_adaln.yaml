@@ -1,0 +1,19 @@
+protocol_id: lim_t8_gid5_adaln
+# GID-5 label-space AEF mechanism screen: the same five-class retrain as
+# lim_t8_gid5_ftb0/_ftr, but the AEF 2017 input is conditioned through adaln.
+# Same rates, schedule, 50-epoch budget and seed as the MLP arm, so the only
+# difference is the conditioning module. Panel: diagnostic.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+label_scheme: gid5
+aef_year: 2017
+seeds: [17]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 50
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T8]
