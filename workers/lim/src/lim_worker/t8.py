@@ -32,6 +32,7 @@ from torch.utils.data import DataLoader
 from rs_backbone_eval.data.manifest import manifest_sha256
 from rs_backbone_eval.evaluation import to_metric_records
 from rs_backbone_eval.evaluation.confusion import ConfusionMatrix
+from rs_backbone_eval.evaluation.label_groups import GID5_LABEL_LUT
 from rs_backbone_eval.gf2_chips import (
     AEF_CHIP_CACHE,
     AEF_CHIP_CACHE_SIDECAR,
@@ -60,37 +61,8 @@ from .t13 import CHANNELS, expand_patch_embed
 NUM_CLASSES = 25  # 0 (unused, ignored) and 1..24 land-cover classes
 # GID-5 label space: the five GID parent classes. Snow (16) and bareland (17)
 # were unlabelled in GID-5/GID-15 and only annotated by FBP, so they become
-# ignore, like class 0. Index 0 stays ignore.
-GID5_LABEL_LUT = np.array(
-    [
-        0,  # 0 unlabeled / ignore
-        1,  # 1 industrial -> built-up
-        2,  # 2 paddy -> farmland
-        2,  # 3 irrigated -> farmland
-        2,  # 4 dry cropland -> farmland
-        2,  # 5 garden -> farmland
-        3,  # 6 arbor forest -> forest
-        3,  # 7 shrub forest -> forest
-        4,  # 8 park -> meadow
-        4,  # 9 natural meadow -> meadow
-        4,  # 10 artificial meadow -> meadow
-        5,  # 11 river -> water
-        1,  # 12 urban residential -> built-up
-        5,  # 13 lake -> water
-        5,  # 14 pond -> water
-        5,  # 15 fish pond -> water
-        0,  # 16 snow -> ignore (not in GID-5/GID-15)
-        0,  # 17 bareland -> ignore (not in GID-5/GID-15)
-        1,  # 18 rural residential -> built-up
-        1,  # 19 stadium -> built-up
-        1,  # 20 square -> built-up
-        1,  # 21 road -> built-up
-        1,  # 22 overpass -> built-up
-        1,  # 23 railway station -> built-up
-        1,  # 24 airport -> built-up
-    ],
-    dtype=np.int64,
-)
+# ignore, like class 0. The LUT lives in rs_backbone_eval.evaluation.label_groups
+# so training, evaluation and the diagnostics share one table.
 # scheme -> (output classes including the ignore channel, label look-up table)
 LABEL_SCHEMES = {"fbp24": (NUM_CLASSES, None), "gid5": (6, GID5_LABEL_LUT)}
 # Protocols that train T8: the formal recipes, the learning-rate screen points,

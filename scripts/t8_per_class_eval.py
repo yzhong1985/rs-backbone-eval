@@ -9,9 +9,10 @@ It also merges the 24 release classes into the five GID parent classes
 (built-up / farmland / forest / meadow / water).  Snow and bareland were
 unlabelled in GID-5/GID-15 and only added by FBP, so they map to ignore here.
 Merging both the ground truth and the prediction is exact: the grouped
-confusion matrix is a block sum of the 25x25 matrix (dropping the ignore
-rows/columns), so this is the 5-class score of the *same* 24-class model --
-no retraining involved.
+confusion matrix is a block sum of the 25x25 matrix. Ignore *truth* rows are
+dropped; predictions mapped to the ignore bucket (snow/bareland) stay in
+column 0 so they still count as false negatives. This is the 5-class score of
+the *same* 24-class model -- no retraining involved.
 
 Usage (from a deployment directory so ``configs/`` is found):
 
@@ -46,12 +47,19 @@ from lim_worker.arms import ArmModel, decode_aef  # noqa: E402
 from lim_worker.mit import mit_huge  # noqa: E402
 from lim_worker.t8 import (  # noqa: E402
     CHANNELS,
-    GID5_LABEL_LUT,
+    IGNORE_INDEX,
     T8_ARM_SPECS,
     chips_for,
     forward,
     mean_iou,
     normalise,
+)
+
+from rs_backbone_eval.data.manifest import manifest_sha256  # noqa: E402
+from rs_backbone_eval.evaluation.label_groups import (  # noqa: E402
+    GID5_CLASSES,
+    GID5_LABEL_LUT,
+    merge_confusion,
 )
 
 FBP_CLASSES = {
@@ -80,13 +88,6 @@ FBP_CLASSES = {
     23: "railway station",
     24: "airport",
 }
-GID5_CLASSES = {
-    1: "built-up",
-    2: "farmland",
-    3: "forest",
-    4: "meadow",
-    5: "water",
-}
 
 
 def load_yaml(path: Path) -> dict:
@@ -99,21 +100,6 @@ def sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def merge_matrix(matrix: np.ndarray, lut: np.ndarray, groups: int) -> np.ndarray:
-    """Block-sum a [K,K] class matrix into ``groups`` classes (rows true, cols pred)."""
-    out = np.zeros((groups, groups), dtype=np.int64)
-    for truth in range(matrix.shape[0]):
-        gt = int(lut[truth]) if truth < len(lut) else 0
-        if gt == 0:
-            continue
-        for pred in range(matrix.shape[1]):
-            pp = int(lut[pred]) if pred < len(lut) else 0
-            if pp == 0:
-                continue
-            out[gt, pp] += int(matrix[truth, pred])
-    return out
 
 
 def class_scores(matrix: np.ndarray, names: dict[int, str]) -> dict:
@@ -131,9 +117,9 @@ def class_scores(matrix: np.ndarray, names: dict[int, str]) -> dict:
             "support": int(rows[index]),
         }
         support[str(index)] = int(rows[index])
-    # The worker's mean uses every class seen in truth *or* prediction.
-    seen = [i for i in range(1, matrix.shape[0]) if rows[i] or cols[i]]
-    miou = float(np.mean([diag[i] / (rows[i] + cols[i] - diag[i]) for i in seen])) if seen else 0.0
+    # Match the worker's mean_iou exactly: every class seen in truth *or*
+    # prediction counts, including a predicted class 0.
+    miou = float(mean_iou(torch.from_numpy(np.asarray(matrix, dtype=np.int64))))
     return {"miou": round(miou, 6), "per_class": per_class, "support": support}
 
 
@@ -180,6 +166,16 @@ def main() -> int:
         ).resolve()
         aef_year = protocol.get("aef_year") or 2017
 
+    manifest_path = args.manifest.expanduser()
+    if not manifest_path.is_file():
+        raise FileNotFoundError(manifest_path)
+    manifest_digest = manifest_sha256(manifest_path)
+    recorded_manifest = (record.get("dataset") or {}).get("manifest_sha256")
+    if manifest_digest != recorded_manifest:
+        raise RuntimeError(
+            f"manifest {manifest_digest[:12]} != training record {recorded_manifest[:12]}"
+        )
+
     checkpoint = run_dir / "t8" / "best.pt"
     if not checkpoint.is_file():
         raise FileNotFoundError(checkpoint)
@@ -202,7 +198,7 @@ def main() -> int:
     std = torch.tensor(state["std"], device=device).view(1, 4, 1, 1)
 
     dataset = chips_for(
-        args.manifest,
+        manifest_path,
         args.split,
         scene_root,
         aef_root=aef_root,
@@ -210,6 +206,7 @@ def main() -> int:
         aef_year=aef_year,
         chip=chip_size,
         stride=stride,
+        label_lut=GID5_LABEL_LUT if scheme == "gid5" else None,
     )
     dataset.set_chips(dataset.full_grid())
     loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers)
@@ -231,14 +228,14 @@ def main() -> int:
                     x0, y0, x1, y1 = box
                     t = target[sample, y0:y1, x0:x1].ravel()
                     p = pred[sample, y0:y1, x0:x1].ravel()
-                    valid = t != 0
+                    valid = t != IGNORE_INDEX
                     matrix += np.bincount(
                         num_classes * t[valid] + p[valid], minlength=num_classes**2
                     ).reshape(num_classes, num_classes)
             else:
                 t = target.ravel()
                 p = pred.ravel()
-                valid = t != 0
+                valid = t != IGNORE_INDEX
                 matrix += np.bincount(
                     num_classes * t[valid] + p[valid], minlength=num_classes**2
                 ).reshape(num_classes, num_classes)
@@ -255,12 +252,13 @@ def main() -> int:
         "stride": stride,
         "chips_scored": chips_scored,
         "checkpoint_sha256": digest,
+        "manifest_sha256": manifest_digest,
         "miou": mean_iou(torch.from_numpy(matrix)),
         **class_scores(matrix, FBP_CLASSES if num_classes == 25 else GID5_CLASSES),
         "confusion": matrix.tolist(),
     }
     if num_classes == 25:
-        grouped = merge_matrix(matrix, GID5_LABEL_LUT, 6)
+        grouped = merge_confusion(matrix, GID5_LABEL_LUT, 6)
         gid = class_scores(grouped, GID5_CLASSES)
         result["gid5"] = {
             "miou": gid["miou"],

@@ -43,7 +43,12 @@ for extra in (REPO / "src", REPO / "workers/lim/src"):
         sys.path.insert(0, str(extra))
 
 from lim_worker.arms import decode_aef  # noqa: E402
-from lim_worker.t8 import GID5_LABEL_LUT, chips_for  # noqa: E402
+from lim_worker.t8 import IGNORE_INDEX, chips_for  # noqa: E402
+
+from rs_backbone_eval.evaluation.label_groups import (  # noqa: E402
+    GID5_LABEL_LUT,
+    merge_confusion,
+)
 
 NUM_CLASSES = 25
 TRAIN_CHIPS_PER_SCENE = 32
@@ -76,7 +81,7 @@ def confusion_from_logits(
 ) -> np.ndarray:
     pred = logits.argmax(dim=1).cpu().numpy()
     truth = target.numpy()
-    valid = truth != 0
+    valid = truth != IGNORE_INDEX
     return np.bincount(num_classes * truth[valid] + pred[valid], minlength=num_classes**2).reshape(
         num_classes, num_classes
     )
@@ -85,7 +90,8 @@ def confusion_from_logits(
 def score_matrix(matrix: np.ndarray) -> float:
     rows, cols = matrix.sum(axis=1), matrix.sum(axis=0)
     diag = np.diag(matrix)
-    seen = [i for i in range(1, matrix.shape[0]) if rows[i] or cols[i]]
+    # Match the worker: a predicted class 0 also enters the macro mean.
+    seen = [i for i in range(matrix.shape[0]) if rows[i] or cols[i]]
     return float(np.mean([diag[i] / (rows[i] + cols[i] - diag[i]) for i in seen])) if seen else 0.0
 
 
@@ -98,20 +104,6 @@ def per_class(matrix: np.ndarray) -> dict:
             "iou": round(float(diag[index] / union), 6) if union else None,
             "support": int(rows[index]),
         }
-    return out
-
-
-def merge_gid5(matrix: np.ndarray) -> np.ndarray:
-    out = np.zeros((6, 6), dtype=np.int64)
-    for truth in range(matrix.shape[0]):
-        gt = int(GID5_LABEL_LUT[truth])
-        if gt == 0:
-            continue
-        for pred in range(matrix.shape[1]):
-            pp = int(GID5_LABEL_LUT[pred])
-            if pp == 0:
-                continue
-            out[gt, pp] += int(matrix[truth, pred])
     return out
 
 
@@ -151,7 +143,9 @@ def main() -> int:
     codes, labels = [], []
     for batch in DataLoader(train, batch_size=32, num_workers=args.num_workers):
         codes.append(batch["aef"].numpy().astype(np.int8))
-        labels.append(batch["label"].numpy().astype(np.uint8))
+        # int16 keeps the -1 ignore sentinel; uint8 turned it into 255 and
+        # cross-entropy then rejected the label (review P1).
+        labels.append(batch["label"].numpy().astype(np.int16))
     codes = torch.from_numpy(np.concatenate(codes)).to(args.device)
     labels = torch.from_numpy(np.concatenate(labels).astype(np.int64)).to(args.device)
     print(f"train chips {codes.shape[0]}")
@@ -171,7 +165,7 @@ def main() -> int:
         for start in range(0, len(codes) - args.batch_size + 1, args.batch_size):
             index = order[start : start + args.batch_size]
             logits = model(codes[index], (224, 224))
-            loss = F.cross_entropy(logits, labels[index], ignore_index=0)
+            loss = F.cross_entropy(logits, labels[index], ignore_index=IGNORE_INDEX)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
@@ -202,7 +196,7 @@ def main() -> int:
             matrix += confusion_from_logits(
                 model(batch["aef"].to(args.device), (224, 224)), batch["label"], NUM_CLASSES
             )
-    grouped = merge_gid5(matrix)
+    grouped = merge_confusion(matrix, GID5_LABEL_LUT, 6)
     result = {
         "manifest": str(args.manifest),
         "epochs": args.epochs,

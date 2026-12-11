@@ -525,7 +525,28 @@ def test_gid5_label_lut_merges_to_five_classes_and_ignores_fbp_only_classes():
 
 def test_confusion_respects_the_declared_class_count():
     pred = torch.tensor([[1, 2], [5, 2]])
-    target = torch.tensor([[1, 2], [0, 5]])
+    target = torch.tensor([[1, 2], [-1, 5]])
     matrix = confusion(pred, target, num_classes=6)
     assert matrix.shape == (6, 6)
     assert int(matrix.sum()) == 3
+
+
+def test_merge_confusion_keeps_ignore_bucket_predictions_as_false_negatives():
+    """Review P1: a valid industrial pixel predicted as snow must stay a false
+    negative (IoU 0.40), not be dropped (which gave IoU 1.00). Ignore *truth*
+    rows are dropped."""
+    import numpy as np
+
+    from rs_backbone_eval.evaluation.label_groups import GID5_LABEL_LUT, merge_confusion
+
+    matrix = np.zeros((25, 25), dtype=np.int64)
+    matrix[1, 1] = 40  # industrial -> built-up (correct)
+    matrix[1, 16] = 60  # industrial -> snow (false negative)
+    matrix[16, 1] = 10  # snow truth -> ignored
+    grouped = merge_confusion(matrix, GID5_LABEL_LUT, 6)
+    assert grouped.sum() == 100  # the snow-truth row is dropped, the rest kept
+    assert grouped[1, 1] == 40
+    assert grouped[1, 0] == 60  # predicted-ignore bucket
+    rows, cols = grouped.sum(axis=1), grouped.sum(axis=0)
+    diag = np.diag(grouped)
+    assert abs(diag[1] / (rows[1] + cols[1] - diag[1]) - 0.4) < 1e-9

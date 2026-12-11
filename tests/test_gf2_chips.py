@@ -40,3 +40,24 @@ def test_draw_is_reproducible_and_changes_with_the_epoch() -> None:
 def test_draw_takes_all_chips_of_a_small_scene() -> None:
     dataset = chips([(CHIP * 2, CHIP)])
     assert len(dataset.draw(32, 0)) == 2
+
+
+def test_label_lut_is_applied_before_the_ignore_mapping():
+    """Review P1: IGNORE_INDEX is -1, so mapping 0 -> -1 before the LUT made
+    label[-1] read the last LUT entry and turned unlabeled pixels into
+    built-up. The LUT must run on the raw 0..24 codes first."""
+    import numpy as np
+
+    from rs_backbone_eval.evaluation.label_groups import GID5_LABEL_LUT
+    from rs_backbone_eval.gf2_chips import IGNORE_INDEX, map_label
+
+    codes = np.array([0, 16, 17, 24, 1])
+    assert map_label(codes, GID5_LABEL_LUT).tolist() == [
+        IGNORE_INDEX,
+        IGNORE_INDEX,
+        IGNORE_INDEX,
+        1,
+        1,
+    ]
+    # fbp24 keeps snow/bareland and only maps unlabeled to ignore.
+    assert map_label(codes, None).tolist() == [IGNORE_INDEX, 16, 17, 24, 1]

@@ -31,6 +31,20 @@ VALIDATION_CHIPS_PER_SCENE = 64
 VALIDATION_DRAW_SEED = 20261026
 IGNORE_INDEX = -1
 
+
+def map_label(label: np.ndarray, label_lut: np.ndarray | None = None) -> np.ndarray:
+    """Map raw FBP codes (0..24) to the training label space.
+
+    The LUT must run before the 0 -> IGNORE_INDEX mapping: IGNORE_INDEX is -1,
+    and indexing a LUT with -1 silently reads its last entry (review P1: an
+    unlabeled pixel became built-up). A LUT entry of 0 means "ignore" and is
+    mapped afterwards, so snow/bareland also become IGNORE_INDEX.
+    """
+    if label_lut is not None:
+        label = label_lut[label]
+    return np.where(label <= 0, IGNORE_INDEX, label)
+
+
 # ``chips.npz`` stores each AEF window as a half-open corner window in rasterio
 # order, ``[row0, col0, row1, col1]``. ``rasterio.windows.Window`` takes
 # ``(col_off, row_off, width, height)``, so every reader must convert. Reading the
@@ -237,9 +251,7 @@ class Gf2Chips:
         with rasterio.open(self.root / row["label_path"]) as source:
             label = source.read(1, window=window).astype(np.int64)
         # 0 is "unlabeled" in the release; 1..24 are the land-cover classes.
-        label = np.where(label <= 0, IGNORE_INDEX, label)
-        if self.label_lut is not None:
-            label = self.label_lut[label]
+        label = map_label(label, self.label_lut)
         item = {"image": image, "label": label, "group": self.group_of(chip)}
         if self.stride is not None and self.stride < self.chip:
             width, height = self.sizes[chip.scene]
