@@ -1,0 +1,31 @@
+task_id: T15
+application: General change detection (bing, batch 3, 71 scenes)
+dataset_id: CD-b3-gen
+family: change
+sensor: bing
+# Each sample is a pre-cut 512x512 pair (A = pre, B = post); the pair is
+# registered and the label is a binary 0/1 change mask.
+time_steps: 2
+bands: [RED, GREEN, BLUE]
+# Binary: 0 = no change, 1 = change. The b3 release has no ignore pixels.
+num_outputs: 2
+ignore_index: null
+background_class: 0
+primary_metric:
+  name: change_f1
+  direction: maximize
+official_config_url: internal://cd_dataset/DATA_README.md
+allowed_splits: [train, validation, test]
+required_splits: [train, validation, test]
+notes:
+  updated: 2026-12-11
+  summary: "第 3 批 bing 通用变化：71 景，40/14/17，9,139 个 512 tiles，二值 0/1。"
+  findings:
+    - "b3 原始 12 GB、285 个文件；tiles 在 tiles/gen 里与 b2 混合，本任务按 b3 scene 过滤。"
+    - "b3-only 像素正样本率 train 5.2% / val 4.6% / test 7.6%；tile 级含变化 68.4% / 66.3% / 78.0%。"
+    - "b3 影像 ~1 m、3 波段 RGB；标签 0/1，没有变化类型细分。"
+  caveats:
+    - "tiles 是 512 滑窗、stride 384（25% 重叠）；逐 tile 评估时相邻 tile 相关，正式评测应使用无重叠子集或整景拼接。"
+    - "tile 不含地理参考；需要坐标时回 raw 的 GeoTIFF。"
+    - "官方 split 是 scene 级；相邻但不重叠的 tile 可能跨 split，这是主流程的常规做法。"
+    - "已知坏景 7894 属于 b1，不在 b3。"
