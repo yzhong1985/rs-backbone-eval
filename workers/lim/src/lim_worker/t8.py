@@ -84,6 +84,11 @@ T8_ARM_SPECS = {
     "lim_t8_finetune_r": {"arm": "R", "aef": "real", "inject": "mlp"},
     "lim_t8_finetune_film": {"arm": "R", "aef": "real", "inject": "film"},
     "lim_t8_finetune_zero": {"arm": "R", "aef": "zero", "inject": "mlp"},
+    # FT conditioning screen (2026-12-11): the frozen-tier winners under the
+    # full fine-tune recipe, plus the FiLM structural control (AEF=0).
+    "lim_t8_finetune_adaln": {"arm": "R", "aef": "real", "inject": "adaln"},
+    "lim_t8_finetune_gate": {"arm": "R", "aef": "real", "inject": "gate"},
+    "lim_t8_finetune_film_zero": {"arm": "R", "aef": "zero", "inject": "film"},
     # GID-5 label-space pair (diagnostic): the same full fine-tune with the 24
     # FBP classes merged into the five GID parents. B0 is image-only, R adds
     # real AEF 2017; both use the same label look-up.

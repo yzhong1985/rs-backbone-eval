@@ -1,0 +1,18 @@
+protocol_id: lim_t8_finetune_adaln
+# Full fine-tune with the AEF 2017 input conditioned through adaLN-Zero at the
+# two deep levels. Same rates, schedule and 50-epoch budget as
+# lim_t8_finetune_cos / lim_t8_finetune_r; only the conditioning module differs.
+# Panel: diagnostic; never a headline/D1 cell.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+aef_year: 2017
+seeds: [17]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 50
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T8]
