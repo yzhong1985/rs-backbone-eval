@@ -58,6 +58,41 @@ from .mit import load_encoder, mit_huge
 from .t13 import CHANNELS, expand_patch_embed
 
 NUM_CLASSES = 25  # 0 (unused, ignored) and 1..24 land-cover classes
+# GID-5 label space: the five GID parent classes. Snow (16) and bareland (17)
+# were unlabelled in GID-5/GID-15 and only annotated by FBP, so they become
+# ignore, like class 0. Index 0 stays ignore.
+GID5_LABEL_LUT = np.array(
+    [
+        0,  # 0 unlabeled / ignore
+        1,  # 1 industrial -> built-up
+        2,  # 2 paddy -> farmland
+        2,  # 3 irrigated -> farmland
+        2,  # 4 dry cropland -> farmland
+        2,  # 5 garden -> farmland
+        3,  # 6 arbor forest -> forest
+        3,  # 7 shrub forest -> forest
+        4,  # 8 park -> meadow
+        4,  # 9 natural meadow -> meadow
+        4,  # 10 artificial meadow -> meadow
+        5,  # 11 river -> water
+        1,  # 12 urban residential -> built-up
+        5,  # 13 lake -> water
+        5,  # 14 pond -> water
+        5,  # 15 fish pond -> water
+        0,  # 16 snow -> ignore (not in GID-5/GID-15)
+        0,  # 17 bareland -> ignore (not in GID-5/GID-15)
+        1,  # 18 rural residential -> built-up
+        1,  # 19 stadium -> built-up
+        1,  # 20 square -> built-up
+        1,  # 21 road -> built-up
+        1,  # 22 overpass -> built-up
+        1,  # 23 railway station -> built-up
+        1,  # 24 airport -> built-up
+    ],
+    dtype=np.int64,
+)
+# scheme -> (output classes including the ignore channel, label look-up table)
+LABEL_SCHEMES = {"fbp24": (NUM_CLASSES, None), "gid5": (6, GID5_LABEL_LUT)}
 # Protocols that train T8: the formal recipes, the learning-rate screen points,
 # and the AEF R arms (real / zero / shuffled).
 T8_ARM_SPECS = {
@@ -77,6 +112,11 @@ T8_ARM_SPECS = {
     "lim_t8_finetune_r": {"arm": "R", "aef": "real", "inject": "mlp"},
     "lim_t8_finetune_film": {"arm": "R", "aef": "real", "inject": "film"},
     "lim_t8_finetune_zero": {"arm": "R", "aef": "zero", "inject": "mlp"},
+    # GID-5 label-space pair (diagnostic): the same full fine-tune with the 24
+    # FBP classes merged into the five GID parents. B0 is image-only, R adds
+    # real AEF 2017; both use the same label look-up.
+    "lim_t8_gid5_ftb0": {"arm": "B0", "aef": "real"},
+    "lim_t8_gid5_ftr": {"arm": "R", "aef": "real", "inject": "mlp"},
     # Resolution probe (RTX 5090): the same recipes as lim_t8_finetune_cos / _r at
     # chip_size 512. The chip size itself is the protocol field (single source);
     # these entries only carry the arm identity. The R arm reads a 512 re-chip
@@ -137,10 +177,13 @@ def build_encoder(checkpoint: Path, in_chans: int = 4) -> torch.nn.Module:
 
 
 def build_model(
-    checkpoint: Path, arm: str = "B0", inject: str = "mlp"
+    checkpoint: Path, arm: str = "B0", inject: str = "mlp", num_classes: int = NUM_CLASSES
 ) -> tuple[torch.nn.Module, ArmModel]:
-    """Four-band encoder and a UPerNet head with NUM_CLASSES outputs."""
-    return build_encoder(checkpoint, 4), ArmModel(arm, CHANNELS, NUM_CLASSES, inject_mode=inject)
+    """Four-band encoder and a UPerNet head with ``num_classes`` outputs."""
+    return (
+        build_encoder(checkpoint, 4),
+        ArmModel(arm, CHANNELS, num_classes, inject_mode=inject),
+    )
 
 
 def _sha256_file(path: Path) -> str:
@@ -584,18 +627,23 @@ def chips_for(
     chip: int = 224,
     stride: int | None = None,
     filter_root: Path | None = None,
+    label_lut: np.ndarray | None = None,
 ) -> Gf2Chips:
     """Chip dataset for one split. ``limit`` caps the scene count for smoke runs.
 
     ``stride`` builds the overlapping test grid (None keeps non-overlap).
     ``filter_root`` applies the paper's annotated/class filter to training
-    draws; validation and test pass None.
+    draws; validation and test pass None. ``label_lut`` remaps release label
+    codes to another label space (for example the five GID classes); None keeps
+    the 24-class release labels.
     """
     rows = load_split(manifest, split)
     if limit:
         rows = rows[:limit]
     if aef_root is None:
-        dataset: Gf2Chips = Gf2Chips(scene_root, rows, bands=4, chip=chip, stride=stride)
+        dataset: Gf2Chips = Gf2Chips(
+            scene_root, rows, bands=4, chip=chip, stride=stride, label_lut=label_lut
+        )
     else:
         dataset = T8AefChips(
             scene_root,
@@ -606,6 +654,7 @@ def chips_for(
             aef_year=aef_year,
             chip=chip,
             stride=stride,
+            label_lut=label_lut,
         )
     if filter_root is not None:
         dataset.set_valid_origins(label_chip_filter(filter_root, rows, chip, sizes=dataset.sizes))
@@ -618,12 +667,14 @@ def normalise(image: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> tor
     return ((image - mean) / std)[:, list(RGBN_ORDER)]
 
 
-def confusion(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+def confusion(
+    pred: torch.Tensor, target: torch.Tensor, num_classes: int = NUM_CLASSES
+) -> torch.Tensor:
     """``[C, C]`` counts (rows true, columns predicted), ignored pixels skipped."""
     valid = target != IGNORE_INDEX
-    index = target[valid] * NUM_CLASSES + pred[valid]
-    counts = torch.bincount(index.flatten(), minlength=NUM_CLASSES * NUM_CLASSES)
-    return counts.reshape(NUM_CLASSES, NUM_CLASSES)
+    index = target[valid] * num_classes + pred[valid]
+    counts = torch.bincount(index.flatten(), minlength=num_classes * num_classes)
+    return counts.reshape(num_classes, num_classes)
 
 
 def mean_iou(matrix: torch.Tensor) -> float:
@@ -720,13 +771,15 @@ def _matrix_mean_iou(matrix: torch.Tensor) -> float:
 
 
 @torch.no_grad()
-def _evaluate(encoder, model, loader, mean, std, use_aef=False) -> float:
+def _evaluate(
+    encoder, model, loader, mean, std, use_aef=False, num_classes: int = NUM_CLASSES
+) -> float:
     """Mean IoU on a validation loader. The test split never reaches this function."""
     encoder.eval()
     model.head.eval()
     if model.injectors is not None:
         model.injectors.eval()
-    matrix = torch.zeros(NUM_CLASSES, NUM_CLASSES, dtype=torch.long)
+    matrix = torch.zeros(num_classes, num_classes, dtype=torch.long)
     for batch in loader:
         image = normalise(batch["image"].cuda().float(), mean, std)
         aef = None
@@ -749,9 +802,10 @@ def _evaluate(encoder, model, loader, mean, std, use_aef=False) -> float:
                 matrix += confusion(
                     pred[sample : sample + 1, y0:y1, x0:x1],
                     target[sample : sample + 1, y0:y1, x0:x1],
+                    num_classes,
                 )
         else:
-            matrix += confusion(pred, target)
+            matrix += confusion(pred, target, num_classes)
     return _matrix_mean_iou(matrix)
 
 
@@ -780,6 +834,8 @@ def train_t8(
     inject: str = "mlp",
     chip_size: int = 224,
     chip_filter_root: Path | None = None,
+    num_classes: int = NUM_CLASSES,
+    label_lut: np.ndarray | None = None,
     on_epoch=None,
 ) -> dict:
     """Train the four-band LIM encoder and UPerNet head on T8.
@@ -823,6 +879,7 @@ def train_t8(
         aef_year=aef_year if use_aef else None,
         chip=chip_size,
         filter_root=chip_filter_root,
+        label_lut=label_lut,
     )
     val_ds = chips_for(
         manifest,
@@ -833,6 +890,7 @@ def train_t8(
         aef_mode=aef_mode,
         aef_year=aef_year if use_aef else None,
         chip=chip_size,
+        label_lut=label_lut,
     )
     val_ds.set_chips(val_ds.draw(VALIDATION_CHIPS_PER_SCENE, VALIDATION_DRAW_SEED))
     # Statistics from one fixed draw of training chips, in release band order.
@@ -841,7 +899,7 @@ def train_t8(
     mean = torch.tensor(mean_np, device=device).view(1, 4, 1, 1)
     std = torch.tensor(std_np, device=device).view(1, 4, 1, 1)
 
-    encoder, model = build_model(checkpoint, arm, inject)
+    encoder, model = build_model(checkpoint, arm, inject, num_classes)
     encoder, model = encoder.to(device), model.to(device)
     # A frozen backbone gets no gradients and no optimizer state; only the head
     # (and, for R, the zero-initialised AEF injectors) is trained.
@@ -900,7 +958,9 @@ def train_t8(
             train_backbone,
             use_aef,
         )
-        miou = _evaluate(encoder, model, val_loader, mean, std, use_aef=use_aef)
+        miou = _evaluate(
+            encoder, model, val_loader, mean, std, use_aef=use_aef, num_classes=num_classes
+        )
         total_steps += steps
         if on_epoch is not None:
             on_epoch(epoch, miou)
@@ -992,6 +1052,8 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
     # The chip size comes from the protocol (single source); the ARM spec never
     # carries it, so the two cannot drift.
     chip_size = protocol.chip_size or 224
+    scheme = protocol.label_scheme or "fbp24"
+    num_classes, label_lut = LABEL_SCHEMES[scheme]
     # The paper's training-tile filter reads the re-chip tree's label statistics;
     # the B0 arm needs the tree too even though it never reads AEF pixels.
     chip_filter_root = None
@@ -1025,6 +1087,8 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         inject=inject,
         chip_size=chip_size,
         chip_filter_root=chip_filter_root,
+        num_classes=num_classes,
+        label_lut=label_lut,
         on_epoch=lambda epoch, miou: writer.add_curve("mean_iou", "validation", epoch, miou),
     )
     best_path = writer.run_dir / "t8" / "best.pt"
@@ -1049,6 +1113,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
             "aef_mode": aef_mode if arm == "R" else "none",
             "inject_mode": inject if arm == "R" else "none",
             "chip_size": str(protocol.chip_size or 224),
+            "label_scheme": scheme,
             "train_label_filter": "yes" if protocol.train_label_filter else "no",
             "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
             "aef_root": str(aef_root) if aef_root is not None else "",

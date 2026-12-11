@@ -149,6 +149,7 @@ class Gf2Chips:
         stride: int | None = None,
         sizes: list[tuple[int, int]] | None = None,
         bands: int = 4,
+        label_lut: np.ndarray | None = None,
     ) -> None:
         self.root = Path(root)
         self.rows = rows
@@ -159,6 +160,10 @@ class Gf2Chips:
         # non-overlapping grid, whatever this is set to.
         self.stride = stride
         self.bands = bands
+        # Optional release-label -> target-label look-up (for example the five
+        # GID parent classes). It is applied after the 0 -> ignore mapping, so
+        # a LUT entry of 0 also means ignore.
+        self.label_lut = None if label_lut is None else np.asarray(label_lut, dtype=np.int64)
         self.sizes = sizes if sizes is not None else [self._size(row) for row in rows]
         self.chips: list[Chip] = []
         # Optional per-scene set of (col, row) origins allowed in ``draw``.
@@ -233,6 +238,8 @@ class Gf2Chips:
             label = source.read(1, window=window).astype(np.int64)
         # 0 is "unlabeled" in the release; 1..24 are the land-cover classes.
         label = np.where(label <= 0, IGNORE_INDEX, label)
+        if self.label_lut is not None:
+            label = self.label_lut[label]
         item = {"image": image, "label": label, "group": self.group_of(chip)}
         if self.stride is not None and self.stride < self.chip:
             width, height = self.sizes[chip.scene]

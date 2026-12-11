@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Per-class IoU on the locked T8 test/validation split for one trained run.
+
+The worker's official evaluate step stores only ``mean_iou``.  This diagnostic
+re-scores the same checkpoint on the same chip grid and keeps the full
+confusion matrix, so we can see *which* classes the AEF arms gain or lose on.
+
+It also merges the 24 release classes into the five GID parent classes
+(built-up / farmland / forest / meadow / water).  Snow and bareland were
+unlabelled in GID-5/GID-15 and only added by FBP, so they map to ignore here.
+Merging both the ground truth and the prediction is exact: the grouped
+confusion matrix is a block sum of the 25x25 matrix (dropping the ignore
+rows/columns), so this is the 5-class score of the *same* 24-class model --
+no retraining involved.
+
+Usage (from a deployment directory so ``configs/`` is found):
+
+    PYTHONPATH=src:workers/lim/src workers/lim/.venv/bin/python \
+        scripts/t8_per_class_eval.py \
+        --run-id lim_mit_huge-T8-lim_t8_r-17-v8 \
+        --runs-root /geodata/rs-eval/runs \
+        --manifest /geodata/rs-eval/data/manifests/T8/<sha>.jsonl \
+        --out /tmp/t8_per_class_r17.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+import yaml
+from torch.utils.data import DataLoader
+
+REPO = Path(__file__).resolve().parents[1]
+for extra in (REPO / "src", REPO / "workers/lim/src"):
+    if str(extra) not in sys.path:
+        sys.path.insert(0, str(extra))
+
+from lim_worker.arms import ArmModel, decode_aef  # noqa: E402
+from lim_worker.mit import mit_huge  # noqa: E402
+from lim_worker.t8 import (  # noqa: E402
+    CHANNELS,
+    GID5_LABEL_LUT,
+    T8_ARM_SPECS,
+    chips_for,
+    forward,
+    mean_iou,
+    normalise,
+)
+
+FBP_CLASSES = {
+    1: "industrial",
+    2: "paddy",
+    3: "irrigated",
+    4: "dry cropland",
+    5: "garden",
+    6: "arbor forest",
+    7: "shrub forest",
+    8: "park",
+    9: "natural meadow",
+    10: "artificial meadow",
+    11: "river",
+    12: "urban residential",
+    13: "lake",
+    14: "pond",
+    15: "fish pond",
+    16: "snow",
+    17: "bareland",
+    18: "rural residential",
+    19: "stadium",
+    20: "square",
+    21: "road",
+    22: "overpass",
+    23: "railway station",
+    24: "airport",
+}
+GID5_CLASSES = {
+    1: "built-up",
+    2: "farmland",
+    3: "forest",
+    4: "meadow",
+    5: "water",
+}
+
+
+def load_yaml(path: Path) -> dict:
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def merge_matrix(matrix: np.ndarray, lut: np.ndarray, groups: int) -> np.ndarray:
+    """Block-sum a [K,K] class matrix into ``groups`` classes (rows true, cols pred)."""
+    out = np.zeros((groups, groups), dtype=np.int64)
+    for truth in range(matrix.shape[0]):
+        gt = int(lut[truth]) if truth < len(lut) else 0
+        if gt == 0:
+            continue
+        for pred in range(matrix.shape[1]):
+            pp = int(lut[pred]) if pred < len(lut) else 0
+            if pp == 0:
+                continue
+            out[gt, pp] += int(matrix[truth, pred])
+    return out
+
+
+def class_scores(matrix: np.ndarray, names: dict[int, str]) -> dict:
+    """IoU/support per present class and the macro mean used by the worker."""
+    rows = matrix.sum(axis=1)
+    cols = matrix.sum(axis=0)
+    diag = np.diag(matrix)
+    per_class = {}
+    support = {}
+    for index in range(1, matrix.shape[0]):
+        union = int(rows[index] + cols[index] - diag[index])
+        per_class[str(index)] = {
+            "name": names.get(index, f"class_{index}"),
+            "iou": round(float(diag[index] / union), 6) if union else None,
+            "support": int(rows[index]),
+        }
+        support[str(index)] = int(rows[index])
+    # The worker's mean uses every class seen in truth *or* prediction.
+    seen = [i for i in range(1, matrix.shape[0]) if rows[i] or cols[i]]
+    miou = float(np.mean([diag[i] / (rows[i] + cols[i] - diag[i]) for i in seen])) if seen else 0.0
+    return {"miou": round(miou, 6), "per_class": per_class, "support": support}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument(
+        "--runs-root",
+        type=Path,
+        default=Path(os.environ.get("RS_EVAL_RUNS_ROOT", "/geodata/rs-eval/runs")),
+    )
+    parser.add_argument(
+        "--manifest", type=Path, default=Path(os.environ.get("RS_EVAL_MANIFEST", ""))
+    )
+    parser.add_argument("--split", default="test", choices=["test", "validation"])
+    parser.add_argument("--repo", type=Path, default=Path.cwd())
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--num-workers", type=int, default=6)
+    parser.add_argument("--device", default="cuda")
+    args = parser.parse_args()
+
+    run_dir = args.runs_root / args.run_id
+    record = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    tags = record.get("tags") or {}
+    protocol_id = record["protocol_id"]
+    protocol = load_yaml(args.repo / "configs/protocols" / f"{protocol_id}.yaml")
+    spec = T8_ARM_SPECS.get(protocol_id, {"arm": "B0", "aef": "real"})
+    arm = spec["arm"]
+    aef_mode = spec.get("aef", "real")
+    inject = spec.get("inject", "mlp")
+    scheme = protocol.get("label_scheme") or "fbp24"
+    num_classes = 25 if scheme == "fbp24" else 6
+
+    chip_size = int(protocol.get("chip_size") or tags.get("chip_size") or 224)
+    test_stride = int(protocol.get("test_stride") or chip_size)
+    stride = test_stride if test_stride < chip_size else None
+    scene_root = Path(os.environ.get("RS_EVAL_FBP_ROOT", "/geodata/Five-Billion-Pixels")).resolve()
+    aef_root = None
+    aef_year = None
+    if arm == "R":
+        aef_root = Path(
+            tags.get("aef_root") or "/home/yzhong/rs-eval-cache/t8-aef2017-v2/extract"
+        ).resolve()
+        aef_year = protocol.get("aef_year") or 2017
+
+    checkpoint = run_dir / "t8" / "best.pt"
+    if not checkpoint.is_file():
+        raise FileNotFoundError(checkpoint)
+    digest = sha256(checkpoint)
+    if digest != record.get("model_checkpoint_sha256"):
+        raise RuntimeError(
+            f"best.pt hash {digest[:12]} != recorded {record['model_checkpoint_sha256'][:12]}"
+        )
+
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    encoder = mit_huge(in_chans=4)
+    encoder.load_state_dict(state["encoder"], strict=True)
+    model = ArmModel(arm, CHANNELS, num_classes, inject_mode=inject)
+    model.head.load_state_dict(state["head"], strict=True)
+    if arm == "R":
+        model.injectors.load_state_dict(state["injectors"], strict=True)
+    device = args.device
+    encoder, model = encoder.to(device).eval(), model.to(device).eval()
+    mean = torch.tensor(state["mean"], device=device).view(1, 4, 1, 1)
+    std = torch.tensor(state["std"], device=device).view(1, 4, 1, 1)
+
+    dataset = chips_for(
+        args.manifest,
+        args.split,
+        scene_root,
+        aef_root=aef_root,
+        aef_mode=aef_mode,
+        aef_year=aef_year,
+        chip=chip_size,
+        stride=stride,
+    )
+    dataset.set_chips(dataset.full_grid())
+    loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers)
+    matrix = np.zeros((num_classes, num_classes), dtype=np.int64)
+    chips_scored = 0
+    with torch.no_grad():
+        for batch in loader:
+            image = normalise(batch["image"].to(device).float(), mean, std)
+            aef = None
+            if arm == "R":
+                aef, _ = decode_aef(batch["aef"].to(device))
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                logits = forward(encoder, model, image, aef)
+            pred = logits.argmax(dim=1).cpu().numpy()
+            target = batch["label"].numpy()
+            if "score_box" in batch:
+                boxes = batch["score_box"]
+                for sample, box in enumerate(boxes.tolist()):
+                    x0, y0, x1, y1 = box
+                    t = target[sample, y0:y1, x0:x1].ravel()
+                    p = pred[sample, y0:y1, x0:x1].ravel()
+                    valid = t != 0
+                    matrix += np.bincount(
+                        num_classes * t[valid] + p[valid], minlength=num_classes**2
+                    ).reshape(num_classes, num_classes)
+            else:
+                t = target.ravel()
+                p = pred.ravel()
+                valid = t != 0
+                matrix += np.bincount(
+                    num_classes * t[valid] + p[valid], minlength=num_classes**2
+                ).reshape(num_classes, num_classes)
+            chips_scored += int(target.shape[0])
+
+    if matrix.sum() == 0:
+        raise RuntimeError("no valid pixels scored")
+    result = {
+        "run_id": args.run_id,
+        "protocol_id": protocol_id,
+        "scheme": scheme,
+        "split": args.split,
+        "chip_size": chip_size,
+        "stride": stride,
+        "chips_scored": chips_scored,
+        "checkpoint_sha256": digest,
+        "miou": mean_iou(torch.from_numpy(matrix)),
+        **class_scores(matrix, FBP_CLASSES if num_classes == 25 else GID5_CLASSES),
+        "confusion": matrix.tolist(),
+    }
+    if num_classes == 25:
+        grouped = merge_matrix(matrix, GID5_LABEL_LUT, 6)
+        gid = class_scores(grouped, GID5_CLASSES)
+        result["gid5"] = {
+            "miou": gid["miou"],
+            "per_class": gid["per_class"],
+            "confusion": grouped.tolist(),
+        }
+        # How much of the 24-class error stays inside one GID group.
+        errors = int(matrix.sum() - np.trace(matrix))
+        inside = 0
+        for truth in range(1, 25):
+            for pred in range(1, 25):
+                if truth != pred and GID5_LABEL_LUT[truth] == GID5_LABEL_LUT[pred] != 0:
+                    inside += int(matrix[truth, pred])
+        result["gid5"]["within_group_error_fraction"] = round(inside / errors, 4) if errors else 0.0
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(
+        f"{args.run_id} split={args.split} chips={chips_scored} "
+        f"mIoU({num_classes - 1}cls)={result['miou']:.4f}"
+        + (f"  gid5={result['gid5']['miou']:.4f}" if num_classes == 25 else "")
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

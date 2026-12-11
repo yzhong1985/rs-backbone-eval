@@ -1,0 +1,20 @@
+protocol_id: lim_t8_gid5_ftb0
+# GID-5 label-space control for the T8 AEF question: the same LIM MiT-Huge
+# full fine-tune and warm-up/cosine recipe as lim_t8_finetune_cos, but the
+# 24 FBP classes are merged into the five GID parent classes (built-up,
+# farmland, forest, meadow, water). Snow and bareland were unlabelled in
+# GID-5/GID-15 and only annotated by FBP, so they map to ignore. Panel:
+# diagnostic; never a headline/D1 cell.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+label_scheme: gid5
+seeds: [17]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 50
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T8]

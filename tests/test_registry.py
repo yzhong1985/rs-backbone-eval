@@ -78,6 +78,8 @@ def test_registry_contains_expected_matrix() -> None:
         "lim_t8_finetune_zero",
         "lim_t8_finetune_cos_512",
         "lim_t8_finetune_r_512",
+        "lim_t8_gid5_ftb0",
+        "lim_t8_gid5_ftr",
         "lim_t8_frozen",
         "lim_t8_frozen_e100",
         "lim_t8_r",

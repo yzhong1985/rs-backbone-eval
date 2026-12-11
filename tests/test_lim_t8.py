@@ -498,3 +498,34 @@ def test_label_filter_refuses_misaligned_statistics(tmp_path):
     )
     with pytest.raises(ValueError, match="statistics are misaligned"):
         label_chip_filter(tmp_path, [{"sample_id": "SCENE"}], 224, sizes=[(896, 224)])
+
+
+def test_gid5_label_lut_merges_to_five_classes_and_ignores_fbp_only_classes():
+    from lim_worker.t8 import GID5_LABEL_LUT, LABEL_SCHEMES
+
+    assert LABEL_SCHEMES["fbp24"] == (NUM_CLASSES, None)
+    classes, lut = LABEL_SCHEMES["gid5"]
+    assert classes == 6
+    assert lut is GID5_LABEL_LUT
+    # 0 stays ignore; snow (16) and bareland (17) were unlabelled in GID-5/15.
+    assert lut[0] == 0
+    assert lut[16] == 0 and lut[17] == 0
+    assert set(lut.tolist()) == {0, 1, 2, 3, 4, 5}
+    for code in (1, 12, 18, 19, 20, 21, 22, 23, 24):
+        assert lut[code] == 1  # built-up
+    for code in (2, 3, 4, 5):
+        assert lut[code] == 2  # farmland
+    for code in (6, 7):
+        assert lut[code] == 3  # forest
+    for code in (8, 9, 10):
+        assert lut[code] == 4  # meadow
+    for code in (11, 13, 14, 15):
+        assert lut[code] == 5  # water
+
+
+def test_confusion_respects_the_declared_class_count():
+    pred = torch.tensor([[1, 2], [5, 2]])
+    target = torch.tensor([[1, 2], [0, 5]])
+    matrix = confusion(pred, target, num_classes=6)
+    assert matrix.shape == (6, 6)
+    assert int(matrix.sum()) == 3

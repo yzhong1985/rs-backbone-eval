@@ -139,6 +139,12 @@ class ProtocolSpec(RegistryModel):
     # than 50% annotated and contain >=2 classes. The per-chip statistics come
     # from the 512 re-chip tree; old 224 protocols leave this off.
     train_label_filter: bool = False
+    # T8 label space. None/"fbp24" is the release's 24 classes; "gid5" merges
+    # them into the five GID parent classes (built-up, farmland, forest, meadow,
+    # water) and maps the FBP-only snow/bareland annotations to ignore. A
+    # different label space is a different experimental condition, so it is a
+    # protocol field, never a run-time override.
+    label_scheme: Literal["fbp24", "gid5"] | None = None
     # Workers that actually implement this protocol. A protocol with stage or
     # cache semantics must name them: otherwise a worker that ignores the
     # semantics still records the run under this protocol id and the cell is
