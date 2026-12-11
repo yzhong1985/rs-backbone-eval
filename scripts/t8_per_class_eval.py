@@ -49,6 +49,7 @@ from lim_worker.t8 import (  # noqa: E402
     CHANNELS,
     IGNORE_INDEX,
     T8_ARM_SPECS,
+    aef_extraction_fingerprint,
     chips_for,
     forward,
     mean_iou,
@@ -102,7 +103,7 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def class_scores(matrix: np.ndarray, names: dict[int, str]) -> dict:
+def class_scores(matrix: np.ndarray, names: dict[int, str], min_class: int = 0) -> dict:
     """IoU/support per present class and the macro mean used by the worker."""
     rows = matrix.sum(axis=1)
     cols = matrix.sum(axis=0)
@@ -119,7 +120,7 @@ def class_scores(matrix: np.ndarray, names: dict[int, str]) -> dict:
         support[str(index)] = int(rows[index])
     # Match the worker's mean_iou exactly: every class seen in truth *or*
     # prediction counts, including a predicted class 0.
-    miou = float(mean_iou(torch.from_numpy(np.asarray(matrix, dtype=np.int64))))
+    miou = float(mean_iou(torch.from_numpy(np.asarray(matrix, dtype=np.int64)), min_class))
     return {"miou": round(miou, 6), "per_class": per_class, "support": support}
 
 
@@ -135,6 +136,9 @@ def main() -> int:
         "--manifest", type=Path, default=Path(os.environ.get("RS_EVAL_MANIFEST", ""))
     )
     parser.add_argument("--split", default="test", choices=["test", "validation"])
+    parser.add_argument(
+        "--eval-run", default=None, help="locked evaluate run to check the AEF test fingerprint"
+    )
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--batch-size", type=int, default=4)
@@ -153,6 +157,7 @@ def main() -> int:
     inject = spec.get("inject", "mlp")
     scheme = protocol.get("label_scheme") or "fbp24"
     num_classes = 25 if scheme == "fbp24" else 6
+    min_class = 1 if scheme == "gid5" else 0
 
     chip_size = int(protocol.get("chip_size") or tags.get("chip_size") or 224)
     test_stride = int(protocol.get("test_stride") or chip_size)
@@ -175,6 +180,39 @@ def main() -> int:
         raise RuntimeError(
             f"manifest {manifest_digest[:12]} != training record {recorded_manifest[:12]}"
         )
+
+    aef_test_fingerprint = ""
+    aef_eval_run = args.eval_run
+    aef_test_recorded = ""
+    if arm == "R":
+        if aef_eval_run is None:
+            candidates = []
+            for candidate in args.runs_root.glob("*/run.json"):
+                try:
+                    payload = json.loads(candidate.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                tags_candidate = payload.get("tags") or {}
+                if (
+                    payload.get("status") == "completed"
+                    and tags_candidate.get("train_run") == args.run_id
+                ):
+                    candidates.append(candidate.parent.name)
+            if len(candidates) == 1:
+                aef_eval_run = candidates[0]
+        if aef_eval_run is not None:
+            eval_record = json.loads(
+                (args.runs_root / aef_eval_run / "run.json").read_text(encoding="utf-8")
+            )
+            aef_test_recorded = (eval_record.get("tags") or {}).get("aef_test_fingerprint", "")
+        aef_test_fingerprint = aef_extraction_fingerprint(
+            manifest_path, aef_root, aef_year or 2017, splits=("test",)
+        )
+        if aef_test_recorded and aef_test_fingerprint != aef_test_recorded:
+            raise RuntimeError(
+                "AEF test fingerprint does not match the locked evaluate record "
+                f"({aef_test_fingerprint[:12]} != {aef_test_recorded[:12]})"
+            )
 
     checkpoint = run_dir / "t8" / "best.pt"
     if not checkpoint.is_file():
@@ -253,13 +291,16 @@ def main() -> int:
         "chips_scored": chips_scored,
         "checkpoint_sha256": digest,
         "manifest_sha256": manifest_digest,
-        "miou": mean_iou(torch.from_numpy(matrix)),
-        **class_scores(matrix, FBP_CLASSES if num_classes == 25 else GID5_CLASSES),
+        "miou": mean_iou(torch.from_numpy(matrix), min_class),
+        **class_scores(matrix, FBP_CLASSES if num_classes == 25 else GID5_CLASSES, min_class),
         "confusion": matrix.tolist(),
+        "aef_eval_run": aef_eval_run,
+        "aef_test_fingerprint": aef_test_fingerprint,
+        "aef_test_fingerprint_recorded": aef_test_recorded,
     }
     if num_classes == 25:
         grouped = merge_confusion(matrix, GID5_LABEL_LUT, 6)
-        gid = class_scores(grouped, GID5_CLASSES)
+        gid = class_scores(grouped, GID5_CLASSES, 1)
         result["gid5"] = {
             "miou": gid["miou"],
             "per_class": gid["per_class"],

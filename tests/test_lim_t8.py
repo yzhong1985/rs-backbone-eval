@@ -550,3 +550,15 @@ def test_merge_confusion_keeps_ignore_bucket_predictions_as_false_negatives():
     rows, cols = grouped.sum(axis=1), grouped.sum(axis=0)
     diag = np.diag(grouped)
     assert abs(diag[1] / (rows[1] + cols[1] - diag[1]) - 0.4) < 1e-9
+
+
+def test_mean_iou_can_exclude_the_predicted_ignore_bucket():
+    """Review 2026-12-11 P1: five foreground classes each at IoU 0.90 plus a
+    predicted class-0 bucket must average to 0.90, not 0.75. The bucket column
+    still counts as false negatives for the true classes."""
+    matrix = torch.zeros(6, 6)
+    for index in range(1, 6):
+        matrix[index, index] = 9  # 9 correct
+        matrix[index, 0] = 1  # 1 false negative into the ignore bucket
+    assert float(mean_iou(matrix, min_class=1)) == pytest.approx(0.9)
+    assert float(mean_iou(matrix, 0)) == pytest.approx(0.75)

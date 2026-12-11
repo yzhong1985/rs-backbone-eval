@@ -654,11 +654,20 @@ def confusion(
     return counts.reshape(num_classes, num_classes)
 
 
-def mean_iou(matrix: torch.Tensor) -> float:
-    """Mean IoU with the public ConfusionMatrix rules: every class seen in the truth or the
-    prediction counts, so a predicted class 0 scores 0 and lowers the mean."""
+def mean_iou(matrix: torch.Tensor, min_class: int = 0) -> float:
+    """Mean IoU with the public ConfusionMatrix rules.
+
+    Every class seen in the truth or the prediction counts by default (a
+    predicted class 0 scores 0 and lowers the mean). ``min_class`` excludes the
+    ignore/error bucket from the macro average while keeping its column in the
+    matrix: GID-5 scores only the five foreground classes, but a snow/bareland
+    prediction still counts as a false negative for the true class (review
+    2026-12-11 P1).
+    """
     scorer = ConfusionMatrix.from_counts(matrix.cpu().numpy().astype("int64"))
-    scores = [scorer.iou(c) for c in scorer.present_classes(ground_truth_only=False)]
+    scores = [
+        scorer.iou(c) for c in scorer.present_classes(ground_truth_only=False) if c >= min_class
+    ]
     return float(sum(scores) / len(scores)) if scores else 0.0
 
 
@@ -735,7 +744,7 @@ def _train_epoch(
     return total / max(micro, 1), steps
 
 
-def _matrix_mean_iou(matrix: torch.Tensor) -> float:
+def _matrix_mean_iou(matrix: torch.Tensor, min_class: int = 0) -> float:
     """mIoU of a confusion matrix, refusing an empty fold.
 
     A fold with no valid pixels used to return 0.0, which looked like a real
@@ -744,12 +753,19 @@ def _matrix_mean_iou(matrix: torch.Tensor) -> float:
     """
     if int(matrix.sum()) == 0:
         raise RuntimeError("evaluation fold has no valid pixels; refusing to score 0.0")
-    return mean_iou(matrix)
+    return mean_iou(matrix, min_class)
 
 
 @torch.no_grad()
 def _evaluate(
-    encoder, model, loader, mean, std, use_aef=False, num_classes: int = NUM_CLASSES
+    encoder,
+    model,
+    loader,
+    mean,
+    std,
+    use_aef=False,
+    num_classes: int = NUM_CLASSES,
+    min_class: int = 0,
 ) -> float:
     """Mean IoU on a validation loader. The test split never reaches this function."""
     encoder.eval()
@@ -783,7 +799,7 @@ def _evaluate(
                 )
         else:
             matrix += confusion(pred, target, num_classes)
-    return _matrix_mean_iou(matrix)
+    return _matrix_mean_iou(matrix, min_class)
 
 
 def train_t8(
@@ -813,6 +829,7 @@ def train_t8(
     chip_filter_root: Path | None = None,
     num_classes: int = NUM_CLASSES,
     label_lut: np.ndarray | None = None,
+    min_class: int = 0,
     on_epoch=None,
 ) -> dict:
     """Train the four-band LIM encoder and UPerNet head on T8.
@@ -936,7 +953,14 @@ def train_t8(
             use_aef,
         )
         miou = _evaluate(
-            encoder, model, val_loader, mean, std, use_aef=use_aef, num_classes=num_classes
+            encoder,
+            model,
+            val_loader,
+            mean,
+            std,
+            use_aef=use_aef,
+            num_classes=num_classes,
+            min_class=min_class,
         )
         total_steps += steps
         if on_epoch is not None:
@@ -1031,6 +1055,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
     chip_size = protocol.chip_size or 224
     scheme = protocol.label_scheme or "fbp24"
     num_classes, label_lut = LABEL_SCHEMES[scheme]
+    min_class = 1 if scheme == "gid5" else 0
     # The paper's training-tile filter reads the re-chip tree's label statistics;
     # the B0 arm needs the tree too even though it never reads AEF pixels.
     chip_filter_root = None
@@ -1066,6 +1091,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         chip_filter_root=chip_filter_root,
         num_classes=num_classes,
         label_lut=label_lut,
+        min_class=min_class,
         on_epoch=lambda epoch, miou: writer.add_curve("mean_iou", "validation", epoch, miou),
     )
     best_path = writer.run_dir / "t8" / "best.pt"
@@ -1199,6 +1225,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     chip_size = protocol.chip_size or 224
     scheme = protocol.label_scheme or "fbp24"
     num_classes, label_lut = LABEL_SCHEMES[scheme]
+    min_class = 1 if scheme == "gid5" else 0
     if int(tags.get("chip_size", "224")) != chip_size:
         raise RuntimeError(
             f"{train_run} was trained at chip {tags.get('chip_size', '224')}, "
@@ -1283,7 +1310,16 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         num_workers=_int_env("LIM_WORKER_NUM_WORKERS", 6),
     )
     started = time.time()
-    miou = _evaluate(encoder, model, loader, mean, std, use_aef=arm == "R", num_classes=num_classes)
+    miou = _evaluate(
+        encoder,
+        model,
+        loader,
+        mean,
+        std,
+        use_aef=arm == "R",
+        num_classes=num_classes,
+        min_class=min_class,
+    )
     if requires_aef_fingerprint(arm, aef_mode):
         after = aef_extraction_fingerprint(
             Path(request.manifest_path), aef_root, aef_year, splits=("train", "validation")

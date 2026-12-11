@@ -1,8 +1,10 @@
 protocol_id: lim_t8_finetune_film_zero
 # Structural control for lim_t8_finetune_film: the same FiLM conditioning path,
-# but the AEF tensor is all zeros. If this run matches FT-FiLM, the frozen-tier
-# FiLM gain is a structure/optimisation effect, not information from the AEF
-# content. Same rates, schedule and 50-epoch budget as the other FT arms.
+# but the AEF tensor is all zeros. If this run matches FT-FiLM, the *FT-tier*
+# FiLM result is a structure/optimisation effect, not information from the AEF
+# content. It does not speak to the frozen tier: the frozen FiLM/AdaLN arms have
+# no zero-input control, so their gain cannot be attributed to structure alone
+# (review 2026-12-11 P2). Same rates, schedule and 50-epoch budget as the FT arms.
 # Panel: diagnostic; never a headline/D1 cell.
 regime: full_finetune
 train_backbone: true
