@@ -10,7 +10,7 @@ train_input_adapter: true
 panel: diagnostic
 label_scheme: gid5
 aef_year: 2017
-seeds: [17]
+seeds: [17, 42]
 learning_rate: 0.001
 backbone_learning_rate: 0.00005
 epochs: 50
