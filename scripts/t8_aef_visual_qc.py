@@ -13,6 +13,7 @@ PCA colours are for alignment inspection only; they are not class colours.
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -97,7 +98,7 @@ def pick_chip(scene: str) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
     return index, origins[index], windows[index], corners[index]
 
 
-def render(scene: str, row: dict, out: Path) -> None:
+def render(scene: str, row: dict, out: Path, compact: bool = False) -> None:
     index, origin, window, corners = pick_chip(scene)
     col, row0 = int(origin[0]), int(origin[1])
     with rasterio.open(SCENE_ROOT / row["image_paths"][0]) as src:
@@ -140,21 +141,33 @@ def render(scene: str, row: dict, out: Path) -> None:
     v = corners[1] - corners[0]
     angle = abs(np.degrees(np.arctan2(v[1], v[0])))
 
-    fig, axes = plt.subplots(2, 3, figsize=(15, 10), constrained_layout=True)
-    axes[0, 0].imshow(image)
-    axes[0, 0].set_title(f"GF-2 RGB  {CHIP}px  origin=({col},{row0})")
-    axes[0, 1].imshow(aef_bbox)
-    axes[0, 1].plot(quad[:, 0], quad[:, 1], "-", color="white", lw=2)
-    axes[0, 1].set_title("AEF 2017 PCA (bbox) + chip quad")
-    axes[0, 2].imshow(aef_chip)
-    axes[0, 2].set_title("AEF PCA resampled to chip grid")
-    axes[1, 0].imshow(0.5 * image + 0.5 * aef_chip)
-    axes[1, 0].set_title("50/50 blend (alignment check)")
-    axes[1, 1].imshow(label, cmap="tab20", interpolation="nearest")
-    axes[1, 1].set_title("label (0 = ignore)")
-    axes[1, 2].imshow(tiny_rgb, interpolation="nearest")
-    axes[1, 2].set_title("AEF 16x16 injector tensor")
-    for ax in axes.ravel():
+    if compact:
+        # Report figure: panels 1/3/5 only (image, AEF resampled, label).
+        fig, axes = plt.subplots(1, 3, figsize=(15, 5), constrained_layout=True)
+        axes[0].imshow(image)
+        axes[0].set_title(f"GF-2 RGB  {CHIP}px")
+        axes[1].imshow(aef_chip)
+        axes[1].set_title("AEF 2017 PCA resampled to chip grid")
+        axes[2].imshow(label, cmap="tab20", interpolation="nearest")
+        axes[2].set_title("label (0 = ignore)")
+        flat = list(axes)
+    else:
+        fig, axes = plt.subplots(2, 3, figsize=(15, 10), constrained_layout=True)
+        axes[0, 0].imshow(image)
+        axes[0, 0].set_title(f"GF-2 RGB  {CHIP}px  origin=({col},{row0})")
+        axes[0, 1].imshow(aef_bbox)
+        axes[0, 1].plot(quad[:, 0], quad[:, 1], "-", color="white", lw=2)
+        axes[0, 1].set_title("AEF 2017 PCA (bbox) + chip quad")
+        axes[0, 2].imshow(aef_chip)
+        axes[0, 2].set_title("AEF PCA resampled to chip grid")
+        axes[1, 0].imshow(0.5 * image + 0.5 * aef_chip)
+        axes[1, 0].set_title("50/50 blend (alignment check)")
+        axes[1, 1].imshow(label, cmap="tab20", interpolation="nearest")
+        axes[1, 1].set_title("label (0 = ignore)")
+        axes[1, 2].imshow(tiny_rgb, interpolation="nearest")
+        axes[1, 2].set_title("AEF 16x16 injector tensor")
+        flat = list(axes.ravel())
+    for ax in flat:
         ax.set_xticks([])
         ax.set_yticks([])
     fig.suptitle(f"{scene}  chip#{index}  rotation={angle:.1f} deg", fontsize=12)
@@ -163,16 +176,27 @@ def render(scene: str, row: dict, out: Path) -> None:
     print(out, f"chip#{index} rotation={angle:.2f}")
 
 
+DEFAULT_SCENES = [
+    "GF2_PMS2__L1A0001708230-MSS2",
+    "GF2_PMS1__L1A0001680858-MSS1",
+    "GF2_PMS1__L1A0001680851-MSS1",
+]
+
+
 def main() -> int:
-    OUT.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--compact", action="store_true", help="1x3 figure: image, AEF, label")
+    parser.add_argument("--out", type=Path, default=OUT)
+    parser.add_argument("--scenes", nargs="*", default=None)
+    args = parser.parse_args()
+    out = args.out
+    out.mkdir(parents=True, exist_ok=True)
     rows = rows_by_id()
-    scenes = [
-        "GF2_PMS2__L1A0001708230-MSS2",
-        "GF2_PMS1__L1A0001680858-MSS1",
-        "GF2_PMS1__L1A0001680851-MSS1",
-    ]
+    scenes = args.scenes or DEFAULT_SCENES
     for scene in scenes:
-        render(scene, rows[scene], OUT / f"{scene}.png")
+        if scene not in rows:
+            raise KeyError(f"{scene} not in manifest")
+        render(scene, rows[scene], out / f"{scene}.png", compact=args.compact)
     return 0
 
 
