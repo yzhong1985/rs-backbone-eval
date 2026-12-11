@@ -73,7 +73,7 @@ class ChangeTiles(Dataset):
         b = np.asarray(Image.open(self.root / row["image_paths"][1]).convert("RGB"))
         mask = np.asarray(Image.open(self.root / row["label_path"]).convert("L"))
         if self.train:
-            rng = random.Random((index, time.time_ns()))
+            rng = random.Random(f"{index}-{time.time_ns()}")
             if rng.random() < 0.5:
                 a, b, mask = a[:, ::-1], b[:, ::-1], mask[:, ::-1]
             if rng.random() < 0.5:
