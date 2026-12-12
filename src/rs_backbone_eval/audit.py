@@ -33,6 +33,7 @@ T8_AEF_WINDOW = "69c5922"  # T8 R: AEF corner windows were read as x/y/w/h
 T8_AEF_ORIENT = "27971b3"  # T8 R: AEF was resized from the bbox, losing chip orientation
 T8_512_FILTER = "bf4d9e7"  # T8 512: filter statistics switched to the raw label window
 T8_TRAIN_ORDER = "b14b06e"  # T8: arm-independent training shuffle (sample order)
+T8_GID5_SCORE = "f8b603c"  # T8 GID-5: five-class macro without the ignore bucket
 NORM_DECISION = "a808302"  # T9/T10: declared (LIM: ImageNet) normalization, seed-independent
 T11_TIME = "a948b6c"  # T11: day-offset time positions, AnySat UPerNet decoder, step counts
 T11_GPU = "e115ca0"  # T11: numpy standardisation (CPU/CUDA mix), OlmoEarth decoder/input_res
@@ -164,6 +165,18 @@ def required_fixes(task: str, model: str, regime: str, protocol: str | None = No
         # chip's row/column orientation was lost). Zero-AEF and image-only arms
         # never read an AEF pixel and stay valid.
         fixes.append(T8_AEF_ORIENT)
+    if task == "T8" and protocol in {
+        "lim_t8_gid5_ftb0",
+        "lim_t8_gid5_ftr",
+        "lim_t8_gid5_adaln",
+        "lim_t8_gid5_film",
+        "lim_t8_gid5_gate",
+    }:
+        # f8b603c made the GID-5 macro average score only the five foreground
+        # classes. Before it the predicted-ignore bucket (snow/bareland) was a
+        # sixth class with IoU 0, so every pre-fix GID-5 metric is understated
+        # (for example 0.7749 vs 0.9299 on the merged 24-class baseline).
+        fixes.append(T8_GID5_SCORE)
     if task == "T8" and protocol in {
         "lim_t8_frozen",
         "lim_t8_r",

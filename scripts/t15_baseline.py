@@ -93,6 +93,9 @@ class ChangeTiles(Dataset):
 
 @torch.no_grad()
 def score(encoder, head, norm, rows, root, batch: int, workers: int) -> dict:
+    # Validation and test must run with dropout off.  Leaving the head in train
+    # mode made two scores of the same weights disagree (review 2026-12-12 P1).
+    head.eval()
     loader = DataLoader(ChangeTiles(rows, root, train=False), batch_size=batch, num_workers=workers)
     matrix = ConfusionMatrix(CLASSES)
     for batch_data in loader:
@@ -192,6 +195,15 @@ def main() -> int:
                 args.out.with_suffix(".pt"),
             )
 
+    # The protocol selects the validation-best head.  The old code saved it but
+    # then scored the test split with the last epoch's (unselected) weights, so
+    # best_epoch and the delivered checkpoint disagreed with the test score
+    # (review 2026-12-12 P1).
+    best_path = args.out.with_suffix(".pt")
+    if not best_path.is_file():
+        raise RuntimeError("training produced no validation-best checkpoint")
+    selected = torch.load(best_path, map_location=device, weights_only=True)
+    head.load_state_dict(selected["head"])
     test = score(encoder, head, norm, splits["test"], args.data_root, args.batch, args.workers)
     result = {
         "task": TASK,
@@ -207,6 +219,7 @@ def main() -> int:
         "test_tiles": len(splits["test"]),
         "best_epoch": best["epoch"],
         "best_val": best["val"],
+        "test_weights": "validation_best",
         "test": test,
         "seconds": round(time.time() - started, 1),
     }

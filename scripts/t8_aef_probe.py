@@ -87,11 +87,13 @@ def confusion_from_logits(
     )
 
 
-def score_matrix(matrix: np.ndarray) -> float:
+def score_matrix(matrix: np.ndarray, min_class: int = 0) -> float:
     rows, cols = matrix.sum(axis=1), matrix.sum(axis=0)
     diag = np.diag(matrix)
-    # Match the worker: a predicted class 0 also enters the macro mean.
-    seen = [i for i in range(matrix.shape[0]) if rows[i] or cols[i]]
+    # Match the worker: a predicted class 0 enters the 24-class macro mean, but
+    # GID-5 scores only the five foreground classes.  The ignore *column* still
+    # holds the false negatives for those classes (review 2026-12-12 P1).
+    seen = [i for i in range(matrix.shape[0]) if i >= min_class and (rows[i] or cols[i])]
     return float(np.mean([diag[i] / (rows[i] + cols[i] - diag[i]) for i in seen])) if seen else 0.0
 
 
@@ -207,7 +209,7 @@ def main() -> int:
         "best_val_epoch": best_epoch,
         "test_miou_24": round(score_matrix(matrix), 6),
         "test_per_class": per_class(matrix),
-        "test_miou_gid5": round(score_matrix(grouped), 6),
+        "test_miou_gid5": round(score_matrix(grouped, min_class=1), 6),
         "test_per_class_gid5": per_class(grouped),
         "confusion": matrix.tolist(),
     }

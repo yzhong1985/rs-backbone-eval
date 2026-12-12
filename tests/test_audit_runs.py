@@ -384,6 +384,23 @@ def test_t8_aef_orient_fix_is_scoped_to_real_and_shuffled_aef() -> None:
         )
 
 
+def test_t8_gid5_score_fix_is_scoped_to_the_five_gid5_protocols() -> None:
+    for protocol in (
+        "lim_t8_gid5_ftb0",
+        "lim_t8_gid5_ftr",
+        "lim_t8_gid5_adaln",
+        "lim_t8_gid5_film",
+        "lim_t8_gid5_gate",
+    ):
+        assert audit.T8_GID5_SCORE in audit.required_fixes(
+            "T8", "lim_mit_huge", "full_finetune", protocol
+        )
+    for protocol in ("lim_t8_finetune_cos", "lim_t8_r", "lim_t8_frozen"):
+        assert audit.T8_GID5_SCORE not in audit.required_fixes(
+            "T8", "lim_mit_huge", "full_finetune", protocol
+        )
+
+
 def test_evaluate_only_fix_is_not_applied_to_the_source_training_run(monkeypatch) -> None:
     """T13 Boundary IoU changes only the evaluate metric; the source training
     commit must not be judged against it (review 2026-12-10 P2)."""
