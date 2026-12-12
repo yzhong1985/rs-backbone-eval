@@ -17,6 +17,7 @@ from pathlib import Path
 from rs_backbone_eval.contracts import ManifestSample
 from rs_backbone_eval.data.manifest import (
     audit_task_manifest,
+    publish_staged_manifest,
     staging_manifest_path,
     write_manifest,
 )
@@ -103,7 +104,7 @@ def main() -> int:
             print("refusing to publish an invalid manifest")
             return 1
         final = args.out_dir / f"{digest}.jsonl"
-        temp.replace(final)
+        publish_staged_manifest(temp, final, digest)
         print(final)
         return 0
     finally:

@@ -7,6 +7,8 @@ from rs_backbone_eval.data.manifest import (
     GroupLeakageError,
     ManifestRowError,
     audit_manifest,
+    manifest_sha256,
+    publish_staged_manifest,
     require_no_group_leakage,
     staging_manifest_path,
 )
@@ -43,6 +45,23 @@ def test_staging_manifest_is_unique_hidden_and_not_a_dispatch_target(tmp_path: P
     assert first.suffix != ".jsonl"
     assert first.name.startswith(".")
     assert list(tmp_path.glob("*.jsonl")) == []
+
+
+def test_publish_manifest_repairs_a_corrupted_content_addressed_final(tmp_path: Path) -> None:
+    staging = tmp_path / "staging.tmp"
+    staging.write_text("canonical\n", encoding="utf-8")
+    digest = manifest_sha256(staging)
+    final = tmp_path / f"{digest}.jsonl"
+    final.write_text("truncated\n", encoding="utf-8")
+
+    assert publish_staged_manifest(staging, final, digest) is True
+    assert final.read_text(encoding="utf-8") == "canonical\n"
+    assert manifest_sha256(final) == digest
+
+    intact_staging = tmp_path / "intact.tmp"
+    intact_staging.write_text("canonical\n", encoding="utf-8")
+    assert publish_staged_manifest(intact_staging, final, digest) is False
+    assert not intact_staging.exists()
 
 
 def test_manifest_audit_accepts_grouped_split(tmp_path: Path) -> None:

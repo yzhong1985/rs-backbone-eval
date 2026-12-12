@@ -61,6 +61,16 @@ def test_latest_manifest_ignores_a_staging_file(tmp_path: Path, make_row) -> Non
     assert latest_manifest(tmp_path, "T3") == published
 
 
+def test_latest_manifest_ignores_legacy_staging_names(tmp_path: Path, make_row) -> None:
+    directory = tmp_path / "manifests" / "T3"
+    real = directory / "abc.jsonl"
+    write_manifest(real, [make_row("one", "fire-a", "train")])
+    for name in ("_build.jsonl", ".building.jsonl"):
+        # Written after the real manifest so legacy mtime would otherwise win.
+        write_manifest(directory / name, [make_row("one", "fire-a", "train")])
+    assert latest_manifest(tmp_path, "T3") == real
+
+
 def bare_paths(tmp_path: Path) -> RuntimePaths:
     return RuntimePaths(
         data_root=tmp_path / "empty-data",

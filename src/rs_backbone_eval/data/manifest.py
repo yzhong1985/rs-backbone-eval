@@ -261,3 +261,18 @@ def manifest_sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def publish_staged_manifest(staging: Path, final: Path, digest: str) -> bool:
+    """Publish an audited staging file, repairing a corrupted content-addressed final.
+
+    Reusing ``final`` merely because it exists can leave a truncated/old file in
+    place: the command audited the fresh staging copy, then deleted it and
+    returned success (review 2026-12-12 P2). ``final`` is reused only when its
+    bytes still hash to ``digest``. Returns True when a file was published.
+    """
+    if final.exists() and manifest_sha256(final) == digest:
+        staging.unlink(missing_ok=True)
+        return False
+    staging.replace(final)
+    return True

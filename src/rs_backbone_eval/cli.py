@@ -16,6 +16,7 @@ from .data.datasets import builder_for
 from .data.manifest import (
     audit_manifest,
     audit_task_manifest,
+    publish_staged_manifest,
     staging_manifest_path,
     write_manifest,
 )
@@ -235,10 +236,7 @@ def build_manifest(
     if strict_errors:
         staging.unlink(missing_ok=True)
         raise typer.Exit(code=1)
-    if final.exists():
-        staging.unlink(missing_ok=True)
-    else:
-        staging.replace(final)
+    publish_staged_manifest(staging, final, digest)
 
 
 @app.command("subset-manifest")

@@ -75,7 +75,14 @@ def latest_manifest(data_root: Path, task_id: str) -> Path:
         raise DispatchError(
             f"no manifest directory for {task_id}; run rs-eval build-manifest first"
         )
-    manifests = sorted(manifest_dir.glob("*.jsonl"), key=lambda path: path.stat().st_mtime)
+    # Content-addressed manifests are ``<sha256>.jsonl``. Older builders staged
+    # as ``_build.jsonl`` / ``.building.jsonl`` in this same directory; an
+    # interrupted build could leave one behind and a newer staging mtime would
+    # win (review 2026-12-12 P2). Never consider hidden/underscore files.
+    manifests = sorted(
+        (path for path in manifest_dir.glob("*.jsonl") if not path.name.startswith(("_", "."))),
+        key=lambda path: path.stat().st_mtime,
+    )
     if not manifests:
         raise DispatchError(f"no manifest found for {task_id}; run rs-eval build-manifest first")
     return manifests[-1]
