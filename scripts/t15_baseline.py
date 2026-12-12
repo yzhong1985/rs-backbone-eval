@@ -12,8 +12,9 @@ scripts/build_t15_manifest.py.
 
 With ``--aef-mode real|zero`` the change head gets the same T8-style deep
 residual injectors (MLP / FiLM / AdaLN / Gate) conditioned on the scene's 2017
-AEF grid; ``zero`` is the constant-input control. ``none`` keeps the image-only
-B0 baseline.
+AEF grid; ``zero`` is the constant-input control. ``pair`` conditions the two
+Siamese branches with two annual AEF maps (``--aef-root`` for t1 and
+``--aef-root-t2`` for t2). ``none`` keeps the image-only B0 baseline.
 """
 
 from __future__ import annotations
@@ -165,6 +166,7 @@ class ChangeTiles(Dataset):
         aef_root: Path | None = None,
         aef_mode: str = "none",
         scenes_path: Path | None = None,
+        aef_root_t2: Path | None = None,
     ):
         self.rows = rows
         self.root = root
@@ -173,10 +175,15 @@ class ChangeTiles(Dataset):
         self.epoch = 0
         self.aef_mode = aef_mode
         self.geometry = None
+        self.geometry_t2 = None
         if aef_mode != "none":
             if aef_root is None or scenes_path is None:
                 raise ValueError("AEF arms need --aef-root and --aef-scenes")
             self.geometry = AefGeometry(rows, aef_root, scenes_path)
+        if aef_mode == "pair":
+            if aef_root_t2 is None:
+                raise ValueError("pair AEF needs --aef-root-t2")
+            self.geometry_t2 = AefGeometry(rows, aef_root_t2, scenes_path)
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -189,6 +196,9 @@ class ChangeTiles(Dataset):
         aef = (
             None if self.geometry is None else self.geometry.codes(row["sample_id"], self.aef_mode)
         )
+        aef_t2 = (
+            None if self.geometry_t2 is None else self.geometry_t2.codes(row["sample_id"], "real")
+        )
         if self.train:
             # Deterministic per (seed, epoch, tile): a wall-clock seed made the
             # same command produce a different baseline on every rerun.
@@ -197,10 +207,14 @@ class ChangeTiles(Dataset):
                 a, b, mask = a[:, ::-1], b[:, ::-1], mask[:, ::-1]
                 if aef is not None:
                     aef = aef[:, :, ::-1]
+                if aef_t2 is not None:
+                    aef_t2 = aef_t2[:, :, ::-1]
             if rng.random() < 0.5:
                 a, b, mask = a[::-1], b[::-1], mask[::-1]
                 if aef is not None:
                     aef = aef[:, ::-1, :]
+                if aef_t2 is not None:
+                    aef_t2 = aef_t2[:, ::-1, :]
             k = rng.randrange(4)
             if k:
                 a = np.rot90(a, k)
@@ -208,6 +222,8 @@ class ChangeTiles(Dataset):
                 mask = np.rot90(mask, k)
                 if aef is not None:
                     aef = np.rot90(aef, k, axes=(1, 2))
+                if aef_t2 is not None:
+                    aef_t2 = np.rot90(aef_t2, k, axes=(1, 2))
         sample = {
             "t1": torch.from_numpy(np.ascontiguousarray(a.transpose(2, 0, 1))),
             "t2": torch.from_numpy(np.ascontiguousarray(b.transpose(2, 0, 1))),
@@ -215,7 +231,9 @@ class ChangeTiles(Dataset):
             "index": index,
         }
         if aef is not None:
-            sample["aef"] = torch.from_numpy(np.ascontiguousarray(aef))
+            sample["aef_t1"] = torch.from_numpy(np.ascontiguousarray(aef))
+        if aef_t2 is not None:
+            sample["aef_t2"] = torch.from_numpy(np.ascontiguousarray(aef_t2))
         return sample
 
 
@@ -260,6 +278,57 @@ class ChangeHeadAEF(ChangeHead):
         return self.head(diff, output_size=output_size)
 
 
+class ChangeHeadAEFPair(ChangeHead):
+    """Two-date AEF: condition the pre/post feature pyramids separately.
+
+    ``aef_t1``/``aef_t2`` come from different annual AEF maps (for the b3 proxy:
+    2017 and 2025). Each branch has its own zero-initialised injector; the
+    change head still sees only ``|f2 - f1|``, so the temporal AEF difference
+    acts through the two conditioned pyramids.
+    """
+
+    def __init__(self, inject: str, deep_levels: tuple[int, ...] = AEF_DEEP_LEVELS):
+        super().__init__()
+        self.inject_mode = inject
+        self.deep_levels = deep_levels
+        modules = {}
+        for prefix in ("t1", "t2"):
+            if inject == "mlp":
+                modules[prefix] = torch.nn.ModuleDict(
+                    {
+                        str(level): ZeroInjector(AEF_DIM, self.head.in_channels[level], "mlp")
+                        for level in deep_levels
+                    }
+                )
+            elif inject in ("gate", "film", "adaln"):
+                modules[prefix] = torch.nn.ModuleDict(
+                    {
+                        str(level): ConditionInjector(AEF_DIM, self.head.in_channels[level], inject)
+                        for level in deep_levels
+                    }
+                )
+            else:
+                raise ValueError(f"unknown inject mode {inject!r}")
+        self.injectors_t1 = modules["t1"]
+        self.injectors_t2 = modules["t2"]
+
+    def forward(self, feats1, feats2, aef_t1, aef_t2, output_size=None):
+        aef_t1 = aef_t1.float()
+        aef_t2 = aef_t2.float()
+        for level in self.deep_levels:
+            if self.inject_mode == "mlp":
+                feats1[level] = feats1[level] + self.injectors_t1[str(level)](
+                    aef_t1, feats1[level].shape[-2:]
+                )
+                feats2[level] = feats2[level] + self.injectors_t2[str(level)](
+                    aef_t2, feats2[level].shape[-2:]
+                )
+            else:
+                feats1[level] = feats1[level] + self.injectors_t1[str(level)](aef_t1, feats1[level])
+                feats2[level] = feats2[level] + self.injectors_t2[str(level)](aef_t2, feats2[level])
+        return self.head(change_features(feats1, feats2), output_size=output_size)
+
+
 @torch.no_grad()
 def score(
     encoder,
@@ -273,6 +342,7 @@ def score(
     aef_root: Path | None = None,
     aef_mode: str = "none",
     scenes_path: Path | None = None,
+    aef_root_t2: Path | None = None,
 ) -> dict:
     # Validation and test must run with dropout off.  Leaving the head in train
     # mode made two scores of the same weights disagree (review 2026-12-12 P1).
@@ -285,6 +355,7 @@ def score(
             aef_root=aef_root,
             aef_mode=aef_mode,
             scenes_path=scenes_path,
+            aef_root_t2=aef_root_t2,
         ),
         batch_size=batch,
         num_workers=workers,
@@ -297,11 +368,19 @@ def score(
         feats2 = encode(encoder, t2, norm)
         if aef_mode == "none":
             logits = head(feats1, feats2, output_size=(512, 512))
+        elif aef_mode == "pair":
+            logits = head(
+                feats1,
+                feats2,
+                batch_data["aef_t1"].to(feats1[0].device),
+                batch_data["aef_t2"].to(feats1[0].device),
+                output_size=(512, 512),
+            )
         else:
             logits = head(
                 feats1,
                 feats2,
-                batch_data["aef"].to(feats1[0].device),
+                batch_data["aef_t1"].to(feats1[0].device),
                 output_size=(512, 512),
             )
         pred = logits.argmax(dim=1).cpu().numpy()
@@ -327,14 +406,17 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--aef-root", type=Path, default=None)
-    parser.add_argument("--aef-mode", choices=("none", "real", "zero"), default="none")
+    parser.add_argument("--aef-root-t2", type=Path, default=None)
+    parser.add_argument("--aef-mode", choices=("none", "real", "zero", "pair"), default="none")
     parser.add_argument("--inject", choices=("mlp", "film", "adaln", "gate"), default="mlp")
     parser.add_argument(
         "--aef-scenes", type=Path, default=Path("/geodata/cd_dataset/raw/scenes.json")
     )
     args = parser.parse_args()
     if args.aef_mode != "none" and args.aef_root is None:
-        parser.error("--aef-mode real/zero needs --aef-root")
+        parser.error("--aef-mode real/zero/pair needs --aef-root")
+    if args.aef_mode == "pair" and args.aef_root_t2 is None:
+        parser.error("--aef-mode pair needs --aef-root-t2")
 
     if not args.checkpoint.is_file():
         raise FileNotFoundError(f"LIM checkpoint not found: {args.checkpoint}")
@@ -361,11 +443,12 @@ def main() -> int:
         encoder = encoder.half()
     norm = Normalisation(device, dtype)
 
-    head = (
-        ChangeHead().to(device)
-        if args.aef_mode == "none"
-        else ChangeHeadAEF(args.inject).to(device)
-    )
+    if args.aef_mode == "none":
+        head = ChangeHead().to(device)
+    elif args.aef_mode == "pair":
+        head = ChangeHeadAEFPair(args.inject).to(device)
+    else:
+        head = ChangeHeadAEF(args.inject).to(device)
     train_set = ChangeTiles(
         splits["train"],
         args.data_root,
@@ -374,6 +457,7 @@ def main() -> int:
         aef_root=args.aef_root,
         aef_mode=args.aef_mode,
         scenes_path=args.aef_scenes,
+        aef_root_t2=args.aef_root_t2,
     )
     loader = DataLoader(
         train_set,
@@ -399,11 +483,19 @@ def main() -> int:
             feats2 = encode(encoder, t2, norm)
             if args.aef_mode == "none":
                 logits = head(feats1, feats2, output_size=(512, 512))
+            elif args.aef_mode == "pair":
+                logits = head(
+                    feats1,
+                    feats2,
+                    batch_data["aef_t1"].to(device),
+                    batch_data["aef_t2"].to(device),
+                    output_size=(512, 512),
+                )
             else:
                 logits = head(
                     feats1,
                     feats2,
-                    batch_data["aef"].to(device),
+                    batch_data["aef_t1"].to(device),
                     output_size=(512, 512),
                 )
             loss = change_loss(logits, target, None, args.change_weight)
@@ -423,6 +515,7 @@ def main() -> int:
             aef_root=args.aef_root,
             aef_mode=args.aef_mode,
             scenes_path=args.aef_scenes,
+            aef_root_t2=args.aef_root_t2,
         )
         print(
             f"epoch {epoch + 1}: loss {total / max(len(loader), 1):.4f} "
@@ -456,6 +549,7 @@ def main() -> int:
         aef_root=args.aef_root,
         aef_mode=args.aef_mode,
         scenes_path=args.aef_scenes,
+        aef_root_t2=args.aef_root_t2,
     )
     result = {
         "task": TASK,
@@ -469,6 +563,7 @@ def main() -> int:
         "aef_mode": args.aef_mode,
         "inject": args.inject if args.aef_mode != "none" else None,
         "aef_root": str(args.aef_root) if args.aef_root is not None else None,
+        "aef_root_t2": str(args.aef_root_t2) if args.aef_root_t2 is not None else None,
         "train_tiles": len(splits["train"]),
         "val_tiles": len(splits["validation"]),
         "test_tiles": len(splits["test"]),
