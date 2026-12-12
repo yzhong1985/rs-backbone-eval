@@ -12,6 +12,31 @@ from pathlib import Path
 from rs_backbone_eval import report as report_module
 
 
+def test_manifest_summary_and_split_overlap_skip_legacy_staging(tmp_path: Path) -> None:
+    """A truncated .building.jsonl must not break the report or Portal task page."""
+    task_dir = tmp_path / "manifests" / "T3"
+    task_dir.mkdir(parents=True)
+    rows = [
+        {"split": "train", "group_id": "a", "image_paths": ["train.tif"]},
+        {"split": "test", "group_id": "b", "image_paths": ["test.tif"]},
+    ]
+    (task_dir / "abc.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    (task_dir / ".building.jsonl").write_text('{"split":', encoding="utf-8")
+    (task_dir / "_build.jsonl").write_text("", encoding="utf-8")
+
+    summary = report_module.manifest_summary(tmp_path)
+    assert [entry["file"] for entry in summary["T3"]] == ["abc.jsonl"]
+    assert summary["T3"][0]["counts"] == {"train": 1, "test": 1}
+    assert report_module.split_overlap(tmp_path, "T3") == {
+        "train_groups": 1,
+        "eval_groups": 1,
+        "shared_groups": 0,
+        "shared_images": 0,
+    }
+
+
 def payload(run_id: str, model_id: str, *, seed: int = 17) -> dict:
     return {
         "schema_version": "1.0",

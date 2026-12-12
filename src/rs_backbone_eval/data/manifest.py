@@ -234,6 +234,16 @@ def _canonical_row(sample: ManifestSample) -> str:
     return json.dumps(sample.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
 
 
+def is_manifest_candidate(path: Path) -> bool:
+    """Whether a ``*.jsonl`` file in a manifest directory is a real manifest.
+
+    Legacy builders staged as ``_build.jsonl`` / ``.building.jsonl`` in the
+    same directory. An interrupted build can leave a truncated one behind, and
+    it must not reach dispatch or the report/portal split statistics.
+    """
+    return not path.name.startswith(("_", "."))
+
+
 def staging_manifest_path(out_dir: Path) -> Path:
     """Unique staging path that the dispatcher's ``*.jsonl`` scan cannot select.
 

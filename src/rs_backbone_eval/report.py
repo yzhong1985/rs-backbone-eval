@@ -19,6 +19,7 @@ import yaml
 
 from .audit import excluded_run_ids, stale_run_ids
 from .contracts import RunRecord
+from .data.manifest import is_manifest_candidate
 from .evaluation.bootstrap import bootstrap_confusion, bootstrap_confusion_paired
 from .evaluation.confusion import ConfusionMatrix
 from .evaluation.segmentation import multiclass_metrics
@@ -89,7 +90,7 @@ def _manifest_summary(data_root: Path) -> dict[str, list[dict[str, Any]]]:
     root = data_root / "manifests"
     if not root.exists():
         return result
-    for path in sorted(root.glob("*/*.jsonl")):
+    for path in sorted(path for path in root.glob("*/*.jsonl") if is_manifest_candidate(path)):
         counts: dict[str, int] = defaultdict(int)
         task_id = path.parent.name
         with path.open("r", encoding="utf-8") as handle:
@@ -125,7 +126,7 @@ def _split_overlap(data_root: Path, task_id: str) -> dict[str, int] | None:
     root = data_root / "manifests" / task_id
     if not root.is_dir():
         return None
-    paths = sorted(root.glob("*.jsonl"))
+    paths = sorted(path for path in root.glob("*.jsonl") if is_manifest_candidate(path))
     if not paths:
         return None
     eval_split = EVAL_SPLITS.get(task_id)

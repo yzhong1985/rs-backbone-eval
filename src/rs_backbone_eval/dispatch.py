@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import cast
 
 from .contracts import WorkerAction, WorkerEvent, WorkerRequest
+from .data.manifest import is_manifest_candidate
 from .paths import RuntimePaths
 from .registry import ModelSpec, ProtocolSpec, Registry, TaskSpec
 
@@ -80,7 +81,7 @@ def latest_manifest(data_root: Path, task_id: str) -> Path:
     # interrupted build could leave one behind and a newer staging mtime would
     # win (review 2026-12-12 P2). Never consider hidden/underscore files.
     manifests = sorted(
-        (path for path in manifest_dir.glob("*.jsonl") if not path.name.startswith(("_", "."))),
+        (path for path in manifest_dir.glob("*.jsonl") if is_manifest_candidate(path)),
         key=lambda path: path.stat().st_mtime,
     )
     if not manifests:
