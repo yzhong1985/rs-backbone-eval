@@ -59,10 +59,12 @@ def rows_by_split(manifest: Path) -> dict[str, list[dict]]:
 
 
 class ChangeTiles(Dataset):
-    def __init__(self, rows: list[dict], root: Path, *, train: bool):
+    def __init__(self, rows: list[dict], root: Path, *, train: bool, seed: int = 0):
         self.rows = rows
         self.root = root
         self.train = train
+        self.seed = seed
+        self.epoch = 0
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -73,7 +75,9 @@ class ChangeTiles(Dataset):
         b = np.asarray(Image.open(self.root / row["image_paths"][1]).convert("RGB"))
         mask = np.asarray(Image.open(self.root / row["label_path"]).convert("L"))
         if self.train:
-            rng = random.Random(f"{index}-{time.time_ns()}")
+            # Deterministic per (seed, epoch, tile): a wall-clock seed made the
+            # same command produce a different baseline on every rerun.
+            rng = random.Random(f"{self.seed}-{self.epoch}-{index}")
             if rng.random() < 0.5:
                 a, b, mask = a[:, ::-1], b[:, ::-1], mask[:, ::-1]
             if rng.random() < 0.5:
@@ -152,8 +156,9 @@ def main() -> int:
     norm = Normalisation(device, dtype)
 
     head = ChangeHead().to(device)
+    train_set = ChangeTiles(splits["train"], args.data_root, train=True, seed=args.seed)
     loader = DataLoader(
-        ChangeTiles(splits["train"], args.data_root, train=True),
+        train_set,
         batch_size=args.batch,
         shuffle=True,
         num_workers=args.workers,
@@ -166,6 +171,7 @@ def main() -> int:
     started = time.time()
     for epoch in range(args.epochs):
         head.train()
+        train_set.epoch = epoch
         total = 0.0
         for batch_data in loader:
             t1 = batch_data["t1"]
