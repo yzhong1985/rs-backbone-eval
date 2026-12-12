@@ -183,7 +183,7 @@ class ChangeTiles(Dataset):
         self.aef_mode = aef_mode
         self.geometry = None
         self.geometry_t2 = None
-        if aef_mode != "none":
+        if aef_mode in ("real", "zero", "pair"):
             if aef_root is None or scenes_path is None:
                 raise ValueError("AEF arms need --aef-root and --aef-scenes")
             self.geometry = AefGeometry(rows, aef_root, scenes_path)
@@ -200,12 +200,20 @@ class ChangeTiles(Dataset):
         a = np.asarray(Image.open(self.root / row["image_paths"][0]).convert("RGB"))
         b = np.asarray(Image.open(self.root / row["image_paths"][1]).convert("RGB"))
         mask = np.asarray(Image.open(self.root / row["label_path"]).convert("L"))
-        aef = (
-            None if self.geometry is None else self.geometry.codes(row["sample_id"], self.aef_mode)
-        )
-        aef_t2 = (
-            None if self.geometry_t2 is None else self.geometry_t2.codes(row["sample_id"], "real")
-        )
+        if self.aef_mode == "pair_zero":
+            aef = np.zeros((AEF_DIM, AEF_SIZE, AEF_SIZE), dtype=np.float16)
+            aef_t2 = np.zeros((AEF_DIM, AEF_SIZE, AEF_SIZE), dtype=np.float16)
+        else:
+            aef = (
+                None
+                if self.geometry is None
+                else self.geometry.codes(row["sample_id"], self.aef_mode)
+            )
+            aef_t2 = (
+                None
+                if self.geometry_t2 is None
+                else self.geometry_t2.codes(row["sample_id"], "real")
+            )
         if self.train:
             # Deterministic per (seed, epoch, tile): a wall-clock seed made the
             # same command produce a different baseline on every rerun.
@@ -375,7 +383,7 @@ def score(
         feats2 = encode(encoder, t2, norm)
         if aef_mode == "none":
             logits = head(feats1, feats2, output_size=(512, 512))
-        elif aef_mode == "pair":
+        elif aef_mode in ("pair", "pair_zero"):
             logits = head(
                 feats1,
                 feats2,
@@ -414,13 +422,17 @@ def main() -> int:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--aef-root", type=Path, default=None)
     parser.add_argument("--aef-root-t2", type=Path, default=None)
-    parser.add_argument("--aef-mode", choices=("none", "real", "zero", "pair"), default="none")
+    parser.add_argument(
+        "--aef-mode",
+        choices=("none", "real", "zero", "pair", "pair_zero"),
+        default="none",
+    )
     parser.add_argument("--inject", choices=("mlp", "film", "adaln", "gate"), default="mlp")
     parser.add_argument(
         "--aef-scenes", type=Path, default=Path("/geodata/cd_dataset/raw/scenes.json")
     )
     args = parser.parse_args()
-    if args.aef_mode != "none" and args.aef_root is None:
+    if args.aef_mode in ("real", "zero", "pair") and args.aef_root is None:
         parser.error("--aef-mode real/zero/pair needs --aef-root")
     if args.aef_mode == "pair" and args.aef_root_t2 is None:
         parser.error("--aef-mode pair needs --aef-root-t2")
@@ -452,7 +464,7 @@ def main() -> int:
 
     if args.aef_mode == "none":
         head = ChangeHead().to(device)
-    elif args.aef_mode == "pair":
+    elif args.aef_mode in ("pair", "pair_zero"):
         head = ChangeHeadAEFPair(args.inject).to(device)
     else:
         head = ChangeHeadAEF(args.inject).to(device)
@@ -490,7 +502,7 @@ def main() -> int:
             feats2 = encode(encoder, t2, norm)
             if args.aef_mode == "none":
                 logits = head(feats1, feats2, output_size=(512, 512))
-            elif args.aef_mode == "pair":
+            elif args.aef_mode in ("pair", "pair_zero"):
                 logits = head(
                     feats1,
                     feats2,
