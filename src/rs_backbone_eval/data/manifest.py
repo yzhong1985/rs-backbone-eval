@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import uuid
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -230,6 +232,18 @@ def require_no_group_leakage(path: Path, task_id: str, max_groups: int = 10) -> 
 
 def _canonical_row(sample: ManifestSample) -> str:
     return json.dumps(sample.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+
+
+def staging_manifest_path(out_dir: Path) -> Path:
+    """Unique staging path that the dispatcher's ``*.jsonl`` scan cannot select.
+
+    ``latest_manifest`` sorts ``manifest_dir.glob("*.jsonl")``. A staging file
+    ending in ``.jsonl`` was therefore a valid dispatch target while it was
+    still being audited (review 2026-12-12). Keep it in the same directory for
+    an atomic rename, but use a hidden, unique, non-``.jsonl`` name.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir / f".manifest-{os.getpid()}-{uuid.uuid4().hex}.tmp"
 
 
 def write_manifest(path: Path, samples: Iterable[ManifestSample]) -> str:

@@ -5,8 +5,14 @@ from pathlib import Path
 import pytest
 
 from rs_backbone_eval.contracts import WorkerRequest
-from rs_backbone_eval.data.manifest import write_manifest
-from rs_backbone_eval.dispatch import DispatchError, dispatch, plan_dispatch, write_request
+from rs_backbone_eval.data.manifest import staging_manifest_path, write_manifest
+from rs_backbone_eval.dispatch import (
+    DispatchError,
+    dispatch,
+    latest_manifest,
+    plan_dispatch,
+    write_request,
+)
 from rs_backbone_eval.paths import RuntimePaths
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +48,17 @@ def paths(tmp_path: Path, make_row) -> RuntimePaths:
         cache_root=tmp_path / "cache",
         config_root=ROOT / "configs",
     )
+
+
+def test_latest_manifest_ignores_a_staging_file(tmp_path: Path, make_row) -> None:
+    directory = tmp_path / "manifests" / "T3"
+    staging = staging_manifest_path(directory)
+    write_manifest(staging, [make_row("one", "fire-a", "train")])
+    with pytest.raises(DispatchError, match="no manifest found"):
+        latest_manifest(tmp_path, "T3")
+    published = directory / "abc.jsonl"
+    write_manifest(published, [make_row("one", "fire-a", "train")])
+    assert latest_manifest(tmp_path, "T3") == published
 
 
 def bare_paths(tmp_path: Path) -> RuntimePaths:

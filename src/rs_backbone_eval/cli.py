@@ -13,7 +13,12 @@ from rich.table import Table
 
 from .contracts import RunRecord
 from .data.datasets import builder_for
-from .data.manifest import audit_manifest, audit_task_manifest, write_manifest
+from .data.manifest import (
+    audit_manifest,
+    audit_task_manifest,
+    staging_manifest_path,
+    write_manifest,
+)
 from .downloads import DownloadManager
 from .paths import RuntimePaths
 from .registry import Registry
@@ -203,15 +208,13 @@ def build_manifest(
         raise typer.Exit(code=1) from exc
 
     out_dir = data / "manifests" / task_spec.task_id
-    staging = out_dir / ".building.jsonl"
+    # Audit the staging file before it can be selected by the dispatcher. The
+    # staging name must not end in .jsonl (latest_manifest globs *.jsonl).
+    staging = staging_manifest_path(out_dir)
     digest = write_manifest(staging, samples)
     final = out_dir / f"{digest}.jsonl"
-    if final.exists():
-        staging.unlink(missing_ok=True)
-    else:
-        staging.replace(final)
 
-    audit = audit_task_manifest(final, task_spec)
+    audit = audit_task_manifest(staging, task_spec)
     strict_errors = audit.error_count - len(audit.leakage)
     table = Table("Item", "Value")
     table.add_row("task", task)
@@ -230,7 +233,12 @@ def build_manifest(
         if not any(error.startswith(prefix) for prefix in ("leakage",)):
             console.print(f"[red]- {error}[/red]")
     if strict_errors:
+        staging.unlink(missing_ok=True)
         raise typer.Exit(code=1)
+    if final.exists():
+        staging.unlink(missing_ok=True)
+    else:
+        staging.replace(final)
 
 
 @app.command("subset-manifest")

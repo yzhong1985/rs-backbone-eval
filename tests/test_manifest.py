@@ -8,6 +8,7 @@ from rs_backbone_eval.data.manifest import (
     ManifestRowError,
     audit_manifest,
     require_no_group_leakage,
+    staging_manifest_path,
 )
 
 
@@ -32,6 +33,16 @@ def sample(sample_id: str, group_id: str, split: str) -> dict:
 
 def write_manifest(path: Path, rows: list[dict]) -> None:
     path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+
+
+def test_staging_manifest_is_unique_hidden_and_not_a_dispatch_target(tmp_path: Path) -> None:
+    first = staging_manifest_path(tmp_path)
+    second = staging_manifest_path(tmp_path)
+    assert first.parent == tmp_path and second.parent == tmp_path
+    assert first != second
+    assert first.suffix != ".jsonl"
+    assert first.name.startswith(".")
+    assert list(tmp_path.glob("*.jsonl")) == []
 
 
 def test_manifest_audit_accepts_grouped_split(tmp_path: Path) -> None:

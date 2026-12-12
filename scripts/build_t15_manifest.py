@@ -15,7 +15,11 @@ import json
 from pathlib import Path
 
 from rs_backbone_eval.contracts import ManifestSample
-from rs_backbone_eval.data.manifest import audit_task_manifest, write_manifest
+from rs_backbone_eval.data.manifest import (
+    audit_task_manifest,
+    staging_manifest_path,
+    write_manifest,
+)
 from rs_backbone_eval.registry import Registry
 
 ROOT = Path("/geodata/cd_dataset")
@@ -84,24 +88,26 @@ def main() -> int:
         for t in Registry(Path(__file__).resolve().parents[1] / "configs").tasks()
         if t.task_id == "T15"
     )
-    temp = args.out_dir / "_build.jsonl"
-    digest = write_manifest(temp, samples)
-    # Audit the staged file before publishing it. The old order replaced the
-    # final manifest first and only then reported audit errors, so an invalid
-    # manifest would already be visible to dispatch/audit (review 2026-12-12).
-    audit = audit_task_manifest(temp, task)
-    print(f"scenes {len(b3)} tiles {len(samples)} sha {digest}")
-    print("audit valid", audit.valid, "splits", dict(audit.split_counts))
-    for error in audit.all_errors():
-        print("ERROR", error)
-    if not audit.valid:
+    # The staging name must not end in .jsonl: latest_manifest globs *.jsonl
+    # and could select it while the audit is still running. Audit first, then
+    # atomically rename inside the same directory.
+    temp = staging_manifest_path(args.out_dir)
+    try:
+        digest = write_manifest(temp, samples)
+        audit = audit_task_manifest(temp, task)
+        print(f"scenes {len(b3)} tiles {len(samples)} sha {digest}")
+        print("audit valid", audit.valid, "splits", dict(audit.split_counts))
+        for error in audit.all_errors():
+            print("ERROR", error)
+        if not audit.valid:
+            print("refusing to publish an invalid manifest")
+            return 1
+        final = args.out_dir / f"{digest}.jsonl"
+        temp.replace(final)
+        print(final)
+        return 0
+    finally:
         temp.unlink(missing_ok=True)
-        print("refusing to publish an invalid manifest")
-        return 1
-    final = args.out_dir / f"{digest}.jsonl"
-    temp.replace(final)
-    print(final)
-    return 0
 
 
 if __name__ == "__main__":
