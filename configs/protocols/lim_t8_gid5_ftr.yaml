@@ -3,6 +3,7 @@ protocol_id: lim_t8_gid5_ftr
 # AEF 2017 input injected at stage 3/4 through the zero-initialised MLP
 # injector. FT-R vs FT-B0 therefore differs only in the AEF input, at the same
 # five-class label space. Panel: diagnostic; never a headline/D1 cell.
+# Seed 42 is the paired control for the FT-R versus FT-B0 comparison.
 regime: full_finetune
 train_backbone: true
 train_head: true
@@ -10,7 +11,7 @@ train_input_adapter: true
 panel: diagnostic
 label_scheme: gid5
 aef_year: 2017
-seeds: [17]
+seeds: [17, 42]
 learning_rate: 0.001
 backbone_learning_rate: 0.00005
 epochs: 50

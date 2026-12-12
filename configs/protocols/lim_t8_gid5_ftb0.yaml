@@ -4,14 +4,15 @@ protocol_id: lim_t8_gid5_ftb0
 # 24 FBP classes are merged into the five GID parent classes (built-up,
 # farmland, forest, meadow, water). Snow and bareland were unlabelled in
 # GID-5/GID-15 and only annotated by FBP, so they map to ignore. Panel:
-# diagnostic; never a headline/D1 cell.
+# diagnostic; never a headline/D1 cell. Seed 42 is the paired control for
+# confirming the AdaLN seed-17 delta (review 2026-12-12).
 regime: full_finetune
 train_backbone: true
 train_head: true
 train_input_adapter: true
 panel: diagnostic
 label_scheme: gid5
-seeds: [17]
+seeds: [17, 42]
 learning_rate: 0.001
 backbone_learning_rate: 0.00005
 epochs: 50
