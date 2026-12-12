@@ -9,6 +9,11 @@ re-use of the repo's change-detection architecture on the new data.
 This is a standalone diagnostic, not a ledger run: it writes metrics and the
 best head to --out. It uses the T15 manifest built by
 scripts/build_t15_manifest.py.
+
+With ``--aef-mode real|zero`` the change head gets the same T8-style deep
+residual injectors (MLP / FiLM / AdaLN / Gate) conditioned on the scene's 2017
+AEF grid; ``zero`` is the constant-input control. ``none`` keeps the image-only
+B0 baseline.
 """
 
 from __future__ import annotations
@@ -17,13 +22,16 @@ import argparse
 import json
 import os
 import random
+import re
 import sys
 import time
 from pathlib import Path
 
 import numpy as np
+import rasterio
 import torch
 from PIL import Image
+from rasterio.warp import transform as warp_transform
 from torch.utils.data import DataLoader, Dataset
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,10 +39,12 @@ for extra in (ROOT / "src", ROOT / "workers/lim/src"):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
 
+from lim_worker.arms import AEF_DIM, ConditionInjector, ZeroInjector  # noqa: E402
 from lim_worker.mit import load_encoder, mit_huge  # noqa: E402
 from lim_worker.t14 import (  # noqa: E402
     ChangeHead,
     Normalisation,
+    change_features,
     change_loss,
     change_scores,
     encode,
@@ -44,6 +54,92 @@ from rs_backbone_eval.evaluation.confusion import ConfusionMatrix  # noqa: E402
 
 TASK = "T15"
 CLASSES = 2
+AEF_SIZE = 16
+AEF_DEEP_LEVELS = (2, 3)
+AEF_TILE_RE = re.compile(r"__y(\d+)_x(\d+)$")
+# Shared across the train/validation/test datasets in one process: a scene's
+# 10 m AEF grid is ~10-20 MB, and the three DataLoaders would otherwise keep
+# three copies.
+_AEF_GRIDS: dict[tuple[Path, str], np.ndarray] = {}
+
+
+def tile_offset(sample_id: str) -> tuple[int, int]:
+    """``...__y00123_x00456`` -> (row, col) on the raw scene raster."""
+    match = AEF_TILE_RE.search(sample_id)
+    if match is None:
+        raise ValueError(f"{sample_id}: cannot parse tile row/col")
+    return int(match.group(1)), int(match.group(2))
+
+
+class AefGeometry:
+    """Map each 512 px b3 tile to a crop of its scene's 10 m AEF grid."""
+
+    def __init__(self, rows: list[dict], aef_root: Path, scenes_path: Path):
+        self.aef_root = aef_root
+        self.boxes: dict[str, tuple[int, int, int, int]] = {}
+        self.meta: dict[str, dict] = {}
+        scenes = json.loads(scenes_path.read_text(encoding="utf-8"))
+        raw_paths = {
+            row["scene"]: scenes_path.parent / row["A"]
+            for row in scenes
+            if row.get("batch") == "b3"
+        }
+        transforms: dict[str, tuple] = {}
+        for row in rows:
+            scene = row["group_id"]
+            if scene not in raw_paths:
+                raise FileNotFoundError(f"no raw scene path for {scene}")
+            if scene not in transforms:
+                with rasterio.open(raw_paths[scene]) as image:
+                    if image.crs is None:
+                        raise ValueError(f"{scene}: raw image has no CRS")
+                    transforms[scene] = (image.transform, image.crs)
+            if scene not in self.meta:
+                key = (self.aef_root, scene)
+                with np.load(self.aef_root / f"{scene}.npz") as payload:
+                    if key not in _AEF_GRIDS:
+                        _AEF_GRIDS[key] = payload["features"].astype(np.float16)
+                    self.meta[scene] = {
+                        "crs": str(payload["crs"]),
+                        "east0": float(payload["east0"]),
+                        "north0": float(payload["north0"]),
+                    }
+            transform, raw_crs = transforms[scene]
+            self.boxes[row["sample_id"]] = self._crop_box(
+                row["sample_id"], scene, transform, raw_crs
+            )
+
+    def _crop_box(
+        self, sample_id: str, scene: str, transform, raw_crs
+    ) -> tuple[int, int, int, int]:
+        y, x = tile_offset(sample_id)
+        corners_x = np.array([x, x + 512, x, x + 512], dtype=np.float64)
+        corners_y = np.array([y, y, y + 512, y + 512], dtype=np.float64)
+        px = transform * (corners_x, corners_y)
+        meta = self.meta[scene]
+        east, north = warp_transform(raw_crs, meta["crs"], px[0], px[1])
+        col0 = int(np.floor((min(east) - meta["east0"]) / 10.0))
+        col1 = int(np.ceil((max(east) - meta["east0"]) / 10.0)) + 1
+        row0 = int(np.floor((min(north) - meta["north0"]) / 10.0))
+        row1 = int(np.ceil((max(north) - meta["north0"]) / 10.0)) + 1
+        grid = _AEF_GRIDS[(self.aef_root, scene)]
+        height, width = grid.shape[1:]
+        row0, row1 = max(0, row0), min(height, row1)
+        col0, col1 = max(0, col0), min(width, col1)
+        if row1 <= row0 or col1 <= col0:
+            raise ValueError(f"{sample_id}: AEF crop is empty")
+        return row0, row1, col0, col1
+
+    def codes(self, sample_id: str, mode: str) -> np.ndarray:
+        if mode == "zero":
+            return np.zeros((AEF_DIM, AEF_SIZE, AEF_SIZE), dtype=np.float16)
+        scene = sample_id.split("__", 1)[0]
+        grid = _AEF_GRIDS[(self.aef_root, scene)]
+        row0, row1, col0, col1 = self.boxes[sample_id]
+        crop = grid[:, row0:row1, col0:col1].astype(np.float32)
+        rows = np.linspace(0, crop.shape[1] - 1, AEF_SIZE).round().astype(int)
+        cols = np.linspace(0, crop.shape[2] - 1, AEF_SIZE).round().astype(int)
+        return crop[:, rows][:, :, cols].astype(np.float16)
 
 
 def rows_by_split(manifest: Path) -> dict[str, list[dict]]:
@@ -59,12 +155,28 @@ def rows_by_split(manifest: Path) -> dict[str, list[dict]]:
 
 
 class ChangeTiles(Dataset):
-    def __init__(self, rows: list[dict], root: Path, *, train: bool, seed: int = 0):
+    def __init__(
+        self,
+        rows: list[dict],
+        root: Path,
+        *,
+        train: bool,
+        seed: int = 0,
+        aef_root: Path | None = None,
+        aef_mode: str = "none",
+        scenes_path: Path | None = None,
+    ):
         self.rows = rows
         self.root = root
         self.train = train
         self.seed = seed
         self.epoch = 0
+        self.aef_mode = aef_mode
+        self.geometry = None
+        if aef_mode != "none":
+            if aef_root is None or scenes_path is None:
+                raise ValueError("AEF arms need --aef-root and --aef-scenes")
+            self.geometry = AefGeometry(rows, aef_root, scenes_path)
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -74,38 +186,124 @@ class ChangeTiles(Dataset):
         a = np.asarray(Image.open(self.root / row["image_paths"][0]).convert("RGB"))
         b = np.asarray(Image.open(self.root / row["image_paths"][1]).convert("RGB"))
         mask = np.asarray(Image.open(self.root / row["label_path"]).convert("L"))
+        aef = (
+            None if self.geometry is None else self.geometry.codes(row["sample_id"], self.aef_mode)
+        )
         if self.train:
             # Deterministic per (seed, epoch, tile): a wall-clock seed made the
             # same command produce a different baseline on every rerun.
             rng = random.Random(f"{self.seed}-{self.epoch}-{index}")
             if rng.random() < 0.5:
                 a, b, mask = a[:, ::-1], b[:, ::-1], mask[:, ::-1]
+                if aef is not None:
+                    aef = aef[:, :, ::-1]
             if rng.random() < 0.5:
                 a, b, mask = a[::-1], b[::-1], mask[::-1]
+                if aef is not None:
+                    aef = aef[:, ::-1, :]
             k = rng.randrange(4)
             if k:
                 a = np.rot90(a, k)
                 b = np.rot90(b, k)
                 mask = np.rot90(mask, k)
-        return {
+                if aef is not None:
+                    aef = np.rot90(aef, k, axes=(1, 2))
+        sample = {
             "t1": torch.from_numpy(np.ascontiguousarray(a.transpose(2, 0, 1))),
             "t2": torch.from_numpy(np.ascontiguousarray(b.transpose(2, 0, 1))),
             "label": torch.from_numpy(np.ascontiguousarray(mask.astype(np.int64))),
             "index": index,
         }
+        if aef is not None:
+            sample["aef"] = torch.from_numpy(np.ascontiguousarray(aef))
+        return sample
+
+
+class ChangeHeadAEF(ChangeHead):
+    """Change head with a T8-style AEF residual injector on deep levels.
+
+    The AEF prior is static, so it conditions the Siamese feature difference;
+    ``mlp`` starts as the identity (last conv zeroed), ``film``/``adaln``/``gate``
+    start as the identity by construction. With AEF=0 the arm is B0.
+    """
+
+    def __init__(self, inject: str, deep_levels: tuple[int, ...] = AEF_DEEP_LEVELS):
+        super().__init__()
+        self.inject_mode = inject
+        self.deep_levels = deep_levels
+        if inject == "mlp":
+            self.injectors = torch.nn.ModuleDict(
+                {
+                    str(level): ZeroInjector(AEF_DIM, self.head.in_channels[level], "mlp")
+                    for level in deep_levels
+                }
+            )
+        elif inject in ("gate", "film", "adaln"):
+            self.injectors = torch.nn.ModuleDict(
+                {
+                    str(level): ConditionInjector(AEF_DIM, self.head.in_channels[level], inject)
+                    for level in deep_levels
+                }
+            )
+        else:
+            raise ValueError(f"unknown inject mode {inject!r}")
+
+    def forward(self, feats1, feats2, aef, output_size=None):
+        diff = change_features(feats1, feats2)
+        # AEF grids are stored as float16 on disk; the head runs in float32.
+        aef = aef.float()
+        for level in self.deep_levels:
+            if self.inject_mode == "mlp":
+                diff[level] = diff[level] + self.injectors[str(level)](aef, diff[level].shape[-2:])
+            else:
+                diff[level] = diff[level] + self.injectors[str(level)](aef, diff[level])
+        return self.head(diff, output_size=output_size)
 
 
 @torch.no_grad()
-def score(encoder, head, norm, rows, root, batch: int, workers: int) -> dict:
+def score(
+    encoder,
+    head,
+    norm,
+    rows,
+    root,
+    batch: int,
+    workers: int,
+    *,
+    aef_root: Path | None = None,
+    aef_mode: str = "none",
+    scenes_path: Path | None = None,
+) -> dict:
     # Validation and test must run with dropout off.  Leaving the head in train
     # mode made two scores of the same weights disagree (review 2026-12-12 P1).
     head.eval()
-    loader = DataLoader(ChangeTiles(rows, root, train=False), batch_size=batch, num_workers=workers)
+    loader = DataLoader(
+        ChangeTiles(
+            rows,
+            root,
+            train=False,
+            aef_root=aef_root,
+            aef_mode=aef_mode,
+            scenes_path=scenes_path,
+        ),
+        batch_size=batch,
+        num_workers=workers,
+    )
     matrix = ConfusionMatrix(CLASSES)
     for batch_data in loader:
         t1 = batch_data["t1"]
         t2 = batch_data["t2"]
-        logits = head(encode(encoder, t1, norm), encode(encoder, t2, norm), output_size=(512, 512))
+        feats1 = encode(encoder, t1, norm)
+        feats2 = encode(encoder, t2, norm)
+        if aef_mode == "none":
+            logits = head(feats1, feats2, output_size=(512, 512))
+        else:
+            logits = head(
+                feats1,
+                feats2,
+                batch_data["aef"].to(feats1[0].device),
+                output_size=(512, 512),
+            )
         pred = logits.argmax(dim=1).cpu().numpy()
         truth = batch_data["label"].numpy()
         matrix.update(truth, pred)
@@ -128,7 +326,15 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--aef-root", type=Path, default=None)
+    parser.add_argument("--aef-mode", choices=("none", "real", "zero"), default="none")
+    parser.add_argument("--inject", choices=("mlp", "film", "adaln", "gate"), default="mlp")
+    parser.add_argument(
+        "--aef-scenes", type=Path, default=Path("/geodata/cd_dataset/raw/scenes.json")
+    )
     args = parser.parse_args()
+    if args.aef_mode != "none" and args.aef_root is None:
+        parser.error("--aef-mode real/zero needs --aef-root")
 
     if not args.checkpoint.is_file():
         raise FileNotFoundError(f"LIM checkpoint not found: {args.checkpoint}")
@@ -155,8 +361,20 @@ def main() -> int:
         encoder = encoder.half()
     norm = Normalisation(device, dtype)
 
-    head = ChangeHead().to(device)
-    train_set = ChangeTiles(splits["train"], args.data_root, train=True, seed=args.seed)
+    head = (
+        ChangeHead().to(device)
+        if args.aef_mode == "none"
+        else ChangeHeadAEF(args.inject).to(device)
+    )
+    train_set = ChangeTiles(
+        splits["train"],
+        args.data_root,
+        train=True,
+        seed=args.seed,
+        aef_root=args.aef_root,
+        aef_mode=args.aef_mode,
+        scenes_path=args.aef_scenes,
+    )
     loader = DataLoader(
         train_set,
         batch_size=args.batch,
@@ -177,9 +395,17 @@ def main() -> int:
             t1 = batch_data["t1"]
             t2 = batch_data["t2"]
             target = batch_data["label"].to(device)
-            logits = head(
-                encode(encoder, t1, norm), encode(encoder, t2, norm), output_size=(512, 512)
-            )
+            feats1 = encode(encoder, t1, norm)
+            feats2 = encode(encoder, t2, norm)
+            if args.aef_mode == "none":
+                logits = head(feats1, feats2, output_size=(512, 512))
+            else:
+                logits = head(
+                    feats1,
+                    feats2,
+                    batch_data["aef"].to(device),
+                    output_size=(512, 512),
+                )
             loss = change_loss(logits, target, None, args.change_weight)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -187,7 +413,16 @@ def main() -> int:
             scheduler.step()
             total += float(loss.detach())
         val = score(
-            encoder, head, norm, splits["validation"], args.data_root, args.batch, args.workers
+            encoder,
+            head,
+            norm,
+            splits["validation"],
+            args.data_root,
+            args.batch,
+            args.workers,
+            aef_root=args.aef_root,
+            aef_mode=args.aef_mode,
+            scenes_path=args.aef_scenes,
         )
         print(
             f"epoch {epoch + 1}: loss {total / max(len(loader), 1):.4f} "
@@ -210,7 +445,18 @@ def main() -> int:
         raise RuntimeError("training produced no validation-best checkpoint")
     selected = torch.load(best_path, map_location=device, weights_only=True)
     head.load_state_dict(selected["head"])
-    test = score(encoder, head, norm, splits["test"], args.data_root, args.batch, args.workers)
+    test = score(
+        encoder,
+        head,
+        norm,
+        splits["test"],
+        args.data_root,
+        args.batch,
+        args.workers,
+        aef_root=args.aef_root,
+        aef_mode=args.aef_mode,
+        scenes_path=args.aef_scenes,
+    )
     result = {
         "task": TASK,
         "manifest": str(args.manifest),
@@ -220,6 +466,9 @@ def main() -> int:
         "lr": args.lr,
         "change_weight": args.change_weight,
         "seed": args.seed,
+        "aef_mode": args.aef_mode,
+        "inject": args.inject if args.aef_mode != "none" else None,
+        "aef_root": str(args.aef_root) if args.aef_root is not None else None,
         "train_tiles": len(splits["train"]),
         "val_tiles": len(splits["validation"]),
         "test_tiles": len(splits["test"]),
