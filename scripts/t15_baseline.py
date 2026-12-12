@@ -100,10 +100,17 @@ class AefGeometry:
                 with np.load(self.aef_root / f"{scene}.npz") as payload:
                     if key not in _AEF_GRIDS:
                         _AEF_GRIDS[key] = payload["features"].astype(np.float16)
+                    fallback = float(payload["cell"])
                     self.meta[scene] = {
                         "crs": str(payload["crs"]),
                         "east0": float(payload["east0"]),
                         "north0": float(payload["north0"]),
+                        "cell_x": float(payload["cell_x"])
+                        if "cell_x" in payload.files
+                        else fallback,
+                        "cell_y": float(payload["cell_y"])
+                        if "cell_y" in payload.files
+                        else fallback,
                     }
             transform, raw_crs = transforms[scene]
             self.boxes[row["sample_id"]] = self._crop_box(
@@ -119,10 +126,10 @@ class AefGeometry:
         px = transform * (corners_x, corners_y)
         meta = self.meta[scene]
         east, north = warp_transform(raw_crs, meta["crs"], px[0], px[1])
-        col0 = int(np.floor((min(east) - meta["east0"]) / 10.0))
-        col1 = int(np.ceil((max(east) - meta["east0"]) / 10.0)) + 1
-        row0 = int(np.floor((min(north) - meta["north0"]) / 10.0))
-        row1 = int(np.ceil((max(north) - meta["north0"]) / 10.0)) + 1
+        col0 = int(np.floor((min(east) - meta["east0"]) / meta["cell_x"]))
+        col1 = int(np.ceil((max(east) - meta["east0"]) / meta["cell_x"])) + 1
+        row0 = int(np.floor((min(north) - meta["north0"]) / meta["cell_y"]))
+        row1 = int(np.ceil((max(north) - meta["north0"]) / meta["cell_y"])) + 1
         grid = _AEF_GRIDS[(self.aef_root, scene)]
         height, width = grid.shape[1:]
         row0, row1 = max(0, row0), min(height, row1)

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Extract 2017 AEF 10 m grids for the T15 b3 scenes.
+"""Extract annual AEF grids for the T15 b3 scenes.
 
 The T8 AEF tile store only covers UTM 44-46N, while b3 is 47-52N. This samples
-the official 2017 AEF COGs (via /vsicurl) onto a 10 m UTM grid covering each
-raw b3 scene, and writes ``<out>/<scene>.npz`` with the decoded float features,
-the grid origin and the CRS. It is resumable: an existing scene with the same
-year is skipped.
+the official AEF COGs (via /vsicurl) onto a UTM grid covering each raw b3
+scene, and writes ``<out>/<scene>.npz`` with the decoded float features, the
+grid origin and the CRS. It is resumable: an existing scene with the same year
+is skipped. ``--cell-size 10`` reads full resolution; larger cells read the COG
+overviews, which is the practical route for the requester-pays 2025 COGs.
 
 Run in a worker environment with pyarrow + rasterio:
 
@@ -25,6 +26,7 @@ from pathlib import Path
 
 import numpy as np
 import rasterio
+from rasterio.enums import Resampling
 from rasterio.warp import transform as warp_transform
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,12 +43,50 @@ def zone_of(lon: float) -> int:
     return int((lon + 180.0) // 6.0) + 1
 
 
+def read_aef_overview(
+    cog_path: str, e0: float, n0: float, e1: float, n1: float, cell: float
+) -> tuple[np.ndarray, float, float]:
+    """Read a coarse AEF grid through the COG overviews.
+
+    The 2025 COGs are requester-pays and full-resolution range reads are far
+    too slow for a scene; a 40 m overview read is a few seconds. Returns
+    ``[64, h, w]`` south-up features plus the effective cell sizes.
+    """
+    url = cog_path.replace("gs://", "https://storage.googleapis.com/")
+    width = max(1, round((e1 - e0) / cell))
+    height = max(1, round((n1 - n0) / cell))
+    with (
+        rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", VSI_CACHE="TRUE"),
+        rasterio.open("/vsicurl/" + url) as dataset,
+    ):
+        rows, cols = rasterio.transform.rowcol(
+            dataset.transform, [e0, e1, e0, e1], [n0, n0, n1, n1]
+        )
+        row0, row1 = int(min(rows)), int(max(rows)) + 1
+        col0, col1 = int(min(cols)), int(max(cols)) + 1
+        window = rasterio.windows.Window(col0, row0, max(1, col1 - col0), max(1, row1 - row0))
+        block = dataset.read(
+            window=window,
+            out_shape=(64, height, width),
+            resampling=Resampling.nearest,
+        )
+    # COG rows are north-up; the t15 grid convention is row 0 = south.
+    block = block[:, ::-1, :].astype(np.float16)
+    return block, (e1 - e0) / width, (n1 - n0) / height
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--scenes", type=Path, default=Path("/geodata/cd_dataset/raw/scenes.json"))
     ap.add_argument("--raw", type=Path, default=Path("/geodata/cd_dataset/raw"))
     ap.add_argument("--out", type=Path, default=Path("/home/yzhong/rs-eval-cache/t15-aef2017"))
     ap.add_argument("--year", type=int, default=2017)
+    ap.add_argument(
+        "--cell-size",
+        type=float,
+        default=10.0,
+        help="10 m uses full resolution; >10 m reads COG overviews (2025)",
+    )
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args()
@@ -80,12 +120,13 @@ def main() -> int:
         zone = zone_of(float(np.mean(lon)))
         epsg = f"EPSG:{32600 + zone}"
         east, north = warp_transform("EPSG:4326", epsg, lon, lat)
-        e0 = float(np.floor(np.min(east) / 10) * 10)
-        n0 = float(np.floor(np.min(north) / 10) * 10)
-        e1 = float(np.ceil(np.max(east) / 10) * 10)
-        n1 = float(np.ceil(np.max(north) / 10) * 10)
-        xs = np.arange(e0, e1 + 10, 10, dtype=np.float64)
-        ys = np.arange(n0, n1 + 10, 10, dtype=np.float64)
+        cell = float(args.cell_size)
+        e0 = float(np.floor(np.min(east) / cell) * cell)
+        n0 = float(np.floor(np.min(north) / cell) * cell)
+        e1 = float(np.ceil(np.max(east) / cell) * cell)
+        n1 = float(np.ceil(np.max(north) / cell) * cell)
+        xs = np.arange(e0, e1 + cell, cell, dtype=np.float64)
+        ys = np.arange(n0, n1 + cell, cell, dtype=np.float64)
         grid_x, grid_y = np.meshgrid(xs, ys)
         zone_name = f"{zone}N"
         with lock:
@@ -98,16 +139,24 @@ def main() -> int:
         if entry is None:
             return {"scene": name, "skipped": "no AEF tile"}
         t = time.time()
-        features, aef_meta = read_aef_window(entry["path"], grid_x.ravel(), grid_y.ravel())
-        h, w = len(ys), len(xs)
-        # read_aef_window already returns decoded float features (not int8 codes).
-        codes = features.reshape(64, h, w).astype(np.float16)
+        if cell <= 10:
+            features, aef_meta = read_aef_window(entry["path"], grid_x.ravel(), grid_y.ravel())
+            h, w = len(ys), len(xs)
+            # read_aef_window already returns decoded float features (not int8 codes).
+            codes = features.reshape(64, h, w).astype(np.float16)
+            cell_x, cell_y = cell, cell
+        else:
+            codes, cell_x, cell_y = read_aef_overview(entry["path"], e0, n0, e1, n1, cell)
+            h, w = codes.shape[1:]
+            aef_meta = {"valid_share": 1.0}
         np.savez_compressed(
             target,
             features=codes,
             east0=e0,
             north0=n0,
-            cell=10.0,
+            cell=cell,
+            cell_x=cell_x,
+            cell_y=cell_y,
             crs=epsg,
             scene=name,
         )
