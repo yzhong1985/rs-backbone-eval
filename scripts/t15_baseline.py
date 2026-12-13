@@ -31,6 +31,7 @@ from pathlib import Path
 import numpy as np
 import rasterio
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from rasterio.warp import transform as warp_transform
 from torch.utils.data import DataLoader, Dataset
@@ -344,6 +345,30 @@ class ChangeHeadAEFPair(ChangeHead):
         return self.head(change_features(feats1, feats2), output_size=output_size)
 
 
+class ChangeHeadAux(ChangeHead):
+    """B0 change head plus an AEF-prediction auxiliary head on the deep diff.
+
+    The aux head is trained to predict the static AEF grid from the change
+    feature and is discarded at inference; the change head itself is
+    image-only. ``aux_shuffle`` breaks the tile/target pairing as a content
+    control without changing the loss or the inference graph.
+    """
+
+    def __init__(self, aux_dim: int = AEF_DIM):
+        super().__init__()
+        self.aux = torch.nn.Conv2d(self.head.in_channels[-1], aux_dim, 1)
+
+    def forward(self, feats1, feats2, output_size=None, return_aux: bool = False):
+        diff = change_features(feats1, feats2)
+        logits = self.head(diff, output_size=output_size)
+        if not return_aux:
+            return logits
+        aux = self.aux(diff[-1])
+        if aux.shape[-2:] != (AEF_SIZE, AEF_SIZE):
+            aux = F.interpolate(aux, size=(AEF_SIZE, AEF_SIZE), mode="bilinear")
+        return logits, aux
+
+
 @torch.no_grad()
 def score(
     encoder,
@@ -358,17 +383,19 @@ def score(
     aef_mode: str = "none",
     scenes_path: Path | None = None,
     aef_root_t2: Path | None = None,
+    aux_aef: bool = False,
 ) -> dict:
     # Validation and test must run with dropout off.  Leaving the head in train
     # mode made two scores of the same weights disagree (review 2026-12-12 P1).
     head.eval()
+    dataset_mode = "real" if aux_aef else aef_mode
     loader = DataLoader(
         ChangeTiles(
             rows,
             root,
             train=False,
             aef_root=aef_root,
-            aef_mode=aef_mode,
+            aef_mode=dataset_mode,
             scenes_path=scenes_path,
             aef_root_t2=aef_root_t2,
         ),
@@ -381,7 +408,7 @@ def score(
         t2 = batch_data["t2"]
         feats1 = encode(encoder, t1, norm)
         feats2 = encode(encoder, t2, norm)
-        if aef_mode == "none":
+        if aux_aef or aef_mode == "none":
             logits = head(feats1, feats2, output_size=(512, 512))
         elif aef_mode in ("pair", "pair_zero"):
             logits = head(
@@ -428,6 +455,9 @@ def main() -> int:
         default="none",
     )
     parser.add_argument("--inject", choices=("mlp", "film", "adaln", "gate"), default="mlp")
+    parser.add_argument("--aux-aef", action="store_true")
+    parser.add_argument("--aux-weight", type=float, default=0.1)
+    parser.add_argument("--aux-shuffle", action="store_true")
     parser.add_argument(
         "--aef-scenes", type=Path, default=Path("/geodata/cd_dataset/raw/scenes.json")
     )
@@ -436,6 +466,12 @@ def main() -> int:
         parser.error("--aef-mode real/zero/pair needs --aef-root")
     if args.aef_mode == "pair" and args.aef_root_t2 is None:
         parser.error("--aef-mode pair needs --aef-root-t2")
+    if args.aux_aef and args.aef_root is None:
+        parser.error("--aux-aef needs --aef-root")
+    if args.aux_aef and args.aef_mode != "none":
+        parser.error("--aux-aef is image-only; do not combine it with --aef-mode")
+    if args.aux_shuffle and not args.aux_aef:
+        parser.error("--aux-shuffle needs --aux-aef")
 
     if not args.checkpoint.is_file():
         raise FileNotFoundError(f"LIM checkpoint not found: {args.checkpoint}")
@@ -462,19 +498,22 @@ def main() -> int:
         encoder = encoder.half()
     norm = Normalisation(device, dtype)
 
-    if args.aef_mode == "none":
+    if args.aux_aef:
+        head = ChangeHeadAux().to(device)
+    elif args.aef_mode == "none":
         head = ChangeHead().to(device)
     elif args.aef_mode in ("pair", "pair_zero"):
         head = ChangeHeadAEFPair(args.inject).to(device)
     else:
         head = ChangeHeadAEF(args.inject).to(device)
+    dataset_mode = "real" if args.aux_aef else args.aef_mode
     train_set = ChangeTiles(
         splits["train"],
         args.data_root,
         train=True,
         seed=args.seed,
         aef_root=args.aef_root,
-        aef_mode=args.aef_mode,
+        aef_mode=dataset_mode,
         scenes_path=args.aef_scenes,
         aef_root_t2=args.aef_root_t2,
     )
@@ -500,8 +539,16 @@ def main() -> int:
             target = batch_data["label"].to(device)
             feats1 = encode(encoder, t1, norm)
             feats2 = encode(encoder, t2, norm)
-            if args.aef_mode == "none":
+            if args.aux_aef:
+                logits, aux = head(feats1, feats2, output_size=(512, 512), return_aux=True)
+                aux_target = batch_data["aef_t1"].to(device).float()
+                if args.aux_shuffle:
+                    aux_target = aux_target[torch.randperm(aux_target.shape[0], device=device)]
+                loss = change_loss(logits, target, None, args.change_weight)
+                loss = loss + args.aux_weight * F.mse_loss(aux, aux_target)
+            elif args.aef_mode == "none":
                 logits = head(feats1, feats2, output_size=(512, 512))
+                loss = change_loss(logits, target, None, args.change_weight)
             elif args.aef_mode in ("pair", "pair_zero"):
                 logits = head(
                     feats1,
@@ -510,6 +557,7 @@ def main() -> int:
                     batch_data["aef_t2"].to(device),
                     output_size=(512, 512),
                 )
+                loss = change_loss(logits, target, None, args.change_weight)
             else:
                 logits = head(
                     feats1,
@@ -517,7 +565,7 @@ def main() -> int:
                     batch_data["aef_t1"].to(device),
                     output_size=(512, 512),
                 )
-            loss = change_loss(logits, target, None, args.change_weight)
+                loss = change_loss(logits, target, None, args.change_weight)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
@@ -535,6 +583,7 @@ def main() -> int:
             aef_mode=args.aef_mode,
             scenes_path=args.aef_scenes,
             aef_root_t2=args.aef_root_t2,
+            aux_aef=args.aux_aef,
         )
         print(
             f"epoch {epoch + 1}: loss {total / max(len(loader), 1):.4f} "
@@ -569,6 +618,7 @@ def main() -> int:
         aef_mode=args.aef_mode,
         scenes_path=args.aef_scenes,
         aef_root_t2=args.aef_root_t2,
+        aux_aef=args.aux_aef,
     )
     result = {
         "task": TASK,
@@ -583,6 +633,9 @@ def main() -> int:
         "inject": args.inject if args.aef_mode != "none" else None,
         "aef_root": str(args.aef_root) if args.aef_root is not None else None,
         "aef_root_t2": str(args.aef_root_t2) if args.aef_root_t2 is not None else None,
+        "aux_aef": args.aux_aef,
+        "aux_weight": args.aux_weight if args.aux_aef else None,
+        "aux_shuffle": args.aux_shuffle,
         "train_tiles": len(splits["train"]),
         "val_tiles": len(splits["validation"]),
         "test_tiles": len(splits["test"]),
