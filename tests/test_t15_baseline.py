@@ -43,6 +43,21 @@ class _DropoutHead(torch.nn.Module):
         return torch.zeros(feats1[0].shape[0], 2, *output_size)
 
 
+def test_aef_crop_flips_the_south_up_storage_to_north_up() -> None:
+    module = load_t15_baseline()
+    root = Path("/tmp/t15-orientation-test")
+    scene = "scene"
+    grid = np.arange(64 * 4 * 4, dtype=np.float16).reshape(64, 4, 4)
+    module._AEF_GRIDS[(root, scene)] = grid
+    geometry = module.AefGeometry.__new__(module.AefGeometry)
+    geometry.aef_root = root
+    geometry.boxes = {f"{scene}__y00000_x00000": (0, 4, 0, 4)}
+    crop = geometry.full_crop(f"{scene}__y00000_x00000")
+    # storage row 0 is south; full_crop row 0 must be the old north row.
+    assert np.array_equal(crop[:, 0, :], grid[:, -1, :])
+    module._AEF_GRIDS.pop((root, scene))
+
+
 def test_focal_dice_is_invariant_to_a_shared_logit_shift() -> None:
     module = load_t15_baseline()
     torch.manual_seed(0)
