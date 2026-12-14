@@ -84,6 +84,29 @@ def overlay(base: np.ndarray, pred: np.ndarray, gt: np.ndarray) -> np.ndarray:
     return out.astype(np.uint8)
 
 
+def pca_rgb(aef: np.ndarray) -> np.ndarray:
+    """[N,64,16,16] AEF features -> [N,512,512,3] RGB from the first 3 PCs."""
+    n = aef.shape[0]
+    flat = aef.reshape(n * aef.shape[2] * aef.shape[3], aef.shape[1]).astype(np.float32)
+    centered = flat - flat.mean(axis=0, keepdims=True)
+    _, _, vt = np.linalg.svd(centered, full_matrices=False)
+    proj = (centered @ vt[:3].T).reshape(n, aef.shape[2], aef.shape[3], 3)
+    rgb = np.zeros_like(proj)
+    for channel in range(3):
+        lo, hi = np.percentile(proj[..., channel], [2, 98])
+        rgb[..., channel] = np.clip((proj[..., channel] - lo) / (hi - lo + 1e-6), 0, 1)
+    rgb = (rgb * 255).astype(np.uint8)
+    return np.stack(
+        [np.asarray(Image.fromarray(rgb[i]).resize((512, 512), Image.BILINEAR)) for i in range(n)]
+    )
+
+
+def blend(base: np.ndarray, pca: np.ndarray, alpha: float = 0.45) -> np.ndarray:
+    return ((1.0 - alpha) * base.astype(np.float32) + alpha * pca.astype(np.float32)).astype(
+        np.uint8
+    )
+
+
 def per_tile_f1(pred: np.ndarray, gt: np.ndarray) -> float:
     tp = int(((pred == 1) & (gt == 1)).sum())
     fp = int(((pred == 1) & (gt == 0)).sum())
@@ -165,6 +188,8 @@ def main() -> int:
         [torch.from_numpy(geom25.codes(row["sample_id"], "real")) for row in rows]
     ).to(device)
     zeros = torch.zeros_like(aef17)
+    pca17 = pca_rgb(aef17.cpu().numpy())
+    pca25 = pca_rgb(aef25.cpu().numpy())
 
     models = []
     for label, path, kind in MODELS:
@@ -187,7 +212,7 @@ def main() -> int:
         a = np.asarray(Image.open(DATA / row["image_paths"][0]).convert("RGB"))
         b = np.asarray(Image.open(DATA / row["image_paths"][1]).convert("RGB"))
         label = gt[index]
-        fig, axes = plt.subplots(2, 4, figsize=(20, 10), constrained_layout=True)
+        fig, axes = plt.subplots(3, 4, figsize=(20, 15), constrained_layout=True)
         axes = axes.ravel()
         axes[0].imshow(a)
         axes[0].set_title("pre (A)")
@@ -195,15 +220,48 @@ def main() -> int:
         axes[1].set_title("post (B)")
         axes[2].imshow(label, cmap="gray", vmin=0, vmax=1)
         axes[2].set_title("ground truth")
-        for ax, (name, _prob, pred) in zip(axes[3:], models, strict=False):
+        axes[3].imshow(pca17[index])
+        axes[3].set_title("AEF 2017 PCA")
+        axes[4].imshow(blend(b, pca17[index]))
+        axes[4].set_title("AEF 2017 PCA on post")
+        axes[5].imshow(pca25[index])
+        axes[5].set_title("AEF 2025 PCA")
+        axes[6].imshow(blend(b, pca25[index]))
+        axes[6].set_title("AEF 2025 PCA on post")
+        for offset, (name, _prob, pred) in enumerate(models):
             f1 = per_tile_f1(pred[index], label)
-            ax.imshow(overlay(b, pred[index], label))
-            ax.set_title(f"{name}\nF1={f1:.3f}")
+            axes[7 + offset].imshow(overlay(b, pred[index], label))
+            axes[7 + offset].set_title(f"{name}\nF1={f1:.3f}")
         for ax in axes:
             ax.axis("off")
         fig.suptitle(row["sample_id"], fontsize=12)
         fig.savefig(args.out / f"{index:02d}_{row['sample_id']}.png", dpi=140)
         plt.close(fig)
+
+    # AEF-only alignment sheet: does the coarse prior line up with the image?
+    fig, axes = plt.subplots(len(rows), 6, figsize=(24, 3.6 * len(rows)))
+    titles = [
+        "pre (A)",
+        "post (B)",
+        "AEF 2017 PCA",
+        "AEF 2017 PCA on post",
+        "AEF 2025 PCA",
+        "AEF 2025 PCA on post",
+    ]
+    for col, title in enumerate(titles):
+        axes[0, col].set_title(title)
+    for r, row in enumerate(rows):
+        a = np.asarray(Image.open(DATA / row["image_paths"][0]).convert("RGB"))
+        b = np.asarray(Image.open(DATA / row["image_paths"][1]).convert("RGB"))
+        panels = [a, b, pca17[r], blend(b, pca17[r]), pca25[r], blend(b, pca25[r])]
+        for col, panel in enumerate(panels):
+            axes[r, col].imshow(panel)
+            axes[r, col].set_xticks([])
+            axes[r, col].set_yticks([])
+        axes[r, 0].set_ylabel(row["sample_id"], fontsize=6)
+    fig.tight_layout()
+    fig.savefig(args.out / "aef_pca_alignment.png", dpi=130)
+    plt.close(fig)
 
     # One model-comparison sheet: same tiles, columns = models.
     columns = 3 + len(models)
