@@ -10,6 +10,9 @@ This is a standalone diagnostic, not a ledger run: it writes metrics and the
 best head to --out. It uses the T15 manifest built by
 scripts/build_t15_manifest.py.
 
+``--loss focal_dice`` replaces the class-weighted CE with
+Focal(γ=2, α=0.25) + Soft Dice (1:1) for sparse change masks.
+
 With ``--aef-mode real|zero`` the change head gets the same T8-style deep
 residual injectors (MLP / FiLM / AdaLN / Gate) conditioned on the scene's 2017
 AEF grid; ``zero`` is the constant-input control. ``pair`` conditions the two
@@ -369,6 +372,28 @@ class ChangeHeadAux(ChangeHead):
         return logits, aux
 
 
+def focal_dice_loss(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    gamma: float = 2.0,
+    alpha: float = 0.25,
+    eps: float = 1.0,
+) -> torch.Tensor:
+    """Focal(γ=2, α=0.25) + Soft Dice, 1:1, for sparse binary change masks."""
+    target = target.float()
+    change = logits[:, 1]
+    ce = F.binary_cross_entropy_with_logits(change, target, reduction="none")
+    prob = torch.sigmoid(change)
+    p_t = prob * target + (1.0 - prob) * (1.0 - target)
+    alpha_t = alpha * target + (1.0 - alpha) * (1.0 - target)
+    focal = alpha_t * (1.0 - p_t).pow(gamma) * ce
+    soft = torch.softmax(logits, dim=1)[:, 1]
+    intersection = (soft * target).sum()
+    dice = 1.0 - (2.0 * intersection + eps) / (soft.sum() + target.sum() + eps)
+    return focal.mean() + dice
+
+
 @torch.no_grad()
 def score(
     encoder,
@@ -443,6 +468,9 @@ def main() -> int:
     parser.add_argument("--batch", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--change-weight", type=float, default=8.0)
+    parser.add_argument("--loss", choices=("ce", "focal_dice"), default="ce")
+    parser.add_argument("--focal-gamma", type=float, default=2.0)
+    parser.add_argument("--focal-alpha", type=float, default=0.25)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--limit", type=int, default=0)
@@ -472,6 +500,11 @@ def main() -> int:
         parser.error("--aux-aef is image-only; do not combine it with --aef-mode")
     if args.aux_shuffle and not args.aux_aef:
         parser.error("--aux-shuffle needs --aux-aef")
+
+    def task_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        if args.loss == "focal_dice":
+            return focal_dice_loss(logits, target, gamma=args.focal_gamma, alpha=args.focal_alpha)
+        return change_loss(logits, target, None, args.change_weight)
 
     if not args.checkpoint.is_file():
         raise FileNotFoundError(f"LIM checkpoint not found: {args.checkpoint}")
@@ -544,11 +577,11 @@ def main() -> int:
                 aux_target = batch_data["aef_t1"].to(device).float()
                 if args.aux_shuffle:
                     aux_target = aux_target[torch.randperm(aux_target.shape[0], device=device)]
-                loss = change_loss(logits, target, None, args.change_weight)
+                loss = task_loss(logits, target)
                 loss = loss + args.aux_weight * F.mse_loss(aux, aux_target)
             elif args.aef_mode == "none":
                 logits = head(feats1, feats2, output_size=(512, 512))
-                loss = change_loss(logits, target, None, args.change_weight)
+                loss = task_loss(logits, target)
             elif args.aef_mode in ("pair", "pair_zero"):
                 logits = head(
                     feats1,
@@ -557,7 +590,7 @@ def main() -> int:
                     batch_data["aef_t2"].to(device),
                     output_size=(512, 512),
                 )
-                loss = change_loss(logits, target, None, args.change_weight)
+                loss = task_loss(logits, target)
             else:
                 logits = head(
                     feats1,
@@ -565,7 +598,7 @@ def main() -> int:
                     batch_data["aef_t1"].to(device),
                     output_size=(512, 512),
                 )
-                loss = change_loss(logits, target, None, args.change_weight)
+                loss = task_loss(logits, target)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
@@ -628,6 +661,9 @@ def main() -> int:
         "batch": args.batch,
         "lr": args.lr,
         "change_weight": args.change_weight,
+        "loss": args.loss,
+        "focal_gamma": args.focal_gamma if args.loss == "focal_dice" else None,
+        "focal_alpha": args.focal_alpha if args.loss == "focal_dice" else None,
         "seed": args.seed,
         "aef_mode": args.aef_mode,
         "inject": args.inject if args.aef_mode != "none" else None,
