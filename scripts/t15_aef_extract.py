@@ -45,6 +45,27 @@ def zone_of(lon: float) -> int:
     return int((lon + 180.0) // 6.0) + 1
 
 
+# Bump when the pixel pipeline changes (overview serving, coverage reporting).
+# A sidecar without a matching version/cell is recomputed, so a 20 m -> 40 m
+# rerun in the same directory can never reuse the old grid silently.
+EXTRACTION_VERSION = 2
+
+
+def sidecar_is_reusable(meta_path: Path, year: int, cell: float) -> bool:
+    """True only when the cached grid matches year, resolution and version."""
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(meta, dict):
+        return False
+    return (
+        meta.get("version") == EXTRACTION_VERSION
+        and meta.get("year") == year
+        and float(meta.get("cell") or -1.0) == float(cell)
+    )
+
+
 def read_aef_overview(
     cog_path: str, e0: float, n0: float, e1: float, n1: float, cell: float
 ) -> tuple[np.ndarray, float, float]:
@@ -55,6 +76,9 @@ def read_aef_overview(
     ``[64, h, w]`` south-up features plus the effective cell sizes.
     """
     url = cog_path.replace("gs://", "https://storage.googleapis.com/")
+    # Local paths (tests, offline copies) open directly; only http(s) goes
+    # through the curl VSI handler.
+    location = f"/vsicurl/{url}" if url.startswith(("http://", "https://")) else url
     width = max(1, round((e1 - e0) / cell))
     height = max(1, round((n1 - n0) / cell))
     # Destination is the full requested bbox, south-up. Anything outside the
@@ -64,7 +88,7 @@ def read_aef_overview(
     dst_transform = Affine(cell, 0.0, e0, 0.0, cell, n0)
     with (
         rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", VSI_CACHE="TRUE"),
-        rasterio.open("/vsicurl/" + url) as dataset,
+        rasterio.open(location) as dataset,
     ):
         rows, cols = rasterio.transform.rowcol(
             dataset.transform, [e0, e1, e0, e1], [n0, n0, n1, n1]
@@ -75,11 +99,34 @@ def read_aef_overview(
         col1 = min(dataset.width, int(max(cols)) + 1)
         if row1 > row0 and col1 > col0:
             window = rasterio.windows.Window(col0, row0, col1 - col0, row1 - row0)
-            block = dataset.read(window=window)
+            # Serve the request from the COG overviews instead of the
+            # full-resolution window (review 2026-12-15 P2): reading with an
+            # out_shape decimated by the overview factor makes GDAL pick the
+            # overview level, so a 20 m request does not pay for 10 m bytes.
+            native = abs(dataset.transform.a) or cell
+            factor = max(1.0, cell / float(native))
+            out_h = max(1, int(round((row1 - row0) / factor)))
+            out_w = max(1, int(round((col1 - col0) / factor)))
+            block = dataset.read(
+                window=window,
+                out_shape=(64, out_h, out_w),
+                resampling=Resampling.nearest,
+            )
+            # The buffer still covers exactly the window extent; only the
+            # pixel size is scaled, so no stretching is introduced.
+            src = dataset.window_transform(window)
+            src_transform = Affine(
+                src.a * ((col1 - col0) / out_w),
+                src.b,
+                src.c,
+                src.d,
+                src.e * ((row1 - row0) / out_h),
+                src.f,
+            )
             reproject(
                 source=block,
                 destination=destination,
-                src_transform=dataset.window_transform(window),
+                src_transform=src_transform,
                 src_crs=dataset.crs,
                 dst_transform=dst_transform,
                 dst_crs=dataset.crs,
@@ -91,9 +138,17 @@ def read_aef_overview(
     # sign(q)*(|q|/127.5)^2. Destination row 0 is south, matching storage.
     codes = destination.astype(np.float32)
     valid = (destination != -128).all(axis=0)
+    # Coverage over the *requested* bbox, not the covered window: a
+    # cross-boundary scene must report < 1.0 (review 2026-12-15 P2).
+    coverage = float(valid.mean())
     features = np.sign(codes) * (np.abs(codes) / 127.5) ** 2
     features *= valid[None]
-    return features.astype(np.float16), (e1 - e0) / width, (n1 - n0) / height
+    return (
+        features.astype(np.float16),
+        (e1 - e0) / width,
+        (n1 - n0) / height,
+        coverage,
+    )
 
 
 def main() -> int:
@@ -123,12 +178,8 @@ def main() -> int:
         name = scene["scene"]
         target = args.out / f"{name}.npz"
         meta_path = args.out / f"{name}.json"
-        if target.exists() and meta_path.exists():
-            try:
-                if json.loads(meta_path.read_text())["year"] == args.year:
-                    return {"scene": name, "skipped": "exists"}
-            except Exception:
-                pass
+        if target.exists() and sidecar_is_reusable(meta_path, args.year, args.cell):
+            return {"scene": name, "skipped": "exists"}
         started = time.time()
         image_path = args.raw / scene["A"]
         with rasterio.open(image_path) as image:
@@ -167,9 +218,9 @@ def main() -> int:
             codes = features.reshape(64, h, w).astype(np.float16)
             cell_x, cell_y = cell, cell
         else:
-            codes, cell_x, cell_y = read_aef_overview(entry["path"], e0, n0, e1, n1, cell)
+            codes, cell_x, cell_y, coverage = read_aef_overview(entry["path"], e0, n0, e1, n1, cell)
             h, w = codes.shape[1:]
-            aef_meta = {"valid_share": 1.0}
+            aef_meta = {"valid_share": coverage}
         np.savez_compressed(
             target,
             features=codes,
@@ -184,6 +235,8 @@ def main() -> int:
         report = {
             "scene": name,
             "year": args.year,
+            "version": EXTRACTION_VERSION,
+            "cell": cell,
             "zone": zone_name,
             "grid": [h, w],
             "east0": e0,

@@ -120,6 +120,27 @@ def per_tile_f1(pred: np.ndarray, gt: np.ndarray) -> float:
     return 2.0 * tp / denom if denom else 1.0
 
 
+def context_box_pixels(
+    crop: np.ndarray, box: tuple[int, int, int, int], image_size: int = 512
+) -> tuple[float, float, float, float]:
+    """Scale the tile rectangle (in AEF crop cells) to the resized PCA image.
+
+    ``pca_rgb`` resizes the crop to ``image_size``; the rectangle returned by
+    ``full_context`` is in crop cells and must be converted before drawing
+    (review 2026-12-15).
+    """
+    top, bottom, left, right = box
+    crop_height, crop_width = crop.shape[1], crop.shape[2]
+    scale_y = image_size / crop_height
+    scale_x = image_size / crop_width
+    return (
+        left * scale_x,
+        top * scale_y,
+        (right - left) * scale_x,
+        (bottom - top) * scale_y,
+    )
+
+
 def select_tiles(splits: dict[str, list[dict]], limit: int = 8) -> list[dict]:
     """Pick visually informative test tiles: high-change per scene + a hard/no-change one."""
     test = splits["test"]
@@ -258,12 +279,13 @@ def main() -> int:
         for col, (geom, label) in enumerate(((geom17, "2017"), (geom25, "2025")), start=1):
             crop, (top, bottom, left, right) = geom.full_context(row["sample_id"], pad_factor=2.0)
             image = pca_rgb(crop[None])[0]
+            rect_x, rect_y, rect_w, rect_h = context_box_pixels(crop, (top, bottom, left, right))
             axes[r, col].imshow(image)
             axes[r, col].add_patch(
                 plt.Rectangle(
-                    (left, top),
-                    max(1, right - left),
-                    max(1, bottom - top),
+                    (rect_x, rect_y),
+                    max(1.0, rect_w),
+                    max(1.0, rect_h),
                     fill=False,
                     edgecolor="white",
                     linewidth=1.5,

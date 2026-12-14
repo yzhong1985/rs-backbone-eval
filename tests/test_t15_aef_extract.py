@@ -1,0 +1,143 @@
+"""Synthetic checks for the T15 AEF extraction and QC fixes (review 2026-12-15).
+
+Skipped where rasterio is absent (root environment): raster IO lives in the
+worker environments, consistent with tests/test_aef_extract.py. CPU only, no
+external data - every input is a small synthetic GeoTIFF in ``tmp_path``.
+
+Covers (review 2026-12-15 P2 follow-ups):
+
+* a 20 m overview request is served from the COG overview level: every 2x2
+  native block is ``[[50, 50], [50, 54]]`` so the averaged overview is exactly
+  51 everywhere, a value no native cell ever holds;
+* cross-boundary coverage is reported from the destination valid mask, so a
+  partial overlap reports ``valid_share < 1.0`` and out-of-bounds cells stay
+  zero;
+* the sidecar cache is only reused when year, resolution AND extraction
+  version all match - a 20 m -> 40 m rerun must not reuse the old grid;
+* the PCA context rectangle is scaled from crop cells to the resized image.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("rasterio")
+import rasterio  # noqa: E402
+from rasterio.enums import Resampling  # noqa: E402
+from rasterio.transform import from_origin  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+EXTRACT_PATH = ROOT / "scripts" / "t15_aef_extract.py"
+VISUALIZE_PATH = ROOT / "scripts" / "t15_visualize.py"
+
+WEST, NORTH, NATIVE = 500000.0, 5200000.0, 10.0
+
+
+def load_module(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def write_aef_tif(path: Path, size: int) -> None:
+    """64-band 10 m raster whose 2x overview (average) is the constant 20.
+
+    Every 2x2 native block holds ``[[10, 10], [10, 50]]``: the overview
+    average is exactly 20, while no native cell is 20. A 20 m read that
+    returns 20 everywhere was served from the overview level; a full
+    resolution nearest read would return 10 or 50. The quadratic decode
+    separates 20 from both native codes by > 0.01.
+    """
+    block = np.array([[10, 10], [10, 50]], dtype="int8")
+    data = np.tile(block, (64, size // 2, size // 2))
+    profile = dict(
+        driver="GTiff",
+        height=size,
+        width=size,
+        count=64,
+        dtype="int8",
+        nodata=-128,
+        transform=from_origin(WEST, NORTH, NATIVE, NATIVE),
+        crs="EPSG:32651",
+    )
+    with rasterio.open(path, "w", **profile) as dataset:
+        dataset.write(data)
+    with rasterio.open(path, "r+") as dataset:
+        dataset.build_overviews([2], resampling=Resampling.average)
+
+
+def decode(codes: np.ndarray) -> np.ndarray:
+    return (np.sign(codes) * (np.abs(codes) / 127.5) ** 2).astype(np.float32)
+
+
+def test_overview_request_is_served_from_the_overview_level(tmp_path: Path) -> None:
+    module = load_module(EXTRACT_PATH, "t15_aef_extract_test")
+    write_aef_tif(tmp_path / "aef.tif", size=32)
+    # 4x4 cells at 20 m, fully inside the 320 m scene.
+    e0, n0 = WEST + 40.0, NORTH - 300.0
+    e1, n1 = e0 + 80.0, n0 + 80.0
+    features, cell_x, cell_y, coverage = module.read_aef_overview(
+        str(tmp_path / "aef.tif"), e0, n0, e1, n1, 20.0
+    )
+    assert (cell_x, cell_y) == (20.0, 20.0)
+    assert coverage == 1.0
+    assert features.shape == (64, 4, 4)
+    got = features.astype(np.float32)
+    assert np.allclose(got, decode(np.full_like(got, 20.0)), atol=1e-3)
+    # Native nearest subsampling could only produce 10 or 50.
+    assert abs(got - decode(np.full_like(got, 10.0))).max() > 0.01
+    assert abs(got - decode(np.full_like(got, 50.0))).max() > 0.01
+
+
+def test_partial_coverage_is_reported_from_the_valid_mask(tmp_path: Path) -> None:
+    module = load_module(EXTRACT_PATH, "t15_aef_extract_test")
+    # 16 px wide scene: the request runs 80 m past the eastern edge.
+    write_aef_tif(tmp_path / "aef.tif", size=16)
+    e0, n0 = WEST + 40.0, NORTH - 160.0
+    e1, n1 = e0 + 160.0, n0 + 80.0
+    features, cell_x, cell_y, coverage = module.read_aef_overview(
+        str(tmp_path / "aef.tif"), e0, n0, e1, n1, 20.0
+    )
+    assert (cell_x, cell_y) == (20.0, 20.0)
+    # 8 requested columns, 6 with their centre inside the scene -> 0.75.
+    assert coverage == pytest.approx(0.75)
+    assert (features[:, :, :6] != 0).any()
+    assert (features[:, :, 6:] == 0).all()
+
+
+def test_sidecar_cache_requires_version_year_and_cell(tmp_path: Path) -> None:
+    module = load_module(EXTRACT_PATH, "t15_aef_extract_test")
+    sidecar = tmp_path / "scene.json"
+    sidecar.write_text(
+        json.dumps({"version": module.EXTRACTION_VERSION, "year": 2025, "cell": 20.0}),
+        encoding="utf-8",
+    )
+    assert module.sidecar_is_reusable(sidecar, 2025, 20.0)
+    assert not module.sidecar_is_reusable(sidecar, 2025, 40.0)  # resolution change
+    assert not module.sidecar_is_reusable(sidecar, 2017, 20.0)  # year change
+    stale = json.loads(sidecar.read_text())
+    del stale["version"]  # pre-version grid: must be recomputed
+    sidecar.write_text(json.dumps(stale), encoding="utf-8")
+    assert not module.sidecar_is_reusable(sidecar, 2025, 20.0)
+    sidecar.write_text("{not json", encoding="utf-8")
+    assert not module.sidecar_is_reusable(sidecar, 2025, 20.0)
+    assert not module.sidecar_is_reusable(tmp_path / "missing.json", 2025, 20.0)
+
+
+def test_context_box_pixels_scales_crop_cells_to_the_image() -> None:
+    pytest.importorskip("matplotlib")
+    module = load_module(VISUALIZE_PATH, "t15_visualize_test")
+    crop = np.zeros((64, 10, 20), dtype=np.float32)
+    # (top, bottom, left, right) in crop cells; the PCA image is 512 px.
+    x, y, w, h = module.context_box_pixels(crop, (2, 8, 4, 12), image_size=512)
+    assert x == pytest.approx(4 * 512 / 20)
+    assert y == pytest.approx(2 * 512 / 10)
+    assert w == pytest.approx(8 * 512 / 20)
+    assert h == pytest.approx(6 * 512 / 10)
