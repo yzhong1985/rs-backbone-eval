@@ -151,7 +151,9 @@ class AefGeometry:
         crop = grid[:, row0:row1, col0:col1].astype(np.float32)
         rows = np.linspace(0, crop.shape[1] - 1, AEF_SIZE).round().astype(int)
         cols = np.linspace(0, crop.shape[2] - 1, AEF_SIZE).round().astype(int)
-        return crop[:, rows][:, :, cols].astype(np.float16)
+        # The extraction grid is south-up (row 0 = south); image features and
+        # imshow are north-up. Flip here so the prior and the pixels agree.
+        return crop[:, rows][:, :, cols][:, ::-1, :].astype(np.float16)
 
 
 def rows_by_split(manifest: Path) -> dict[str, list[dict]]:
