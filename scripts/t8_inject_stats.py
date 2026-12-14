@@ -25,6 +25,7 @@ Usage (from a deployment directory):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -42,11 +43,28 @@ for extra in (REPO / "src", REPO / "workers/lim/src"):
 
 from lim_worker.arms import ArmModel, decode_aef  # noqa: E402
 from lim_worker.mit import mit_huge  # noqa: E402
-from lim_worker.t8 import CHANNELS, T8_ARM_SPECS, chips_for, normalise  # noqa: E402
+from lim_worker.t8 import (  # noqa: E402
+    CHANNELS,
+    T8_ARM_SPECS,
+    aef_extraction_fingerprint,
+    chips_for,
+    normalise,
+    requires_aef_fingerprint,
+)
+
+from rs_backbone_eval.data.manifest import manifest_sha256  # noqa: E402
 
 
 def load_yaml(path: Path) -> dict:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def add(stats: dict, key: str, value: float, weight: int = 1) -> None:
@@ -76,10 +94,13 @@ def main() -> int:
 
     run_dir = args.runs_root / args.run_id
     record = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    if record.get("status") != "completed":
+        raise SystemExit(f"{args.run_id} is {record.get('status')}, not completed")
     tags = record.get("tags") or {}
     protocol_id = record["protocol_id"]
     spec = T8_ARM_SPECS.get(protocol_id, {"arm": "B0", "aef": "real"})
     inject = spec.get("inject", "mlp")
+    aef_mode = spec.get("aef", "real")
     if spec.get("arm") != "R" or inject not in ("gate", "film", "adaln"):
         raise SystemExit(f"{protocol_id} is not a gate/film/adaln arm (inject={inject!r})")
     protocol = load_yaml(args.repo / "configs/protocols" / f"{protocol_id}.yaml")
@@ -88,11 +109,28 @@ def main() -> int:
         tags.get("aef_root") or "/home/yzhong/rs-eval-cache/t8-aef2017-v2/extract"
     ).resolve()
     aef_year = protocol.get("aef_year") or 2017
+    scheme = protocol.get("label_scheme") or "fbp24"
+    num_classes = 6 if scheme == "gid5" else 25
 
-    state = torch.load(run_dir / "t8" / "best.pt", map_location="cpu", weights_only=True)
+    if manifest_sha256(args.manifest) != (record.get("dataset") or {}).get("manifest_sha256"):
+        raise SystemExit("manifest does not match the training record")
+    checkpoint = run_dir / "t8" / "best.pt"
+    if sha256(checkpoint) != record.get("model_checkpoint_sha256"):
+        raise SystemExit("best.pt does not match the recorded checkpoint hash")
+    if requires_aef_fingerprint("R", aef_mode):
+        expected = tags.get("aef_fingerprint") or ""
+        if not expected:
+            raise SystemExit("run has no recorded AEF fingerprint")
+        current = aef_extraction_fingerprint(
+            args.manifest, aef_root, aef_year, splits=("train", "validation")
+        )
+        if current != expected:
+            raise SystemExit(f"AEF fingerprint mismatch: {expected[:12]} != {current[:12]}")
+
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     encoder = mit_huge(in_chans=4)
     encoder.load_state_dict(state["encoder"], strict=True)
-    model = ArmModel("R", CHANNELS, 25, inject_mode=inject)
+    model = ArmModel("R", CHANNELS, num_classes, inject_mode=inject)
     model.head.load_state_dict(state["head"], strict=True)
     model.injectors.load_state_dict(state["injectors"], strict=True)
     device = args.device
