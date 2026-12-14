@@ -43,6 +43,30 @@ class _DropoutHead(torch.nn.Module):
         return torch.zeros(feats1[0].shape[0], 2, *output_size)
 
 
+def test_focal_dice_is_invariant_to_a_shared_logit_shift() -> None:
+    module = load_t15_baseline()
+    torch.manual_seed(0)
+    logits = torch.randn(2, 2, 8, 8)
+    target = (torch.rand(2, 8, 8) > 0.7).long()
+    first = module.focal_dice_loss(logits, target)
+    shifted = module.focal_dice_loss(logits + 10.0, target)
+    assert torch.allclose(first, shifted, atol=1e-6)
+
+
+def test_auxiliary_aef_loss_reaches_the_change_head() -> None:
+    module = load_t15_baseline()
+    head = module.ChangeHeadAux()
+    feats1 = [
+        torch.randn(1, channel, size, size)
+        for channel, size in ((256, 16), (512, 8), (1024, 4), (2048, 2))
+    ]
+    feats2 = [torch.randn_like(level) for level in feats1]
+    _, aux = head(feats1, feats2, output_size=(16, 16), return_aux=True)
+    aux.mean().backward()
+    grads = [p.grad for name, p in head.head.named_parameters() if p.requires_grad]
+    assert any(grad is not None and grad.abs().sum() > 0 for grad in grads)
+
+
 def test_score_runs_the_head_in_eval_mode(tmp_path: Path) -> None:
     module = load_t15_baseline()
     rng = np.random.default_rng(0)

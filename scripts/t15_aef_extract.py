@@ -70,9 +70,14 @@ def read_aef_overview(
             out_shape=(64, height, width),
             resampling=Resampling.nearest,
         )
-    # COG rows are north-up; the t15 grid convention is row 0 = south.
-    block = block[:, ::-1, :].astype(np.float16)
-    return block, (e1 - e0) / width, (n1 - n0) / height
+    # The AEF COGs are south-up (transform.e > 0), and the t15 extraction
+    # convention is also row 0 = south, so do NOT flip here. Decode exactly like
+    # read_aef_window: -128 means no-data, then sign(q)*(|q|/127.5)^2.
+    codes = block.astype(np.float32)
+    valid = (block != -128).all(axis=0)
+    features = np.sign(codes) * (np.abs(codes) / 127.5) ** 2
+    features *= valid[None]
+    return features.astype(np.float16), (e1 - e0) / width, (n1 - n0) / height
 
 
 def main() -> int:

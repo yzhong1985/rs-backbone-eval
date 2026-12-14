@@ -159,11 +159,12 @@ class UPerNetHead(nn.Module):
         )
         self.classifier = nn.Conv2d(fpn_dim, num_classes, 1)
 
-    def forward(
+    def forward_features(
         self,
         features: Sequence[torch.Tensor],
         output_size: tuple[int, int] | None = None,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(logits, fused)``; ``fused`` lets auxiliary heads train the decoder."""
         if len(features) != len(self.in_channels):
             raise ValueError(f"expected {len(self.in_channels)} levels, got {len(features)}")
         laterals = [conv(level) for conv, level in zip(self.lateral, features, strict=True)]
@@ -184,9 +185,18 @@ class UPerNetHead(nn.Module):
             else F.interpolate(level, size=size, mode="bilinear", align_corners=False)
             for level in smoothed
         ]
-        logits = self.classifier(self.fuse(torch.cat(merged, dim=1)))
+        fused = self.fuse(torch.cat(merged, dim=1))
+        logits = self.classifier(fused)
         if output_size is not None and tuple(logits.shape[-2:]) != tuple(output_size):
             logits = F.interpolate(logits, size=output_size, mode="bilinear", align_corners=False)
+        return logits, fused
+
+    def forward(
+        self,
+        features: Sequence[torch.Tensor],
+        output_size: tuple[int, int] | None = None,
+    ) -> torch.Tensor:
+        logits, _ = self.forward_features(features, output_size=output_size)
         return logits
 
 

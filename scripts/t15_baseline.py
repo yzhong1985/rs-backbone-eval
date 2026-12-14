@@ -387,14 +387,17 @@ class ChangeHeadAux(ChangeHead):
 
     def __init__(self, aux_dim: int = AEF_DIM):
         super().__init__()
-        self.aux = torch.nn.Conv2d(self.head.in_channels[-1], aux_dim, 1)
+        # The aux head reads the decoder's fused feature, not the frozen
+        # encoder difference; otherwise its loss trains nothing that inference
+        # uses (review 2026-12-14 P1).
+        self.aux = torch.nn.Conv2d(self.head.classifier.in_channels, aux_dim, 1)
 
     def forward(self, feats1, feats2, output_size=None, return_aux: bool = False):
         diff = change_features(feats1, feats2)
-        logits = self.head(diff, output_size=output_size)
         if not return_aux:
-            return logits
-        aux = self.aux(diff[-1])
+            return self.head(diff, output_size=output_size)
+        logits, fused = self.head.forward_features(diff, output_size=output_size)
+        aux = self.aux(fused)
         if aux.shape[-2:] != (AEF_SIZE, AEF_SIZE):
             aux = F.interpolate(aux, size=(AEF_SIZE, AEF_SIZE), mode="bilinear")
         return logits, aux
@@ -410,15 +413,17 @@ def focal_dice_loss(
 ) -> torch.Tensor:
     """Focal(γ=2, α=0.25) + Soft Dice, 1:1, for sparse binary change masks."""
     target = target.float()
-    change = logits[:, 1]
-    ce = F.binary_cross_entropy_with_logits(change, target, reduction="none")
-    prob = torch.sigmoid(change)
+    # Both terms must use the same two-class foreground probability; using
+    # sigmoid for focal and softmax for Dice changes the loss when the same
+    # constant is added to both logits (review 2026-12-14 P1).
+    prob = torch.softmax(logits, dim=1)[:, 1]
+    log_prob = F.log_softmax(logits, dim=1)[:, 1]
+    ce = -log_prob
     p_t = prob * target + (1.0 - prob) * (1.0 - target)
     alpha_t = alpha * target + (1.0 - alpha) * (1.0 - target)
     focal = alpha_t * (1.0 - p_t).pow(gamma) * ce
-    soft = torch.softmax(logits, dim=1)[:, 1]
-    intersection = (soft * target).sum()
-    dice = 1.0 - (2.0 * intersection + eps) / (soft.sum() + target.sum() + eps)
+    intersection = (prob * target).sum()
+    dice = 1.0 - (2.0 * intersection + eps) / (prob.sum() + target.sum() + eps)
     return focal.mean() + dice
 
 
