@@ -142,18 +142,40 @@ class AefGeometry:
             raise ValueError(f"{sample_id}: AEF crop is empty")
         return row0, row1, col0, col1
 
-    def codes(self, sample_id: str, mode: str) -> np.ndarray:
-        if mode == "zero":
-            return np.zeros((AEF_DIM, AEF_SIZE, AEF_SIZE), dtype=np.float16)
+    def full_crop(self, sample_id: str) -> np.ndarray:
+        """North-up AEF crop at native resolution (for QC/PCA, not the model)."""
         scene = sample_id.split("__", 1)[0]
         grid = _AEF_GRIDS[(self.aef_root, scene)]
         row0, row1, col0, col1 = self.boxes[sample_id]
-        crop = grid[:, row0:row1, col0:col1].astype(np.float32)
+        return grid[:, row0:row1, col0:col1][:, ::-1, :].astype(np.float32)
+
+    def full_context(
+        self, sample_id: str, pad_factor: float = 2.0
+    ) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+        """North-up context crop plus the tile rectangle inside it, in crop cells."""
+        scene = sample_id.split("__", 1)[0]
+        grid = _AEF_GRIDS[(self.aef_root, scene)]
+        row0, row1, col0, col1 = self.boxes[sample_id]
+        pad_r = int(round((row1 - row0) * pad_factor))
+        pad_c = int(round((col1 - col0) * pad_factor))
+        height, width = grid.shape[1:]
+        r0, r1 = max(0, row0 - pad_r), min(height, row1 + pad_r)
+        c0, c1 = max(0, col0 - pad_c), min(width, col1 + pad_c)
+        crop = grid[:, r0:r1, c0:c1][:, ::-1, :].astype(np.float32)
+        # The crop is flipped vertically: convert the tile's south-up rows to
+        # north-up crop coordinates.
+        crop_height = r1 - r0
+        top = crop_height - (row1 - r0)
+        bottom = crop_height - (row0 - r0)
+        return crop, (top, bottom, col0 - c0, col1 - c0)
+
+    def codes(self, sample_id: str, mode: str) -> np.ndarray:
+        if mode == "zero":
+            return np.zeros((AEF_DIM, AEF_SIZE, AEF_SIZE), dtype=np.float16)
+        crop = self.full_crop(sample_id)
         rows = np.linspace(0, crop.shape[1] - 1, AEF_SIZE).round().astype(int)
         cols = np.linspace(0, crop.shape[2] - 1, AEF_SIZE).round().astype(int)
-        # The extraction grid is south-up (row 0 = south); image features and
-        # imshow are north-up. Flip here so the prior and the pixels agree.
-        return crop[:, rows][:, :, cols][:, ::-1, :].astype(np.float16)
+        return crop[:, rows][:, :, cols].astype(np.float16)
 
 
 def rows_by_split(manifest: Path) -> dict[str, list[dict]]:

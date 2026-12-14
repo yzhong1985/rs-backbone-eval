@@ -97,7 +97,7 @@ def pca_rgb(aef: np.ndarray) -> np.ndarray:
         rgb[..., channel] = np.clip((proj[..., channel] - lo) / (hi - lo + 1e-6), 0, 1)
     rgb = (rgb * 255).astype(np.uint8)
     return np.stack(
-        [np.asarray(Image.fromarray(rgb[i]).resize((512, 512), Image.BILINEAR)) for i in range(n)]
+        [np.asarray(Image.fromarray(rgb[i]).resize((512, 512), Image.BICUBIC)) for i in range(n)]
     )
 
 
@@ -188,8 +188,10 @@ def main() -> int:
         [torch.from_numpy(geom25.codes(row["sample_id"], "real")) for row in rows]
     ).to(device)
     zeros = torch.zeros_like(aef17)
-    pca17 = pca_rgb(aef17.cpu().numpy())
-    pca25 = pca_rgb(aef25.cpu().numpy())
+    # PCA for QC uses the full-resolution 10/20 m crops, not the 16x16 model
+    # tensor: the latter is too coarse to see roads/fields/water edges.
+    pca17 = np.stack([pca_rgb(geom17.full_crop(row["sample_id"])[None])[0] for row in rows])
+    pca25 = np.stack([pca_rgb(geom25.full_crop(row["sample_id"])[None])[0] for row in rows])
 
     models = []
     for label, path, kind in MODELS:
@@ -237,6 +239,38 @@ def main() -> int:
         fig.suptitle(row["sample_id"], fontsize=12)
         fig.savefig(args.out / f"{index:02d}_{row['sample_id']}.png", dpi=140)
         plt.close(fig)
+
+    # Context view: the AEF is 10/20 m, so a tile-only PCA looks like a grid.
+    # Show a 5x tile context and outline the tile; this is much easier to read.
+    fig, axes = plt.subplots(len(rows), 3, figsize=(15, 4 * len(rows)))
+    for col, title in enumerate(
+        ["post (B) tile", "AEF 2017 PCA (5x context)", "AEF 2025 PCA (5x context)"]
+    ):
+        axes[0, col].set_title(title)
+    for r, row in enumerate(rows):
+        b = np.asarray(Image.open(DATA / row["image_paths"][1]).convert("RGB"))
+        axes[r, 0].imshow(b)
+        for col, (geom, label) in enumerate(((geom17, "2017"), (geom25, "2025")), start=1):
+            crop, (top, bottom, left, right) = geom.full_context(row["sample_id"], pad_factor=2.0)
+            image = pca_rgb(crop[None])[0]
+            axes[r, col].imshow(image)
+            axes[r, col].add_patch(
+                plt.Rectangle(
+                    (left, top),
+                    max(1, right - left),
+                    max(1, bottom - top),
+                    fill=False,
+                    edgecolor="white",
+                    linewidth=1.5,
+                )
+            )
+            axes[r, col].set_title(f"AEF {label} PCA + tile")
+        for ax in axes[r]:
+            ax.set_xticks([])
+            ax.set_yticks([])
+    fig.tight_layout()
+    fig.savefig(args.out / "aef_pca_context.png", dpi=140)
+    plt.close(fig)
 
     # AEF-only alignment sheet: does the coarse prior line up with the image?
     fig, axes = plt.subplots(len(rows), 6, figsize=(24, 3.6 * len(rows)))
