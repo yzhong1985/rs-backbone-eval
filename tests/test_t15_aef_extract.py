@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -141,3 +142,62 @@ def test_context_box_pixels_scales_crop_cells_to_the_image() -> None:
     assert y == pytest.approx(2 * 512 / 10)
     assert w == pytest.approx(8 * 512 / 20)
     assert h == pytest.approx(6 * 512 / 10)
+
+
+def test_cli_rerun_with_existing_grid_does_not_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cache branch must use the parsed --cell-size argument.
+
+    Regression (review 2026-12-15 P1): the reuse check read ``args.cell``
+    while argparse only defines ``--cell-size`` (``args.cell_size``), so any
+    rerun with an existing grid crashed with AttributeError before this
+    drove the real CLI entry point end to end.
+    """
+    module = load_module(EXTRACT_PATH, "t15_aef_extract_cli_test")
+    scenes_dir = tmp_path / "raw"
+    scenes_dir.mkdir()
+    write_aef_tif(scenes_dir / "scene.tiff", size=16)
+    scenes_dir.joinpath("scenes.json").write_text(
+        json.dumps([{"scene": "scene", "batch": "b3", "A": "scene.tiff"}]),
+        encoding="utf-8",
+    )
+    out = tmp_path / "grids"
+    out.mkdir()
+    np.savez(out / "scene.npz", features=np.zeros((64, 2, 2), dtype=np.float16))
+    sidecar = {
+        "version": module.EXTRACTION_VERSION,
+        "year": 2025,
+        "cell": 20.0,
+    }
+    out.joinpath("scene.json").write_text(json.dumps(sidecar), encoding="utf-8")
+
+    def run_cli(cell_size: str) -> list[dict]:
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "t15_aef_extract.py",
+                "--scenes",
+                str(scenes_dir / "scenes.json"),
+                "--raw",
+                str(scenes_dir),
+                "--out",
+                str(out),
+                "--year",
+                "2025",
+                "--cell-size",
+                cell_size,
+            ],
+        )
+        assert module.main() == 0
+        return json.loads((out / "rollup.json").read_text(encoding="utf-8"))
+
+    # Same request again: the cache hit must return without touching args.
+    assert run_cli("20")[0]["skipped"] == "exists"
+
+    # Resolution change: must attempt a recompute (offline stub), not crash.
+    monkeypatch.setattr(module, "PARQUET", tmp_path / "no-such.parquet")
+    monkeypatch.setattr(module, "official_slice", lambda *a, **k: [])
+    monkeypatch.setattr(module, "find_cog", lambda *a, **k: None)
+    assert run_cli("40")[0]["skipped"] == "no AEF tile"

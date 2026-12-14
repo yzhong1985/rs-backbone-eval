@@ -178,7 +178,8 @@ def main() -> int:
         name = scene["scene"]
         target = args.out / f"{name}.npz"
         meta_path = args.out / f"{name}.json"
-        if target.exists() and sidecar_is_reusable(meta_path, args.year, args.cell):
+        cell = float(args.cell_size)
+        if target.exists() and sidecar_is_reusable(meta_path, args.year, cell):
             return {"scene": name, "skipped": "exists"}
         started = time.time()
         image_path = args.raw / scene["A"]
@@ -192,7 +193,6 @@ def main() -> int:
         zone = zone_of(float(np.mean(lon)))
         epsg = f"EPSG:{32600 + zone}"
         east, north = warp_transform("EPSG:4326", epsg, lon, lat)
-        cell = float(args.cell_size)
         e0 = float(np.floor(np.min(east) / cell) * cell)
         n0 = float(np.floor(np.min(north) / cell) * cell)
         e1 = float(np.ceil(np.max(east) / cell) * cell)
