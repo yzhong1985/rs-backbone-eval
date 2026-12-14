@@ -58,6 +58,32 @@ def test_aef_crop_flips_the_south_up_storage_to_north_up() -> None:
     module._AEF_GRIDS.pop((root, scene))
 
 
+def test_codes_samples_the_tile_extent_not_the_padded_crop() -> None:
+    module = load_t15_baseline()
+    root = Path("/tmp/t15-codes-test")
+    scene = "scene"
+    sid = f"{scene}__y00000_x00000"
+    grid = np.arange(64 * 16 * 16, dtype=np.float16).reshape(64, 16, 16)
+    module._AEF_GRIDS[(root, scene)] = grid
+    geometry = module.AefGeometry.__new__(module.AefGeometry)
+    geometry.aef_root = root
+    try:
+        # Tile covering the whole grid: codes must be the north-up flip, i.e.
+        # every output cell is the native cell under that tile subdivision.
+        geometry.exact = {sid: (0.0, 16.0, 0.0, 16.0)}
+        assert np.array_equal(geometry.codes(sid, "real"), grid[:, ::-1, :])
+        assert (geometry.codes(sid, "zero") == 0).all()
+        # Sub-tile: every sampled cell must come from the tile's own cells.
+        geometry.exact = {sid: (2.0, 6.0, 2.0, 6.0)}
+        codes = geometry.codes(sid, "real")
+        rows = codes[0] // 16
+        cols = codes[0] % 16
+        assert rows.min() >= 2 and rows.max() <= 5
+        assert cols.min() >= 2 and cols.max() <= 5
+    finally:
+        module._AEF_GRIDS.pop((root, scene))
+
+
 def test_focal_dice_is_invariant_to_a_shared_logit_shift() -> None:
     module = load_t15_baseline()
     torch.manual_seed(0)

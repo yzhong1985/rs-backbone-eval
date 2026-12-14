@@ -174,15 +174,124 @@ def select_tiles(splits: dict[str, list[dict]], limit: int = 8) -> list[dict]:
     return chosen[:limit]
 
 
+def select_pca_tiles(splits: dict[str, list[dict]], limit: int) -> list[dict]:
+    """Tile spread for the PCA-only QC sheets.
+
+    One first test tile per scene (linspace spread) plus the two
+    extreme-coverage scenes (1839: lowest 2025 coverage, 6315: lowest 2017
+    coverage), so the NoData zero-fill is visible next to full scenes.
+    """
+    test = splits["test"]
+    first_any: dict[str, dict] = {}
+    for rows in splits.values():
+        for row in rows:
+            first_any.setdefault(row["group_id"], row)
+    test_first: dict[str, dict] = {}
+    for row in test:
+        test_first.setdefault(row["group_id"], row)
+    picks = list(test_first.values())
+    spread = max(1, limit - 2)
+    if len(picks) > spread:
+        idx = np.linspace(0, len(picks) - 1, spread).round().astype(int)
+        picks = [picks[i] for i in idx]
+    for scene in ("1839_城市_四川省", "6315_城市_河南省"):
+        row = first_any.get(scene)
+        if row is not None and row not in picks:
+            picks.append(row)
+    return picks
+
+
+def model_input_sheet(rows, geom17, geom25, out: Path) -> None:
+    """What the change head actually receives: the 16x16 codes, upscaled."""
+    titles = [
+        "pre (A)",
+        "post (B)",
+        "AEF 2017 (16x16 input)",
+        "AEF 2017 on post",
+        "AEF 2025 (16x16 input)",
+        "AEF 2025 on post",
+    ]
+    fig, axes = plt.subplots(len(rows), 6, figsize=(19, 3.2 * len(rows)))
+    for col, title in enumerate(titles):
+        axes[0, col].set_title(title)
+    for r, row in enumerate(rows):
+        a = np.asarray(Image.open(DATA / row["image_paths"][0]).convert("RGB"))
+        b = np.asarray(Image.open(DATA / row["image_paths"][1]).convert("RGB"))
+        p17 = pca_rgb(geom17.codes(row["sample_id"], "real")[None])[0]
+        p25 = pca_rgb(geom25.codes(row["sample_id"], "real")[None])[0]
+        panels = [a, b, p17, blend(b, p17), p25, blend(b, p25)]
+        for col, panel in enumerate(panels):
+            axes[r, col].imshow(panel)
+            axes[r, col].set_xticks([])
+            axes[r, col].set_yticks([])
+        axes[r, 0].set_ylabel(row["sample_id"], fontsize=6)
+    fig.tight_layout()
+    fig.savefig(out / "aef_pca_model_input.png", dpi=140)
+    plt.close(fig)
+
+
+def context_sheet(rows, geom17, geom25, out: Path) -> None:
+    """Native-resolution 5x context PCA with the tile rectangle outlined."""
+    fig, axes = plt.subplots(len(rows), 3, figsize=(15, 4 * len(rows)))
+    for col, title in enumerate(
+        ["post (B) tile", "AEF 2017 PCA (5x context)", "AEF 2025 PCA (5x context)"]
+    ):
+        axes[0, col].set_title(title)
+    for r, row in enumerate(rows):
+        b = np.asarray(Image.open(DATA / row["image_paths"][1]).convert("RGB"))
+        axes[r, 0].imshow(b)
+        for col, (geom, label) in enumerate(((geom17, "2017"), (geom25, "2025")), start=1):
+            crop, (top, bottom, left, right) = geom.full_context(row["sample_id"], pad_factor=2.0)
+            image = pca_rgb(crop[None])[0]
+            rect_x, rect_y, rect_w, rect_h = context_box_pixels(crop, (top, bottom, left, right))
+            axes[r, col].imshow(image)
+            axes[r, col].add_patch(
+                plt.Rectangle(
+                    (rect_x, rect_y),
+                    max(1.0, rect_w),
+                    max(1.0, rect_h),
+                    fill=False,
+                    edgecolor="white",
+                    linewidth=1.5,
+                )
+            )
+            axes[r, col].set_title(f"AEF {label} PCA + tile")
+        for ax in axes[r]:
+            ax.set_xticks([])
+            ax.set_yticks([])
+        axes[r, 0].set_ylabel(row["sample_id"], fontsize=6)
+    fig.tight_layout()
+    fig.savefig(out / "aef_pca_context.png", dpi=140)
+    plt.close(fig)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--limit", type=int, default=8)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument(
+        "--pca-only",
+        action="store_true",
+        help="skip the model sheets; emit the AEF PCA alignment QC only (CPU)",
+    )
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
     splits = rows_by_split(MANIFEST)
+
+    if args.pca_only:
+        rows = select_pca_tiles(splits, args.limit)
+        geom17 = AefGeometry(rows, AEF17, SCENES)
+        geom25 = AefGeometry(rows, AEF25, SCENES)
+        model_input_sheet(rows, geom17, geom25, args.out)
+        context_sheet(rows, geom17, geom25, args.out)
+        print(
+            json.dumps({"tiles": [row["sample_id"] for row in rows]}, ensure_ascii=False),
+            flush=True,
+        )
+        return 0
+
     rows = select_tiles(splits, args.limit)
     device = args.device
 
@@ -268,36 +377,7 @@ def main() -> int:
 
     # Context view: the AEF is 10/20 m, so a tile-only PCA looks like a grid.
     # Show a 5x tile context and outline the tile; this is much easier to read.
-    fig, axes = plt.subplots(len(rows), 3, figsize=(15, 4 * len(rows)))
-    for col, title in enumerate(
-        ["post (B) tile", "AEF 2017 PCA (5x context)", "AEF 2025 PCA (5x context)"]
-    ):
-        axes[0, col].set_title(title)
-    for r, row in enumerate(rows):
-        b = np.asarray(Image.open(DATA / row["image_paths"][1]).convert("RGB"))
-        axes[r, 0].imshow(b)
-        for col, (geom, label) in enumerate(((geom17, "2017"), (geom25, "2025")), start=1):
-            crop, (top, bottom, left, right) = geom.full_context(row["sample_id"], pad_factor=2.0)
-            image = pca_rgb(crop[None])[0]
-            rect_x, rect_y, rect_w, rect_h = context_box_pixels(crop, (top, bottom, left, right))
-            axes[r, col].imshow(image)
-            axes[r, col].add_patch(
-                plt.Rectangle(
-                    (rect_x, rect_y),
-                    max(1.0, rect_w),
-                    max(1.0, rect_h),
-                    fill=False,
-                    edgecolor="white",
-                    linewidth=1.5,
-                )
-            )
-            axes[r, col].set_title(f"AEF {label} PCA + tile")
-        for ax in axes[r]:
-            ax.set_xticks([])
-            ax.set_yticks([])
-    fig.tight_layout()
-    fig.savefig(args.out / "aef_pca_context.png", dpi=140)
-    plt.close(fig)
+    context_sheet(rows, geom17, geom25, args.out)
 
     # AEF-only alignment sheet: does the coarse prior line up with the image?
     fig, axes = plt.subplots(len(rows), 6, figsize=(24, 3.6 * len(rows)))

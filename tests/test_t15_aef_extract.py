@@ -35,6 +35,7 @@ from rasterio.transform import from_origin  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 EXTRACT_PATH = ROOT / "scripts" / "t15_aef_extract.py"
 VISUALIZE_PATH = ROOT / "scripts" / "t15_visualize.py"
+AUDIT_PATH = ROOT / "scripts" / "t15_align_audit.py"
 
 WEST, NORTH, NATIVE = 500000.0, 5200000.0, 10.0
 
@@ -201,3 +202,42 @@ def test_cli_rerun_with_existing_grid_does_not_crash(
     monkeypatch.setattr(module, "official_slice", lambda *a, **k: [])
     monkeypatch.setattr(module, "find_cog", lambda *a, **k: None)
     assert run_cli("40")[0]["skipped"] == "no AEF tile"
+
+
+def test_score_grid_excludes_nodata_cells_from_the_correlation() -> None:
+    """A NoData boundary coinciding with an image boundary must not score 1.
+
+    Regression (review 2026-12-15 P2): with all-zero NoData cells included, the
+    shared left/right block structure manufactures a near-perfect correlation;
+    the valid mask must reduce it to noise.
+    """
+    module = load_module(AUDIT_PATH, "t15_align_audit_test")
+    rng = np.random.default_rng(3)
+    feats = np.zeros((64, 8, 16), dtype=np.float32)
+    feats[:, :, 8:] = (rng.normal(size=(64, 8, 8)) + 5.0).astype(np.float32)
+    image = np.zeros((8, 16), dtype=np.float32)
+    image[:, 8:] = (rng.normal(size=(8, 8)) + 5.0).astype(np.float32)
+    valid = np.zeros((8, 16), dtype=bool)
+    valid[:, 8:] = True
+    unmasked = module.score_grid(feats, image)
+    masked = module.score_grid(feats, image, valid)
+    assert unmasked is not None and unmasked > 0.8
+    assert masked is not None and masked < 0.5
+
+
+def test_codes_offsets_measures_the_model_input_discrepancy() -> None:
+    """Tile-exact sampling: the 16x16 codes sit on the tile-subdivision centres."""
+    module = load_module(AUDIT_PATH, "t15_align_audit_codes_test")
+    meta = {"east0": 1000.0, "north0": 5000.0, "cell_x": 10.0, "cell_y": 10.0}
+    # Tile covering the whole 16-cell grid: offsets are pure rounding (0 here).
+    offsets = module.codes_offsets(meta, (0.0, 16.0, 0.0, 16.0), (16, 16), 16)
+    assert offsets["east_max"] == pytest.approx(0.0, abs=1e-6)
+    assert offsets["north_max"] == pytest.approx(0.0, abs=1e-6)
+    # A 4-cell tile inside the grid: nearest-cell rounding, bounded by 0.5.
+    inner = module.codes_offsets(meta, (2.0, 6.0, 2.0, 6.0), (16, 16), 16)
+    assert inner["east_max"] <= 0.5 + 1e-6
+    assert inner["north_max"] <= 0.5 + 1e-6
+    # A tile running past the grid edge: clamping bounds the walk-off instead
+    # of letting the offset grow unbounded.
+    clipped = module.codes_offsets(meta, (-2.0, 18.0, -2.0, 18.0), (16, 16), 16)
+    assert 0.5 < clipped["north_max"] <= 2.5

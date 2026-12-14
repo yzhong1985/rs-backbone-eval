@@ -32,7 +32,7 @@ ROOT = Path("/home/yzhong/projects/rs-backbone-eval")
 for extra in (ROOT / "src", ROOT / "scripts", ROOT / "workers/lim/src"):
     sys.path.insert(0, str(extra))
 
-from t15_baseline import _AEF_GRIDS, AefGeometry, rows_by_split  # noqa: E402
+from t15_baseline import _AEF_GRIDS, AEF_SIZE, AefGeometry, rows_by_split  # noqa: E402
 
 MAN = Path(
     "/geodata/rs-eval/data/manifests/T15/"
@@ -72,9 +72,18 @@ def max_abs_pc_corr(features: np.ndarray, image: np.ndarray) -> float:
     return best
 
 
-def score_grid(feats: np.ndarray, image: np.ndarray) -> float | None:
-    """Max |corr| between AEF PCs and a 2-D image grid (NaN outside coverage)."""
+def score_grid(
+    feats: np.ndarray, image: np.ndarray, valid: np.ndarray | None = None
+) -> float | None:
+    """Max |corr| between AEF PCs and a 2-D image grid (NaN outside coverage).
+
+    ``valid`` masks AEF NoData cells (all 64 channels zero): without it a
+    NoData boundary that coincides with an image boundary manufactures a
+    near-perfect correlation (review 2026-12-15 P2).
+    """
     ok = np.isfinite(image)
+    if valid is not None:
+        ok = ok & valid
     if ok.sum() < 20:
         return None
     return max_abs_pc_corr(feats[:, ok], image[ok])
@@ -121,6 +130,40 @@ def sample_cells(
     return out
 
 
+def codes_offsets(
+    meta: dict,
+    exact: tuple[float, float, float, float],
+    grid_shape: tuple[int, int],
+    size: int,
+) -> dict:
+    """Residual offset (in cells) between the 16x16 ``codes`` sampling and
+    the tile-subdivision centres the model input nominally represents.
+
+    Mirrors ``AefGeometry.codes``: nearest native cell to each ideal centre,
+    clamped to the grid. With the tile-exact sampling this is pure rounding
+    (<= 0.5 cells); the pre-fix padded-crop resampling measured ~1 cell mean
+    and up to ~3 cells (review 2026-12-15 P2).
+    """
+    row_lo, row_hi, col_lo, col_hi = exact
+    height, width = grid_shape
+    ii = np.arange(size)
+    jj = np.arange(size)
+    rows_f = row_hi - (ii + 0.5) * (row_hi - row_lo) / size - 0.5
+    cols_f = col_lo + (jj + 0.5) * (col_hi - col_lo) / size - 0.5
+    rows = np.clip(np.rint(rows_f).astype(int), 0, height - 1)
+    cols = np.clip(np.rint(cols_f).astype(int), 0, width - 1)
+    ideal_rows = row_hi - (ii + 0.5) * (row_hi - row_lo) / size
+    ideal_cols = col_lo + (jj + 0.5) * (col_hi - col_lo) / size
+    dn = np.abs(rows + 0.5 - ideal_rows)
+    de = np.abs(cols + 0.5 - ideal_cols)
+    return {
+        "east_mean": round(float(de.mean()), 3),
+        "east_max": round(float(de.max()), 3),
+        "north_mean": round(float(dn.mean()), 3),
+        "north_max": round(float(dn.max()), 3),
+    }
+
+
 def audit_one(row: dict, g17: AefGeometry, g25: AefGeometry, raw: dict[str, Path]) -> dict:
     sid = row["sample_id"]
     scene = row["group_id"]
@@ -134,34 +177,41 @@ def audit_one(row: dict, g17: AefGeometry, g25: AefGeometry, raw: dict[str, Path
         r0, r1, c0, c1 = box
         feats = grid[:, r0:r1, c0:c1].astype(np.float32)
         h, w = feats.shape[1:]
+        # AEF NoData cells are zero-filled in every channel; exclude them from
+        # the correlation (review 2026-12-15 P2).
+        aef_valid = ~(feats == 0).all(axis=0)
         # Global grid indices: cell centres are east0 + (col + 0.5) * cell.
         rr, cc = np.meshgrid(np.arange(r0, r1), np.arange(c0, c1), indexing="ij")
         image = sample_cells(grey, transform, crs, meta, rr, cc)
         valid = np.isfinite(image)
-        if valid.sum() < 20:
-            out[tag] = {"valid": int(valid.sum()), "identity": None}
+        if (valid & aef_valid).sum() < 20:
+            out[tag] = {"valid": int((valid & aef_valid).sum()), "identity": None}
             continue
-        ident = score_grid(feats, image)
-        flipud = score_grid(feats[:, ::-1, :], image)
-        fliplr = score_grid(feats[:, :, ::-1], image)
+        ident = score_grid(feats, image, aef_valid)
+        flipud = score_grid(feats[:, ::-1, :], image, aef_valid[::-1, :])
+        fliplr = score_grid(feats[:, :, ::-1], image, aef_valid[:, ::-1])
         # shifts: move the image sample relative to the AEF cell
         shifts = {}
         for dr in (-2, -1, 0, 1, 2):
             for dc in (-2, -1, 0, 1, 2):
                 sub = sample_cells(grey, transform, crs, meta, rr + dr, cc + dc)
-                value = score_grid(feats, sub)
+                value = score_grid(feats, sub, aef_valid)
                 if value is not None:
                     shifts[(dr, dc)] = value
         best = max(shifts, key=lambda k: shifts[k])
+        grid_height, grid_width = grid.shape[1:]
         out[tag] = {
-            "valid": int(valid.sum()),
+            "valid": int((valid & aef_valid).sum()),
+            "nodata_cells": int((~aef_valid).sum()),
             "identity": round(ident, 3),
             "flipud": round(flipud, 3),
             "fliplr": round(fliplr, 3),
             "best_shift": best,
             "best_r": round(shifts[best], 3),
             "shift0_r": round(shifts.get((0, 0), float("nan")), 3),
-            "offset_from_0": [best[0] - 0, best[1] - 0],
+            "codes_offset_cells": codes_offsets(
+                meta, geom.exact[sid], (grid_height, grid_width), AEF_SIZE
+            ),
         }
     return out
 
