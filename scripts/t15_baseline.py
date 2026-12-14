@@ -332,6 +332,10 @@ class ChangeHeadAEFPair(ChangeHead):
         self.injectors_t2 = modules["t2"]
 
     def forward(self, feats1, feats2, aef_t1, aef_t2, output_size=None):
+        # Copy the level lists: this head reassigns conditioned levels in place,
+        # and callers may reuse the same frozen pyramid for another model.
+        feats1 = list(feats1)
+        feats2 = list(feats2)
         aef_t1 = aef_t1.float()
         aef_t2 = aef_t2.float()
         for level in self.deep_levels:

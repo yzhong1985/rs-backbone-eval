@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Qualitative T15 comparisons: pre/post, ground truth, prediction overlay, probability.
+
+Run in a GPU worker env with matplotlib::
+
+    PYTHONPATH=src:workers/lim/src workers/prithvi/.venv/bin/python \
+        scripts/t15_visualize.py --out /geodata/rs-eval/reports/t15_viz_2026-12-14
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np
+import torch
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+for extra in (ROOT / "src", ROOT / "workers/lim/src", ROOT / "scripts"):
+    if str(extra) not in sys.path:
+        sys.path.insert(0, str(extra))
+
+from lim_worker.mit import load_encoder, mit_huge  # noqa: E402
+from lim_worker.t14 import Normalisation, encode  # noqa: E402
+from t15_baseline import (  # noqa: E402
+    AefGeometry,
+    ChangeHead,
+    ChangeHeadAEFPair,
+    ChangeHeadAux,
+    ChangeTiles,
+    rows_by_split,
+)
+
+DATA = Path("/geodata/cd_dataset")
+MANIFEST = Path(
+    "/geodata/rs-eval/data/manifests/T15/"
+    "30b31d8c251cda0c304a299ddda3a803e28a53d59fc63091881b2c9ee38b93ec.jsonl"
+)
+AEF17 = Path("/home/yzhong/rs-eval-cache/t15-aef2017")
+AEF25 = Path("/home/yzhong/rs-eval-cache/t15-aef2025")
+SCENES = Path("/geodata/cd_dataset/raw/scenes.json")
+
+# (label, checkpoint, kind)
+MODELS = [
+    ("B0 image-only", "/tmp/opencode/t15_b3_baseline.pt", "b0"),
+    ("pair zero (2017/2025)", "/tmp/opencode/t15_aef_pairzero_mlp_s17.pt", "pair_zero"),
+    ("pair real (2017/2025)", "/tmp/opencode/t15_aef_pair_real_mlp_s17.pt", "pair"),
+    ("aux AEF", "/tmp/opencode/t15_aux_real_s17.pt", "aux"),
+]
+
+
+def make_head(kind: str):
+    if kind == "pair":
+        return ChangeHeadAEFPair("mlp")
+    if kind == "pair_zero":
+        return ChangeHeadAEFPair("mlp")
+    if kind == "aux":
+        return ChangeHeadAux()
+    return ChangeHead()
+
+
+def load_model(state_path: Path, kind: str, device: str):
+    state = torch.load(state_path, map_location="cpu", weights_only=True)
+    head = make_head(kind)
+    head.load_state_dict(state["head"], strict=True)
+    return head.to(device).eval()
+
+
+def overlay(base: np.ndarray, pred: np.ndarray, gt: np.ndarray) -> np.ndarray:
+    """TP green, FP red, FN blue on the post image."""
+    out = base.astype(np.float32).copy()
+    tp = (pred == 1) & (gt == 1)
+    fp = (pred == 1) & (gt == 0)
+    fn = (pred == 0) & (gt == 1)
+    for mask, color in ((tp, (0, 220, 0)), (fp, (230, 40, 40)), (fn, (40, 80, 230))):
+        out[mask] = 0.45 * out[mask] + 0.55 * np.array(color, dtype=np.float32)
+    return out.astype(np.uint8)
+
+
+def per_tile_f1(pred: np.ndarray, gt: np.ndarray) -> float:
+    tp = int(((pred == 1) & (gt == 1)).sum())
+    fp = int(((pred == 1) & (gt == 0)).sum())
+    fn = int(((pred == 0) & (gt == 1)).sum())
+    denom = 2 * tp + fp + fn
+    return 2.0 * tp / denom if denom else 1.0
+
+
+def select_tiles(splits: dict[str, list[dict]], limit: int = 8) -> list[dict]:
+    """Pick visually informative test tiles: high-change per scene + a hard/no-change one."""
+    test = splits["test"]
+    by_scene: dict[str, list[dict]] = {}
+    for row in test:
+        by_scene.setdefault(row["group_id"], []).append(row)
+    best_per_scene = []
+    for rows in by_scene.values():
+        scored = []
+        for row in rows:
+            label = np.asarray(Image.open(DATA / row["label_path"]).convert("L"))
+            scored.append((int(label.sum()), row))
+        best_per_scene.append(max(scored, key=lambda item: item[0]))
+    best_per_scene.sort(key=lambda item: item[0], reverse=True)
+    chosen = [row for _, row in best_per_scene[: max(1, limit - 2)]]
+    # add one low-change hard tile and one pure-negative tile if available
+    low = min(best_per_scene, key=lambda item: item[0])
+    if low[1] not in chosen:
+        chosen.append(low[1])
+    for row in test:
+        label = np.asarray(Image.open(DATA / row["label_path"]).convert("L"))
+        if label.sum() == 0 and row not in chosen:
+            chosen.append(row)
+            break
+    if len(chosen) < limit:
+        for row in test:
+            if row not in chosen:
+                chosen.append(row)
+            if len(chosen) >= limit:
+                break
+    return chosen[:limit]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--limit", type=int, default=8)
+    ap.add_argument("--device", default="cuda")
+    args = ap.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    splits = rows_by_split(MANIFEST)
+    rows = select_tiles(splits, args.limit)
+    device = args.device
+
+    # The encoder is frozen and identical across checkpoints.
+    encoder = mit_huge(in_chans=3)
+    load_encoder(Path("/geodata/rs-eval/weights/lim/mit_huge_600.pth"), encoder)
+    encoder = encoder.to(device).eval()
+    for parameter in encoder.parameters():
+        parameter.requires_grad_(False)
+    dtype = torch.float16 if device == "cuda" else torch.float32
+    if device == "cuda":
+        encoder = encoder.half()
+    norm = Normalisation(device, dtype)
+
+    dataset = ChangeTiles(rows, DATA, train=False)
+    batch = [dataset[i] for i in range(len(rows))]
+    t1 = torch.stack([item["t1"] for item in batch]).to(device)
+    t2 = torch.stack([item["t2"] for item in batch]).to(device)
+    gt = np.stack([item["label"].numpy() for item in batch])
+    feats1 = encode(encoder, t1, norm)
+    feats2 = encode(encoder, t2, norm)
+
+    geom17 = AefGeometry(rows, AEF17, SCENES)
+    geom25 = AefGeometry(rows, AEF25, SCENES)
+    aef17 = torch.stack(
+        [torch.from_numpy(geom17.codes(row["sample_id"], "real")) for row in rows]
+    ).to(device)
+    aef25 = torch.stack(
+        [torch.from_numpy(geom25.codes(row["sample_id"], "real")) for row in rows]
+    ).to(device)
+    zeros = torch.zeros_like(aef17)
+
+    models = []
+    for label, path, kind in MODELS:
+        if not Path(path).is_file():
+            continue
+        head = load_model(Path(path), kind, device)
+        with torch.no_grad():
+            if kind == "pair":
+                logits = head(feats1, feats2, aef17, aef25, output_size=(512, 512))
+            elif kind == "pair_zero":
+                logits = head(feats1, feats2, zeros, zeros, output_size=(512, 512))
+            else:
+                logits = head(feats1, feats2, output_size=(512, 512))
+            prob = torch.softmax(logits, dim=1)[:, 1].cpu().numpy()
+            pred = logits.argmax(dim=1).cpu().numpy()
+        models.append((label, prob, pred))
+
+    # Individual example sheets
+    for index, row in enumerate(rows):
+        a = np.asarray(Image.open(DATA / row["image_paths"][0]).convert("RGB"))
+        b = np.asarray(Image.open(DATA / row["image_paths"][1]).convert("RGB"))
+        label = gt[index]
+        fig, axes = plt.subplots(2, 4, figsize=(20, 10), constrained_layout=True)
+        axes = axes.ravel()
+        axes[0].imshow(a)
+        axes[0].set_title("pre (A)")
+        axes[1].imshow(b)
+        axes[1].set_title("post (B)")
+        axes[2].imshow(label, cmap="gray", vmin=0, vmax=1)
+        axes[2].set_title("ground truth")
+        for ax, (name, _prob, pred) in zip(axes[3:], models, strict=False):
+            f1 = per_tile_f1(pred[index], label)
+            ax.imshow(overlay(b, pred[index], label))
+            ax.set_title(f"{name}\nF1={f1:.3f}")
+        for ax in axes:
+            ax.axis("off")
+        fig.suptitle(row["sample_id"], fontsize=12)
+        fig.savefig(args.out / f"{index:02d}_{row['sample_id']}.png", dpi=140)
+        plt.close(fig)
+
+    # One model-comparison sheet: same tiles, columns = models.
+    columns = 3 + len(models)
+    fig, axes = plt.subplots(len(rows), columns, figsize=(4 * columns, 3.2 * len(rows)))
+    for col, title in enumerate(["pre (A)", "post (B)", "ground truth"]):
+        axes[0, col].set_title(title)
+    for col, (name, _, _) in enumerate(models):
+        axes[0, 3 + col].set_title(name)
+    for r, row in enumerate(rows):
+        a = np.asarray(Image.open(DATA / row["image_paths"][0]).convert("RGB"))
+        b = np.asarray(Image.open(DATA / row["image_paths"][1]).convert("RGB"))
+        axes[r, 0].imshow(a)
+        axes[r, 1].imshow(b)
+        axes[r, 2].imshow(gt[r], cmap="gray", vmin=0, vmax=1)
+        for col, (_, _, pred) in enumerate(models):
+            f1 = per_tile_f1(pred[r], gt[r])
+            axes[r, 3 + col].imshow(overlay(b, pred[r], gt[r]))
+            axes[r, 3 + col].set_xlabel(f"F1={f1:.3f}", fontsize=8)
+        axes[r, 0].set_ylabel(row["sample_id"], fontsize=6)
+        for ax in axes[r]:
+            ax.set_xticks([])
+            ax.set_yticks([])
+    fig.tight_layout()
+    fig.savefig(args.out / "model_comparison.png", dpi=130)
+    plt.close(fig)
+
+    metrics = {}
+    for name, _, pred in models:
+        metrics[name] = {
+            row["sample_id"]: round(per_tile_f1(pred[i], gt[i]), 6) for i, row in enumerate(rows)
+        }
+    (args.out / "per_tile_f1.json").write_text(
+        json.dumps(metrics, indent=1, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    print(
+        json.dumps(
+            {
+                name: {r["sample_id"]: metrics[name][r["sample_id"]] for r in rows}
+                for name, _, _ in models
+            },
+            indent=1,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
