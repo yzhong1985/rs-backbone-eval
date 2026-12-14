@@ -143,7 +143,7 @@ def main() -> int:
         "validation",
         Path(os.environ.get("RS_EVAL_FBP_ROOT", "/geodata/Five-Billion-Pixels")).resolve(),
         aef_root=aef_root,
-        aef_mode="real",
+        aef_mode=aef_mode,
         aef_year=aef_year,
         chip=chip,
     )

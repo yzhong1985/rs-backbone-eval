@@ -85,12 +85,17 @@ def overlay(base: np.ndarray, pred: np.ndarray, gt: np.ndarray) -> np.ndarray:
 
 
 def pca_rgb(aef: np.ndarray) -> np.ndarray:
-    """[N,64,16,16] AEF features -> [N,512,512,3] RGB from the first 3 PCs."""
-    n = aef.shape[0]
-    flat = aef.reshape(n * aef.shape[2] * aef.shape[3], aef.shape[1]).astype(np.float32)
+    """[N,64,H,W] AEF features -> [N,512,512,3] RGB from the first 3 PCs.
+
+    Keep the axes explicit: channels are the feature axis, H/W are spatial.
+    """
+    if aef.ndim != 4 or aef.shape[1] != 64:
+        raise ValueError(f"expected [N,64,H,W] AEF, got {aef.shape}")
+    n, channels, height, width = aef.shape
+    flat = np.moveaxis(aef, 1, -1).reshape(n * height * width, channels).astype(np.float32)
     centered = flat - flat.mean(axis=0, keepdims=True)
     _, _, vt = np.linalg.svd(centered, full_matrices=False)
-    proj = (centered @ vt[:3].T).reshape(n, aef.shape[2], aef.shape[3], 3)
+    proj = (centered @ vt[:3].T).reshape(n, height, width, 3)
     rgb = np.zeros_like(proj)
     for channel in range(3):
         lo, hi = np.percentile(proj[..., channel], [2, 98])

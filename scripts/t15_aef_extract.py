@@ -27,6 +27,8 @@ from pathlib import Path
 import numpy as np
 import rasterio
 from rasterio.enums import Resampling
+from rasterio.transform import Affine
+from rasterio.warp import reproject
 from rasterio.warp import transform as warp_transform
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +57,11 @@ def read_aef_overview(
     url = cog_path.replace("gs://", "https://storage.googleapis.com/")
     width = max(1, round((e1 - e0) / cell))
     height = max(1, round((n1 - n0) / cell))
+    # Destination is the full requested bbox, south-up. Anything outside the
+    # COG (or its clipped window) stays NoData instead of being stretched from
+    # the edge pixels (review 2026-12-14 P1).
+    destination = np.full((64, height, width), -128, dtype=np.int8)
+    dst_transform = Affine(cell, 0.0, e0, 0.0, cell, n0)
     with (
         rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", VSI_CACHE="TRUE"),
         rasterio.open("/vsicurl/" + url) as dataset,
@@ -62,19 +69,28 @@ def read_aef_overview(
         rows, cols = rasterio.transform.rowcol(
             dataset.transform, [e0, e1, e0, e1], [n0, n0, n1, n1]
         )
-        row0, row1 = int(min(rows)), int(max(rows)) + 1
-        col0, col1 = int(min(cols)), int(max(cols)) + 1
-        window = rasterio.windows.Window(col0, row0, max(1, col1 - col0), max(1, row1 - row0))
-        block = dataset.read(
-            window=window,
-            out_shape=(64, height, width),
-            resampling=Resampling.nearest,
-        )
-    # The AEF COGs are south-up (transform.e > 0), and the t15 extraction
-    # convention is also row 0 = south, so do NOT flip here. Decode exactly like
-    # read_aef_window: -128 means no-data, then sign(q)*(|q|/127.5)^2.
-    codes = block.astype(np.float32)
-    valid = (block != -128).all(axis=0)
+        row0 = max(0, int(min(rows)))
+        row1 = min(dataset.height, int(max(rows)) + 1)
+        col0 = max(0, int(min(cols)))
+        col1 = min(dataset.width, int(max(cols)) + 1)
+        if row1 > row0 and col1 > col0:
+            window = rasterio.windows.Window(col0, row0, col1 - col0, row1 - row0)
+            block = dataset.read(window=window)
+            reproject(
+                source=block,
+                destination=destination,
+                src_transform=dataset.window_transform(window),
+                src_crs=dataset.crs,
+                dst_transform=dst_transform,
+                dst_crs=dataset.crs,
+                src_nodata=-128,
+                dst_nodata=-128,
+                resampling=Resampling.nearest,
+            )
+    # Decode exactly like read_aef_window: -128 means no-data, then
+    # sign(q)*(|q|/127.5)^2. Destination row 0 is south, matching storage.
+    codes = destination.astype(np.float32)
+    valid = (destination != -128).all(axis=0)
     features = np.sign(codes) * (np.abs(codes) / 127.5) ** 2
     features *= valid[None]
     return features.astype(np.float16), (e1 - e0) / width, (n1 - n0) / height

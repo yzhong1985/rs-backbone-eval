@@ -82,6 +82,17 @@ def test_auxiliary_aef_loss_reaches_the_change_head() -> None:
     assert any(grad is not None and grad.abs().sum() > 0 for grad in grads)
 
 
+def test_focal_background_pixel_pushes_down_a_wrong_foreground_logit() -> None:
+    module = load_t15_baseline()
+    logits = torch.tensor([0.0, 2.0]).view(1, 2, 1, 1).requires_grad_(True)
+    target = torch.zeros(1, 1, 1, dtype=torch.long)
+    module.focal_dice_loss(logits, target).backward()
+    # Loss must increase with the (wrong) foreground logit, so the gradient is
+    # positive and the optimiser lowers it.
+    assert logits.grad is not None
+    assert logits.grad[0, 1, 0, 0] > 0
+
+
 def test_score_runs_the_head_in_eval_mode(tmp_path: Path) -> None:
     module = load_t15_baseline()
     rng = np.random.default_rng(0)

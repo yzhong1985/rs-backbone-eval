@@ -54,6 +54,7 @@ from lim_worker.t8 import (  # noqa: E402
     forward,
     mean_iou,
     normalise,
+    requires_aef_fingerprint,
 )
 
 from rs_backbone_eval.data.manifest import manifest_sha256  # noqa: E402
@@ -186,7 +187,7 @@ def main() -> int:
     aef_test_fingerprint = ""
     aef_eval_run = args.eval_run
     aef_test_recorded = ""
-    if arm == "R":
+    if arm == "R" and requires_aef_fingerprint(arm, aef_mode):
         expected_train = tags.get("aef_fingerprint") or ""
         if not expected_train:
             raise RuntimeError(f"{args.run_id} has no recorded AEF training fingerprint")

@@ -417,9 +417,11 @@ def focal_dice_loss(
     # sigmoid for focal and softmax for Dice changes the loss when the same
     # constant is added to both logits (review 2026-12-14 P1).
     prob = torch.softmax(logits, dim=1)[:, 1]
-    log_prob = F.log_softmax(logits, dim=1)[:, 1]
-    ce = -log_prob
-    p_t = prob * target + (1.0 - prob) * (1.0 - target)
+    log_prob = F.log_softmax(logits, dim=1)
+    # Background pixels must use -log P(background), not -log P(foreground).
+    log_p_t = target * log_prob[:, 1] + (1.0 - target) * log_prob[:, 0]
+    p_t = torch.exp(log_p_t)
+    ce = -log_p_t
     alpha_t = alpha * target + (1.0 - alpha) * (1.0 - target)
     focal = alpha_t * (1.0 - p_t).pow(gamma) * ce
     intersection = (prob * target).sum()
