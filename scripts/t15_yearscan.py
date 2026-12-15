@@ -92,14 +92,14 @@ def main() -> int:
         sid = row["sample_id"]
         y, x = (int(v) for v in sid.rsplit("__", 1)[1][1:].split("_x"))
         pre, transform, crs = sample_window(SCENES.parent / raw_path(scene, "A"), y, x)
-        post, _, _ = sample_window(SCENES.parent / raw_path(scene, "B"), y, x)
+        post, post_transform, post_crs = sample_window(SCENES.parent / raw_path(scene, "B"), y, x)
         label = np.asarray(Image.open(DATA / row["label_path"]).convert("L"))
         box = geoms[YEARS[0]].boxes[sid]
         meta = geoms[YEARS[0]].meta[scene]
         r0, r1, c0, c1 = box
         rr, cc = np.meshgrid(np.arange(r0, r1), np.arange(c0, c1), indexing="ij")
         pre_cells = sample_cells(pre, transform, crs, meta, rr, cc)
-        post_cells = sample_cells(post, transform, crs, meta, rr, cc)
+        post_cells = sample_cells(post, post_transform, post_crs, meta, rr, cc)
         east = meta["east0"] + (cc + 0.5) * meta["cell_x"]
         north = meta["north0"] + (rr + 0.5) * meta["cell_y"]
         lx, ly = warp_transform(meta["crs"], crs, east.ravel(), north.ravel())

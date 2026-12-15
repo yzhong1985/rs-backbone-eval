@@ -130,7 +130,7 @@ def main() -> int:
         scene = row["group_id"]
         y, x = (int(v) for v in sid.rsplit("__", 1)[1][1:].split("_x"))
         pre, transform, crs = sample_window(SCENES.parent / _raw_path(scene, "A"), y, x)
-        post, _, _ = sample_window(SCENES.parent / _raw_path(scene, "B"), y, x)
+        post, post_transform, post_crs = sample_window(SCENES.parent / _raw_path(scene, "B"), y, x)
         label = np.asarray(Image.open(DATA / row["label_path"]).convert("L"))
         meta17 = g17.meta[scene]
         meta25 = g25.meta[scene]
@@ -140,7 +140,7 @@ def main() -> int:
         r0, r1, c0, c1 = box17
         rr, cc = np.meshgrid(np.arange(r0, r1), np.arange(c0, c1), indexing="ij")
         pre_cells = sample_cells(pre, transform, crs, meta17, rr, cc)
-        post_cells = sample_cells(post, transform, crs, meta17, rr, cc)
+        post_cells = sample_cells(post, post_transform, post_crs, meta17, rr, cc)
         feats17 = grid17[:, r0:r1, c0:c1].astype(np.float32)
         feats17_flat = feats17.reshape(64, -1)
         _, feats25_flat, in_bounds = common_cell_features(

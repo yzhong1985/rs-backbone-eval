@@ -278,6 +278,30 @@ def test_score_grid_excludes_nodata_cells_from_the_correlation() -> None:
     assert masked is not None and masked < 0.5
 
 
+def test_yearscan_tile_bounds_use_window_local_coordinates() -> None:
+    """The window transform already includes the tile offset (review P1)."""
+    import rasterio.transform
+
+    module = load_module(ROOT / "scripts" / "t15_yearscan_all.py", "t15_yearscan_all_bounds")
+    meta = {
+        "crs": "EPSG:32651",
+        "east0": 0.0,
+        "north0": 0.0,
+        "cell_x": 10.0,
+        "cell_y": 10.0,
+        "grid": (1000, 1000),
+    }
+    # Tile at scene pixel x=768, y=500 with 4 m pixels; window-local origin.
+    west = 768 * 4.0
+    north = 5000.0
+    transform = rasterio.transform.Affine(4.0, 0.0, west, 0.0, -4.0, north)
+    row0, row1, col0, col1 = module.tile_bounds_cells(transform, "EPSG:32651", meta)
+    assert col0 == int(np.floor(west / 10.0))
+    assert col1 == int(np.ceil((west + 512 * 4.0) / 10.0)) + 1
+    assert row0 == int(np.floor((north - 512 * 4.0) / 10.0))
+    assert row1 == int(np.ceil(north / 10.0)) + 1
+
+
 def test_temporal_probe_uses_common_geographic_cells() -> None:
     """Both AEF years are indexed at the same geographic points (review P2)."""
     module = load_module(ROOT / "scripts" / "t15_temporal_probe.py", "t15_temporal_probe_test")

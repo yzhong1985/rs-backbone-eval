@@ -112,6 +112,26 @@ def pick_tiles(rows: list[dict]) -> list[dict]:
     return [row for _, row in scored[:TOP_TILES]]
 
 
+def tile_bounds_cells(pre_transform, pre_crs, meta: dict) -> tuple[int, int, int, int]:
+    """AEF cell bounds of the 512 px tile, from the window-local transform.
+
+    ``sample_window`` returns an affine already translated to the tile's own
+    window, so the corners must be in local pixel coordinates (0..512). Adding
+    the scene tile offset again shifted the requested footprint by the tile
+    origin (review 2026-12-15 P1: x=768 tiles became empty).
+    """
+    cx = np.array([0.0, 512.0, 0.0, 512.0], dtype=np.float64)
+    cy = np.array([0.0, 0.0, 512.0, 512.0], dtype=np.float64)
+    ex, ny = pre_transform * (cx, cy)
+    ex, ny = warp_transform(pre_crs, meta["crs"], ex, ny)
+    col0 = int(np.floor((float(min(ex)) - meta["east0"]) / meta["cell_x"]))
+    col1 = int(np.ceil((float(max(ex)) - meta["east0"]) / meta["cell_x"])) + 1
+    row0 = int(np.floor((float(min(ny)) - meta["north0"]) / meta["cell_y"]))
+    row1 = int(np.ceil((float(max(ny)) - meta["north0"]) / meta["cell_y"])) + 1
+    h, w = meta["grid"]
+    return max(0, row0), min(h, row1), max(0, col0), min(w, col1)
+
+
 def year_metrics(
     scene: str,
     tiles: list[dict],
@@ -128,25 +148,15 @@ def year_metrics(
         sid = row["sample_id"]
         y, x = (int(v) for v in sid.rsplit("__", 1)[1][1:].split("_x"))
         pre, transform, crs = sample_window(SCENES.parent / raw_path(scene, "A"), y, x)
-        post, _, _ = sample_window(SCENES.parent / raw_path(scene, "B"), y, x)
+        post, post_transform, post_crs = sample_window(SCENES.parent / raw_path(scene, "B"), y, x)
         label = np.asarray(Image.open(DATA / row["label_path"]).convert("L"))
         meta = metas[years[0]]
-        cx = np.array([x, x + 512, x, x + 512], dtype=np.float64)
-        cy = np.array([y, y, y + 512, y + 512], dtype=np.float64)
-        ex, ny = transform * (cx, cy)
-        ex, ny = warp_transform(crs, meta["crs"], ex, ny)
-        col0 = int(np.floor((float(min(ex)) - meta["east0"]) / meta["cell_x"]))
-        col1 = int(np.ceil((float(max(ex)) - meta["east0"]) / meta["cell_x"])) + 1
-        row0 = int(np.floor((float(min(ny)) - meta["north0"]) / meta["cell_y"]))
-        row1 = int(np.ceil((float(max(ny)) - meta["north0"]) / meta["cell_y"])) + 1
-        h, w = meta["grid"]
-        row0, row1 = max(0, row0), min(h, row1)
-        col0, col1 = max(0, col0), min(w, col1)
+        row0, row1, col0, col1 = tile_bounds_cells(transform, crs, meta)
         if row1 <= row0 or col1 <= col0:
             continue
         rr, cc = np.meshgrid(np.arange(row0, row1), np.arange(col0, col1), indexing="ij")
         pre_c = sample_cells(pre, transform, crs, meta, rr, cc)
-        post_c = sample_cells(post, transform, crs, meta, rr, cc)
+        post_c = sample_cells(post, post_transform, post_crs, meta, rr, cc)
         feats = {y_: grids[y_][:, row0:row1, col0:col1].astype(np.float32) for y_ in years}
         valid_all = np.ones(rr.shape, dtype=bool)
         for y_ in years:
