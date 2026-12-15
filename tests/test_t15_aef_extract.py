@@ -200,8 +200,61 @@ def test_cli_rerun_with_existing_grid_does_not_crash(
     # Resolution change: must attempt a recompute (offline stub), not crash.
     monkeypatch.setattr(module, "PARQUET", tmp_path / "no-such.parquet")
     monkeypatch.setattr(module, "official_slice", lambda *a, **k: [])
-    monkeypatch.setattr(module, "find_cog", lambda *a, **k: None)
+    monkeypatch.setattr(module, "intersecting_entries", lambda *a, **k: [])
     assert run_cli("40")[0]["skipped"] == "no AEF tile"
+
+
+def write_code_tif(path: Path, west: float, north: float, size: int, code: int) -> None:
+    profile = dict(
+        driver="GTiff",
+        height=size,
+        width=size,
+        count=64,
+        dtype="int8",
+        nodata=-128,
+        transform=from_origin(west, north, NATIVE, NATIVE),
+        crs="EPSG:32651",
+    )
+    with rasterio.open(path, "w", **profile) as dataset:
+        dataset.write(np.full((64, size, size), code, dtype="int8"))
+
+
+def test_10m_points_outside_the_cog_are_nodata_not_clamped(tmp_path: Path) -> None:
+    """A point 15 m east of the COG edge must be zero, not the edge feature.
+
+    Regression (review 2026-12-15 P1): read_aef_window clipped rows/cols, so
+    out-of-COG points received edge features and coverage stayed 100%.
+    """
+    module = load_module(EXTRACT_PATH, "t15_aef_extract_points_test")
+    write_code_tif(tmp_path / "aef.tif", WEST, NORTH, 16, 60)
+    xs = np.array([WEST + 80.0, WEST + 160.0 + 15.0])
+    ys = np.array([NORTH - 80.0, NORTH - 80.0])
+    features, coverage = module.read_aef_points(str(tmp_path / "aef.tif"), xs, ys)
+    assert coverage == pytest.approx(0.5)
+    assert (features[:, 0] != 0).all()
+    assert (features[:, 1] == 0).all()
+
+
+def test_multi_cog_mosaic_fills_the_union_for_both_resolutions(tmp_path: Path) -> None:
+    """Both pythons mosaic the intersecting COGs and share NoData rules."""
+    module = load_module(EXTRACT_PATH, "t15_aef_extract_mosaic_test")
+    left = tmp_path / "left.tif"
+    right = tmp_path / "right.tif"
+    write_code_tif(left, WEST, NORTH, 16, 60)
+    write_code_tif(right, WEST + 160.0, NORTH, 16, 90)
+    # 32 x 10 m wide union, request 320 m at 20 m -> 16 cells spanning both.
+    e0, n0 = WEST, NORTH - 160.0
+    feats10, cov10 = module.read_aef_points(
+        [str(left), str(right)], [e0 + 80.0, e0 + 240.0], [n0 + 80.0, n0 + 80.0]
+    )
+    assert cov10 == pytest.approx(1.0)
+    assert feats10[:, 0].max() > 0 and feats10[:, 1].max() > 0
+    feats20, cell_x, cell_y, cov20 = module.read_aef_overview(
+        [str(left), str(right)], e0, n0, e0 + 320.0, n0 + 80.0, 20.0
+    )
+    assert cov20 == pytest.approx(1.0)
+    assert feats20.shape[1:] == (4, 16)
+    assert (feats20 != 0).any(axis=0).all()
 
 
 def test_score_grid_excludes_nodata_cells_from_the_correlation() -> None:
@@ -225,19 +278,34 @@ def test_score_grid_excludes_nodata_cells_from_the_correlation() -> None:
     assert masked is not None and masked < 0.5
 
 
-def test_codes_offsets_measures_the_model_input_discrepancy() -> None:
-    """Tile-exact sampling: the 16x16 codes sit on the tile-subdivision centres."""
+def test_codes_offsets_uses_point_projection_on_rotated_imagery() -> None:
+    """Independent audit: project the 16x16 centres through a rotated transform."""
+    import rasterio.transform
+
     module = load_module(AUDIT_PATH, "t15_align_audit_codes_test")
-    meta = {"east0": 1000.0, "north0": 5000.0, "cell_x": 10.0, "cell_y": 10.0}
-    # Tile covering the whole 16-cell grid: offsets are pure rounding (0 here).
-    offsets = module.codes_offsets(meta, (0.0, 16.0, 0.0, 16.0), (16, 16), 16)
-    assert offsets["east_max"] == pytest.approx(0.0, abs=1e-6)
-    assert offsets["north_max"] == pytest.approx(0.0, abs=1e-6)
-    # A 4-cell tile inside the grid: nearest-cell rounding, bounded by 0.5.
-    inner = module.codes_offsets(meta, (2.0, 6.0, 2.0, 6.0), (16, 16), 16)
-    assert inner["east_max"] <= 0.5 + 1e-6
-    assert inner["north_max"] <= 0.5 + 1e-6
-    # A tile running past the grid edge: clamping bounds the walk-off instead
-    # of letting the offset grow unbounded.
-    clipped = module.codes_offsets(meta, (-2.0, 18.0, -2.0, 18.0), (16, 16), 16)
-    assert 0.5 < clipped["north_max"] <= 2.5
+    meta = {
+        "crs": "EPSG:32651",
+        "east0": 0.0,
+        "north0": 0.0,
+        "cell_x": 10.0,
+        "cell_y": 10.0,
+    }
+    transform = (
+        rasterio.transform.Affine.translation(500.0, 1500.0)
+        * rasterio.transform.Affine.rotation(15.0)
+        * rasterio.transform.Affine.scale(1.0, -1.0)
+    )
+    size = 16
+    step = 512.0 / size
+    centres = (np.arange(size) + 0.5) * step
+    col_px, row_px = np.meshgrid(centres, centres)
+    east, north = transform * (col_px.ravel(), row_px.ravel())
+    east = np.asarray(east).reshape(size, size)
+    north = np.asarray(north).reshape(size, size)
+    rows = np.floor(north / meta["cell_y"]).astype(int)
+    cols = np.floor(east / meta["cell_x"]).astype(int)
+    offsets = module.codes_offsets(
+        meta, rows, cols, transform, "EPSG:32651", 0, 0, (400, 400), size
+    )
+    assert offsets["east_max"] <= 0.5 + 1e-6
+    assert offsets["north_max"] <= 0.5 + 1e-6

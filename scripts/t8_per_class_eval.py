@@ -104,6 +104,15 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def needs_locked_test_record(split: str) -> bool:
+    """Only the locked test split needs an evaluate record + test fingerprint.
+
+    Validation has no locked evaluate record; the training ledger's
+    train/validation fingerprint is enough (review 2026-12-15 P2).
+    """
+    return split == "test"
+
+
 def class_scores(matrix: np.ndarray, names: dict[int, str], min_class: int = 0) -> dict:
     """IoU/support per present class and the macro mean used by the worker."""
     rows = matrix.sum(axis=1)
@@ -199,43 +208,47 @@ def main() -> int:
                 "AEF train/validation fingerprint does not match the training record "
                 f"({expected_train[:12]} != {current_train[:12]})"
             )
-        if aef_eval_run is None:
-            candidates = []
-            for candidate in args.runs_root.glob("*/run.json"):
-                try:
-                    payload = json.loads(candidate.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                tags_candidate = payload.get("tags") or {}
-                if (
-                    payload.get("status") == "completed"
-                    and tags_candidate.get("train_run") == args.run_id
-                ):
-                    candidates.append(candidate.parent.name)
-            if len(candidates) != 1:
-                raise RuntimeError(
-                    f"{args.run_id} needs --eval-run: found {len(candidates)} completed "
-                    "evaluate records"
-                )
-            aef_eval_run = candidates[0]
-        eval_record = json.loads(
-            (args.runs_root / aef_eval_run / "run.json").read_text(encoding="utf-8")
-        )
-        if eval_record.get("status") != "completed":
-            raise RuntimeError(f"evaluate record {aef_eval_run} is not completed")
-        if (eval_record.get("tags") or {}).get("train_run") != args.run_id:
-            raise RuntimeError(f"evaluate record {aef_eval_run} is not for {args.run_id}")
-        aef_test_recorded = (eval_record.get("tags") or {}).get("aef_test_fingerprint", "")
-        if not aef_test_recorded:
-            raise RuntimeError(f"evaluate record {aef_eval_run} has no AEF test fingerprint")
-        aef_test_fingerprint = aef_extraction_fingerprint(
-            manifest_path, aef_root, aef_year or 2017, splits=("test",)
-        )
-        if aef_test_fingerprint != aef_test_recorded:
-            raise RuntimeError(
-                "AEF test fingerprint does not match the locked evaluate record "
-                f"({aef_test_fingerprint[:12]} != {aef_test_recorded[:12]})"
+        if needs_locked_test_record(args.split):
+            if aef_eval_run is None:
+                candidates = []
+                for candidate in args.runs_root.glob("*/run.json"):
+                    try:
+                        payload = json.loads(candidate.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    tags_candidate = payload.get("tags") or {}
+                    if (
+                        payload.get("status") == "completed"
+                        and tags_candidate.get("train_run") == args.run_id
+                    ):
+                        candidates.append(candidate.parent.name)
+                if len(candidates) != 1:
+                    raise RuntimeError(
+                        f"{args.run_id} needs --eval-run: found {len(candidates)} completed "
+                        "evaluate records"
+                    )
+                aef_eval_run = candidates[0]
+            eval_record = json.loads(
+                (args.runs_root / aef_eval_run / "run.json").read_text(encoding="utf-8")
             )
+            if eval_record.get("status") != "completed":
+                raise RuntimeError(f"evaluate record {aef_eval_run} is not completed")
+            if (eval_record.get("tags") or {}).get("train_run") != args.run_id:
+                raise RuntimeError(f"evaluate record {aef_eval_run} is not for {args.run_id}")
+            aef_test_recorded = (eval_record.get("tags") or {}).get("aef_test_fingerprint", "")
+            if not aef_test_recorded:
+                raise RuntimeError(f"evaluate record {aef_eval_run} has no AEF test fingerprint")
+            aef_test_fingerprint = aef_extraction_fingerprint(
+                manifest_path, aef_root, aef_year or 2017, splits=("test",)
+            )
+            if aef_test_fingerprint != aef_test_recorded:
+                raise RuntimeError(
+                    "AEF test fingerprint does not match the locked evaluate record "
+                    f"({aef_test_fingerprint[:12]} != {aef_test_recorded[:12]})"
+                )
+        # Validation scoring only needs the training ledger's train/validation
+        # fingerprint; there is no locked test evaluate record for it (review
+        # 2026-12-15 P2).
 
     checkpoint = run_dir / "t8" / "best.pt"
     if not checkpoint.is_file():

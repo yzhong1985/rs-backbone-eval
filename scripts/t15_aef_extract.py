@@ -34,21 +34,40 @@ from rasterio.warp import transform as warp_transform
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
-from aef_extract import read_aef_window  # noqa: E402
 
-from rs_backbone_eval.data.aef_index import find_cog, official_slice  # noqa: E402
+from rs_backbone_eval.data.aef_index import official_slice  # noqa: E402
 
 PARQUET = Path("/geodata/rs-eval/data/derived/aef/aef_index.parquet")
+NODATA = -128
 
 
 def zone_of(lon: float) -> int:
     return int((lon + 180.0) // 6.0) + 1
 
 
-# Bump when the pixel pipeline changes (overview serving, coverage reporting).
+def open_location(path: str) -> str:
+    """Local paths open directly; http(s)/gs goes through the curl VSI handler."""
+    url = path.replace("gs://", "https://storage.googleapis.com/")
+    return f"/vsicurl/{url}" if url.startswith(("http://", "https://")) else url
+
+
+def intersecting_entries(
+    index: dict, west: float, south: float, east: float, north: float
+) -> list[dict]:
+    """Every COG whose UTM bounds intersect the requested bbox (mosaic set)."""
+    out = []
+    for entry in index.get("entries", []):
+        left, bottom, right, top = entry["bounds"]
+        if left < east and right > west and bottom < north and top > south:
+            out.append(entry)
+    return out
+
+
+# Bump when the pixel pipeline changes (overview serving, coverage reporting,
+# mosaic/NoData rules, version 3: multi-COG mosaic + no clamping).
 # A sidecar without a matching version/cell is recomputed, so a 20 m -> 40 m
 # rerun in the same directory can never reuse the old grid silently.
-EXTRACTION_VERSION = 2
+EXTRACTION_VERSION = 3
 
 
 def sidecar_is_reusable(meta_path: Path, year: int, cell: float) -> bool:
@@ -67,77 +86,83 @@ def sidecar_is_reusable(meta_path: Path, year: int, cell: float) -> bool:
 
 
 def read_aef_overview(
-    cog_path: str, e0: float, n0: float, e1: float, n1: float, cell: float
-) -> tuple[np.ndarray, float, float]:
-    """Read a coarse AEF grid through the COG overviews.
+    cog_path: str | list[str],
+    e0: float,
+    n0: float,
+    e1: float,
+    n1: float,
+    cell: float,
+) -> tuple[np.ndarray, float, float, float]:
+    """Read a coarse AEF mosaic through the COG overviews.
 
-    The 2025 COGs are requester-pays and full-resolution range reads are far
-    too slow for a scene; a 40 m overview read is a few seconds. Returns
-    ``[64, h, w]`` south-up features plus the effective cell sizes.
+    ``cog_path`` may be a list of COGs: every COG intersecting the requested
+    bbox is read and mosaicked into one destination grid, with NoData outside
+    the union (review 2026-12-15 P1: a single COG left adjacent coverage blank
+    or was filled from the wrong side). Returns ``[64, h, w]`` south-up
+    features, effective cell sizes and coverage over the requested bbox.
     """
-    url = cog_path.replace("gs://", "https://storage.googleapis.com/")
-    # Local paths (tests, offline copies) open directly; only http(s) goes
-    # through the curl VSI handler.
-    location = f"/vsicurl/{url}" if url.startswith(("http://", "https://")) else url
+    paths = [cog_path] if isinstance(cog_path, str) else list(cog_path)
     width = max(1, round((e1 - e0) / cell))
     height = max(1, round((n1 - n0) / cell))
-    # Destination is the full requested bbox, south-up. Anything outside the
-    # COG (or its clipped window) stays NoData instead of being stretched from
-    # the edge pixels (review 2026-12-14 P1).
-    destination = np.full((64, height, width), -128, dtype=np.int8)
+    # Destination is the full requested bbox, south-up. Anything outside every
+    # COG stays NoData instead of being stretched from edge pixels.
+    destination = np.full((64, height, width), NODATA, dtype=np.int8)
     dst_transform = Affine(cell, 0.0, e0, 0.0, cell, n0)
-    with (
-        rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", VSI_CACHE="TRUE"),
-        rasterio.open(location) as dataset,
-    ):
-        rows, cols = rasterio.transform.rowcol(
-            dataset.transform, [e0, e1, e0, e1], [n0, n0, n1, n1]
-        )
-        row0 = max(0, int(min(rows)))
-        row1 = min(dataset.height, int(max(rows)) + 1)
-        col0 = max(0, int(min(cols)))
-        col1 = min(dataset.width, int(max(cols)) + 1)
-        if row1 > row0 and col1 > col0:
-            window = rasterio.windows.Window(col0, row0, col1 - col0, row1 - row0)
-            # Serve the request from the COG overviews instead of the
-            # full-resolution window (review 2026-12-15 P2): reading with an
-            # out_shape decimated by the overview factor makes GDAL pick the
-            # overview level, so a 20 m request does not pay for 10 m bytes.
-            native = abs(dataset.transform.a) or cell
-            factor = max(1.0, cell / float(native))
-            out_h = max(1, int(round((row1 - row0) / factor)))
-            out_w = max(1, int(round((col1 - col0) / factor)))
-            block = dataset.read(
-                window=window,
-                out_shape=(64, out_h, out_w),
-                resampling=Resampling.nearest,
-            )
-            # The buffer still covers exactly the window extent; only the
-            # pixel size is scaled, so no stretching is introduced.
-            src = dataset.window_transform(window)
-            src_transform = Affine(
-                src.a * ((col1 - col0) / out_w),
-                src.b,
-                src.c,
-                src.d,
-                src.e * ((row1 - row0) / out_h),
-                src.f,
-            )
-            reproject(
-                source=block,
-                destination=destination,
-                src_transform=src_transform,
-                src_crs=dataset.crs,
-                dst_transform=dst_transform,
-                dst_crs=dataset.crs,
-                src_nodata=-128,
-                dst_nodata=-128,
-                resampling=Resampling.nearest,
-            )
+    with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", VSI_CACHE="TRUE"):
+        for path in paths:
+            with rasterio.open(open_location(path)) as dataset:
+                rows, cols = rasterio.transform.rowcol(
+                    dataset.transform, [e0, e1, e0, e1], [n0, n0, n1, n1]
+                )
+                row0 = max(0, int(min(rows)))
+                row1 = min(dataset.height, int(max(rows)) + 1)
+                col0 = max(0, int(min(cols)))
+                col1 = min(dataset.width, int(max(cols)) + 1)
+                if row1 <= row0 or col1 <= col0:
+                    continue
+                window = rasterio.windows.Window(col0, row0, col1 - col0, row1 - row0)
+                # Serve the request from the COG overviews instead of the
+                # full-resolution window (review 2026-12-15 P2): reading with
+                # an out_shape decimated by the overview factor makes GDAL pick
+                # the overview level, so a 20 m request does not pay for 10 m.
+                native = abs(dataset.transform.a) or cell
+                factor = max(1.0, cell / float(native))
+                out_h = max(1, int(round((row1 - row0) / factor)))
+                out_w = max(1, int(round((col1 - col0) / factor)))
+                block = dataset.read(
+                    window=window,
+                    out_shape=(64, out_h, out_w),
+                    resampling=Resampling.nearest,
+                )
+                src = dataset.window_transform(window)
+                src_transform = Affine(
+                    src.a * ((col1 - col0) / out_w),
+                    src.b,
+                    src.c,
+                    src.d,
+                    src.e * ((row1 - row0) / out_h),
+                    src.f,
+                )
+                tile = np.full((64, height, width), NODATA, dtype=np.int8)
+                reproject(
+                    source=block,
+                    destination=tile,
+                    src_transform=src_transform,
+                    src_crs=dataset.crs,
+                    dst_transform=dst_transform,
+                    dst_crs=dataset.crs,
+                    src_nodata=NODATA,
+                    dst_nodata=NODATA,
+                    resampling=Resampling.nearest,
+                    init_dest_nodata=True,
+                )
+                valid = tile != NODATA
+                # Keep already-mosaicked cells where the new COG has NoData.
+                destination[valid] = tile[valid]
     # Decode exactly like read_aef_window: -128 means no-data, then
     # sign(q)*(|q|/127.5)^2. Destination row 0 is south, matching storage.
     codes = destination.astype(np.float32)
-    valid = (destination != -128).all(axis=0)
+    valid = (destination != NODATA).all(axis=0)
     # Coverage over the *requested* bbox, not the covered window: a
     # cross-boundary scene must report < 1.0 (review 2026-12-15 P2).
     coverage = float(valid.mean())
@@ -149,6 +174,57 @@ def read_aef_overview(
         (n1 - n0) / height,
         coverage,
     )
+
+
+def read_aef_points(
+    cog_paths: str | list[str], xs: np.ndarray, ys: np.ndarray
+) -> tuple[np.ndarray, float]:
+    """Nearest AEF cell for every point, mosaicking COGs and keeping NoData.
+
+    Points outside every COG (or on a -128 cell) get zero features and are
+    excluded from the returned coverage. The old ``read_aef_window`` clipped
+    out-of-COG rows/cols to the edge, silently painting edge features outside
+    the COG and reporting 100% coverage (review 2026-12-15 P1).
+    """
+    paths = [cog_paths] if isinstance(cog_paths, str) else list(cog_paths)
+    xs = np.asarray(xs, dtype=np.float64).ravel()
+    ys = np.asarray(ys, dtype=np.float64).ravel()
+    out = np.zeros((64, xs.size), dtype=np.float16)
+    covered = np.zeros(xs.size, dtype=bool)
+    with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", VSI_CACHE="TRUE"):
+        for path in paths:
+            with rasterio.open(open_location(path)) as dataset:
+                rows, cols = rasterio.transform.rowcol(dataset.transform, xs, ys)
+                rows = np.asarray(rows)
+                cols = np.asarray(cols)
+                inside = (
+                    (rows >= 0) & (rows < dataset.height) & (cols >= 0) & (cols < dataset.width)
+                )
+                if not inside.any():
+                    continue
+                r_in = rows[inside]
+                c_in = cols[inside]
+                row0, row1 = int(r_in.min()), int(r_in.max()) + 1
+                col0, col1 = int(c_in.min()), int(c_in.max()) + 1
+                window = rasterio.windows.Window(col0, row0, col1 - col0, row1 - row0)
+                block = dataset.read(window=window).astype(np.int16)
+                flipped = bool(dataset.transform.e > 0)
+                if flipped:
+                    block = block[:, ::-1, :]
+                    r_in = block.shape[1] - 1 - (r_in - row0)
+                else:
+                    r_in = r_in - row0
+                c_in = c_in - col0
+                sampled = block[:, r_in, c_in]
+                ok = (sampled != NODATA).all(axis=0)
+                if not ok.any():
+                    continue
+                values = sampled[:, ok].astype(np.float32)
+                values = np.sign(values) * (np.abs(values) / 127.5) ** 2
+                idx = np.flatnonzero(inside)[ok]
+                out[:, idx] = values.astype(np.float16)
+                covered[idx] = True
+    return out, float(covered.mean())
 
 
 def main() -> int:
@@ -207,18 +283,19 @@ def main() -> int:
             index = official_slice(PARQUET, args.year, zone_name)
             with lock:
                 cache[zone_name] = index
-        entry = find_cog(index, float(np.mean(xs)), float(np.mean(ys)))
-        if entry is None:
+        entries = intersecting_entries(index, e0, n0, e1, n1)
+        if not entries:
             return {"scene": name, "skipped": "no AEF tile"}
+        paths = [entry["path"] for entry in entries]
         t = time.time()
         if cell <= 10:
-            features, aef_meta = read_aef_window(entry["path"], grid_x.ravel(), grid_y.ravel())
+            features, coverage = read_aef_points(paths, grid_x.ravel(), grid_y.ravel())
             h, w = len(ys), len(xs)
-            # read_aef_window already returns decoded float features (not int8 codes).
-            codes = features.reshape(64, h, w).astype(np.float16)
+            codes = features.reshape(64, h, w)
             cell_x, cell_y = cell, cell
+            aef_meta = {"valid_share": coverage}
         else:
-            codes, cell_x, cell_y, coverage = read_aef_overview(entry["path"], e0, n0, e1, n1, cell)
+            codes, cell_x, cell_y, coverage = read_aef_overview(paths, e0, n0, e1, n1, cell)
             h, w = codes.shape[1:]
             aef_meta = {"valid_share": coverage}
         np.savez_compressed(
@@ -241,7 +318,8 @@ def main() -> int:
             "grid": [h, w],
             "east0": e0,
             "north0": n0,
-            "cog": entry["path"],
+            "cog": paths[0],
+            "cogs": paths,
             "valid_share": aef_meta.get("valid_share"),
             "seconds": round(time.time() - started, 1),
             "read_seconds": round(time.time() - t, 1),

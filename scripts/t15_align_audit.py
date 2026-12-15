@@ -132,35 +132,39 @@ def sample_cells(
 
 def codes_offsets(
     meta: dict,
-    exact: tuple[float, float, float, float],
+    sample_rows: np.ndarray,
+    sample_cols: np.ndarray,
+    transform,
+    raw_crs,
+    tile_row: int,
+    tile_col: int,
     grid_shape: tuple[int, int],
     size: int,
 ) -> dict:
-    """Residual offset (in cells) between the 16x16 ``codes`` sampling and
-    the tile-subdivision centres the model input nominally represents.
+    """Independent check of the 16x16 model input sampling offsets (in cells).
 
-    Mirrors ``AefGeometry.codes``: nearest native cell to each ideal centre,
-    clamped to the grid. With the tile-exact sampling this is pure rounding
-    (<= 0.5 cells); the pre-fix padded-crop resampling measured ~1 cell mean
-    and up to ~3 cells (review 2026-12-15 P2).
+    Re-projects every model sample position from image pixel space through the
+    real image transform and the CRS warp, rather than sharing any bounding-box
+    shortcut with the sampler. On rotated imagery the old bbox audit missed a
+    ~12.9-cell error (review 2026-12-15 P1).
     """
-    row_lo, row_hi, col_lo, col_hi = exact
-    height, width = grid_shape
-    ii = np.arange(size)
-    jj = np.arange(size)
-    rows_f = row_hi - (ii + 0.5) * (row_hi - row_lo) / size - 0.5
-    cols_f = col_lo + (jj + 0.5) * (col_hi - col_lo) / size - 0.5
-    rows = np.clip(np.rint(rows_f).astype(int), 0, height - 1)
-    cols = np.clip(np.rint(cols_f).astype(int), 0, width - 1)
-    ideal_rows = row_hi - (ii + 0.5) * (row_hi - row_lo) / size
-    ideal_cols = col_lo + (jj + 0.5) * (col_hi - col_lo) / size
-    dn = np.abs(rows + 0.5 - ideal_rows)
-    de = np.abs(cols + 0.5 - ideal_cols)
+    meta_crs = meta["crs"]
+    step = 512.0 / size
+    centres = (np.arange(size) + 0.5) * step
+    cols_px, rows_px = np.meshgrid(tile_col + centres, tile_row + centres)
+    east_raw, north_raw = transform * (cols_px.ravel(), rows_px.ravel())
+    east, north = warp_transform(raw_crs, meta_crs, east_raw, north_raw)
+    east = np.asarray(east).reshape(size, size)
+    north = np.asarray(north).reshape(size, size)
+    ideal_col = (east - meta["east0"]) / meta["cell_x"] - 0.5
+    ideal_row = (north - meta["north0"]) / meta["cell_y"] - 0.5
+    de = sample_cols.astype(np.float64) - ideal_col
+    dn = sample_rows.astype(np.float64) - ideal_row
     return {
-        "east_mean": round(float(de.mean()), 3),
-        "east_max": round(float(de.max()), 3),
-        "north_mean": round(float(dn.mean()), 3),
-        "north_max": round(float(dn.max()), 3),
+        "east_mean": round(float(np.abs(de).mean()), 3),
+        "east_max": round(float(np.abs(de).max()), 3),
+        "north_mean": round(float(np.abs(dn).mean()), 3),
+        "north_max": round(float(np.abs(dn).max()), 3),
     }
 
 
@@ -210,7 +214,15 @@ def audit_one(row: dict, g17: AefGeometry, g25: AefGeometry, raw: dict[str, Path
             "best_r": round(shifts[best], 3),
             "shift0_r": round(shifts.get((0, 0), float("nan")), 3),
             "codes_offset_cells": codes_offsets(
-                meta, geom.exact[sid], (grid_height, grid_width), AEF_SIZE
+                meta,
+                geom.sample_rows[sid],
+                geom.sample_cols[sid],
+                transform,
+                crs,
+                0,
+                0,
+                (grid_height, grid_width),
+                AEF_SIZE,
             ),
         }
     return out

@@ -58,7 +58,7 @@ def test_aef_crop_flips_the_south_up_storage_to_north_up() -> None:
     module._AEF_GRIDS.pop((root, scene))
 
 
-def test_codes_samples_the_tile_extent_not_the_padded_crop() -> None:
+def test_codes_uses_the_precomputed_tile_sample_indices() -> None:
     module = load_t15_baseline()
     root = Path("/tmp/t15-codes-test")
     scene = "scene"
@@ -68,18 +68,66 @@ def test_codes_samples_the_tile_extent_not_the_padded_crop() -> None:
     geometry = module.AefGeometry.__new__(module.AefGeometry)
     geometry.aef_root = root
     try:
-        # Tile covering the whole grid: codes must be the north-up flip, i.e.
-        # every output cell is the native cell under that tile subdivision.
-        geometry.exact = {sid: (0.0, 16.0, 0.0, 16.0)}
+        rows = np.arange(15, -1, -1, dtype=np.int32)[:, None].repeat(16, axis=1)
+        cols = np.arange(16, dtype=np.int32)[None, :].repeat(16, axis=0)
+        geometry.sample_rows = {sid: rows}
+        geometry.sample_cols = {sid: cols}
         assert np.array_equal(geometry.codes(sid, "real"), grid[:, ::-1, :])
         assert (geometry.codes(sid, "zero") == 0).all()
-        # Sub-tile: every sampled cell must come from the tile's own cells.
-        geometry.exact = {sid: (2.0, 6.0, 2.0, 6.0)}
+    finally:
+        module._AEF_GRIDS.pop((root, scene))
+
+
+def test_code_indices_project_points_through_a_rotated_transform() -> None:
+    """Rotated 15 deg tile: point projection keeps offsets <= 0.5 cells."""
+    import rasterio.transform
+
+    module = load_t15_baseline()
+    root = Path("/tmp/t15-codes-rot-test")
+    scene = "scene"
+    sid = f"{scene}__y00000_x00000"
+    grid = np.zeros((64, 400, 400), dtype=np.float16)
+    # encode south-up row/col in bands 0/1
+    rr, cc = np.meshgrid(np.arange(400), np.arange(400), indexing="ij")
+    grid[0] = rr.astype(np.float16)
+    grid[1] = cc.astype(np.float16)
+    module._AEF_GRIDS[(root, scene)] = grid
+    geometry = module.AefGeometry.__new__(module.AefGeometry)
+    geometry.aef_root = root
+    geometry.meta = {
+        scene: {
+            "crs": "EPSG:32651",
+            "east0": 0.0,
+            "north0": 0.0,
+            "cell_x": 10.0,
+            "cell_y": 10.0,
+        }
+    }
+    transform = (
+        rasterio.transform.Affine.translation(500.0, 1500.0)
+        * rasterio.transform.Affine.rotation(15.0)
+        * rasterio.transform.Affine.scale(1.0, -1.0)
+    )
+    try:
+        rows, cols = geometry._code_indices(sid, scene, transform, "EPSG:32651")
+        step = 512.0 / module.AEF_SIZE
+        centres = (np.arange(module.AEF_SIZE) + 0.5) * step
+        col_px, row_px = np.meshgrid(centres, centres)
+        east, north = transform * (col_px.ravel(), row_px.ravel())
+        east = np.asarray(east).reshape(module.AEF_SIZE, module.AEF_SIZE)
+        north = np.asarray(north).reshape(module.AEF_SIZE, module.AEF_SIZE)
+        ideal_row = (north - 0.0) / 10.0 - 0.5
+        ideal_col = (east - 0.0) / 10.0 - 0.5
+        assert np.abs(rows - ideal_row).max() <= 0.5 + 1e-6
+        assert np.abs(cols - ideal_col).max() <= 0.5 + 1e-6
+        # The old bbox-interior interpolation would be far off on this tile.
+        bbox_rows = np.linspace(rows.max(), rows.min(), module.AEF_SIZE)
+        assert np.abs(bbox_rows[:, None] - ideal_row).max() > 2.0
+        geometry.sample_rows = {sid: rows}
+        geometry.sample_cols = {sid: cols}
         codes = geometry.codes(sid, "real")
-        rows = codes[0] // 16
-        cols = codes[0] % 16
-        assert rows.min() >= 2 and rows.max() <= 5
-        assert cols.min() >= 2 and cols.max() <= 5
+        assert np.array_equal(codes[0], rows.astype(np.float16))
+        assert np.array_equal(codes[1], cols.astype(np.float16))
     finally:
         module._AEF_GRIDS.pop((root, scene))
 

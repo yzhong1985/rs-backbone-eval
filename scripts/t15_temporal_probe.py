@@ -6,12 +6,17 @@ If the b3 pre/post pair really matches t1=2017 / t2=2025, then inside
 than with the 2017 AEF, and the pre image vice versa. Flat or reversed
 differentials indicate the year proxy is wrong (temporal mismatch).
 
+Both years are evaluated on the **same geographic sample points and the same
+common-valid changed cells** (review 2026-12-15 P2: subtracting correlations
+computed on each year's own valid mask fabricated large differences).
+
     PYTHONPATH=src:workers/lim/src:scripts workers/prithvi/.venv/bin/python \
         scripts/t15_temporal_probe.py
 """
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -55,7 +60,7 @@ def change_fraction(label: np.ndarray, px: np.ndarray, py: np.ndarray) -> np.nda
 
 
 def max_pc_corr(feats: np.ndarray, grey: np.ndarray, mask: np.ndarray) -> float | None:
-    """Max |corr| between AEF PCs and grey over masked cells ([64,h,w], [h,w])."""
+    """Max |corr| between AEF PCs and grey over one shared cell mask."""
     if mask.sum() < 15:
         return None
     flat = feats[:, mask].T.astype(np.float32)
@@ -71,6 +76,33 @@ def max_pc_corr(feats: np.ndarray, grey: np.ndarray, mask: np.ndarray) -> float 
         if np.isfinite(r):
             best = max(best, r)
     return best
+
+
+def common_cell_features(
+    feats17: np.ndarray,
+    meta17: dict,
+    rows17: np.ndarray,
+    cols17: np.ndarray,
+    grid25: np.ndarray,
+    meta25: dict,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Features for both years at the same geographic cell centres.
+
+    Uses the 2017 grid cell centres as the common points and indexes the 2025
+    grid at those coordinates, returning ``(feats17, feats25)`` plus a
+    ``same`` validity mask propagated by the caller (see ``valid`` return).
+    Returns ``(feats17_flat, feats25_flat, in_bounds)`` as three arrays.
+    """
+    east = meta17["east0"] + (cols17 + 0.5) * meta17["cell_x"]
+    north = meta17["north0"] + (rows17 + 0.5) * meta17["cell_y"]
+    col25 = np.floor((east - meta25["east0"]) / meta25["cell_x"]).astype(int)
+    row25 = np.floor((north - meta25["north0"]) / meta25["cell_y"]).astype(int)
+    h25, w25 = grid25.shape[1:]
+    in_bounds = (row25 >= 0) & (row25 < h25) & (col25 >= 0) & (col25 < w25)
+    feats25 = np.zeros((64, east.size), dtype=np.float32)
+    sel = in_bounds.ravel()
+    feats25[:, sel] = grid25[:, row25.ravel()[sel], col25.ravel()[sel]]
+    return feats17, feats25, in_bounds
 
 
 def main() -> int:
@@ -100,78 +132,93 @@ def main() -> int:
         pre, transform, crs = sample_window(SCENES.parent / _raw_path(scene, "A"), y, x)
         post, _, _ = sample_window(SCENES.parent / _raw_path(scene, "B"), y, x)
         label = np.asarray(Image.open(DATA / row["label_path"]).convert("L"))
-        out = {"sample": sid, "tile_change_frac": round(row["change_frac"], 3)}
-        for tag, geom in (("a17", g17), ("a25", g25)):
-            meta = geom.meta[scene]
-            box = geom.boxes[sid]
-            grid = _AEF_GRIDS[(geom.aef_root, scene)]
-            r0, r1, c0, c1 = box
-            feats = grid[:, r0:r1, c0:c1].astype(np.float32)
-            rr, cc = np.meshgrid(np.arange(r0, r1), np.arange(c0, c1), indexing="ij")
-            pre_cells = sample_cells(pre, transform, crs, meta, rr, cc)
-            post_cells = sample_cells(post, transform, crs, meta, rr, cc)
-            ok = np.isfinite(pre_cells) & np.isfinite(post_cells) & ~(feats == 0).all(axis=0)
-            if ok.sum() < 50:
-                out[tag] = {"valid": int(ok.sum())}
-                continue
-            # cell-centre pixel coordinates for the change fraction
-            east = meta["east0"] + (cc + 0.5) * meta["cell_x"]
-            north = meta["north0"] + (rr + 0.5) * meta["cell_y"]
-            lx, ly = warp_transform(meta["crs"], crs, east.ravel(), north.ravel())
-            px, py = (~transform) * (
-                np.asarray(lx).reshape(east.shape),
-                np.asarray(ly).reshape(north.shape),
-            )
-            frac = change_fraction(label, px, py)
-            changed = ok & (frac > 0.3)
-            stable = ok & (frac == 0.0)
-            out[tag] = {
-                "valid": int(ok.sum()),
+        meta17 = g17.meta[scene]
+        meta25 = g25.meta[scene]
+        box17 = g17.boxes[sid]
+        grid17 = _AEF_GRIDS[(g17.aef_root, scene)]
+        grid25 = _AEF_GRIDS[(g25.aef_root, scene)]
+        r0, r1, c0, c1 = box17
+        rr, cc = np.meshgrid(np.arange(r0, r1), np.arange(c0, c1), indexing="ij")
+        pre_cells = sample_cells(pre, transform, crs, meta17, rr, cc)
+        post_cells = sample_cells(post, transform, crs, meta17, rr, cc)
+        feats17 = grid17[:, r0:r1, c0:c1].astype(np.float32)
+        feats17_flat = feats17.reshape(64, -1)
+        _, feats25_flat, in_bounds = common_cell_features(
+            feats17_flat, meta17, rr, cc, grid25, meta25
+        )
+        in_bounds_flat = np.asarray(in_bounds).ravel()
+        # Common mask: same geographic points, both AEF years valid, both images.
+        valid17 = ~(feats17_flat == 0).all(axis=0)
+        valid25 = ~(feats25_flat == 0).all(axis=0)
+        common = (
+            np.isfinite(pre_cells.ravel())
+            & np.isfinite(post_cells.ravel())
+            & valid17
+            & valid25
+            & in_bounds_flat
+        )
+        out = {
+            "sample": sid,
+            "tile_change_frac": round(row["change_frac"], 3),
+            "common_valid": int(common.sum()),
+        }
+        if common.sum() < 50:
+            out["skipped"] = "too few common cells"
+            stats.append(out)
+            print(out, flush=True)
+            continue
+        east = meta17["east0"] + (cc.ravel() + 0.5) * meta17["cell_x"]
+        north = meta17["north0"] + (rr.ravel() + 0.5) * meta17["cell_y"]
+        lx, ly = warp_transform(meta17["crs"], crs, east, north)
+        px, py = (~transform) * (np.asarray(lx), np.asarray(ly))
+        frac = change_fraction(label, px, py).ravel()
+        changed = common & (frac > 0.3)
+        stable = common & (frac == 0.0)
+        pre_flat = pre_cells.ravel()
+        post_flat = post_cells.ravel()
+        out.update(
+            {
                 "n_changed": int(changed.sum()),
-                "pre_all": max_pc_corr(feats, pre_cells, ok),
-                "post_all": max_pc_corr(feats, post_cells, ok),
-                "pre_changed": max_pc_corr(feats, pre_cells, changed),
-                "post_changed": max_pc_corr(feats, post_cells, changed),
-                "pre_stable": max_pc_corr(feats, pre_cells, stable),
-                "post_stable": max_pc_corr(feats, post_cells, stable),
+                "a17": {
+                    "pre_changed": max_pc_corr(feats17_flat, pre_flat, changed),
+                    "post_changed": max_pc_corr(feats17_flat, post_flat, changed),
+                    "pre_stable": max_pc_corr(feats17_flat, pre_flat, stable),
+                    "post_stable": max_pc_corr(feats17_flat, post_flat, stable),
+                },
+                "a25": {
+                    "pre_changed": max_pc_corr(feats25_flat, pre_flat, changed),
+                    "post_changed": max_pc_corr(feats25_flat, post_flat, changed),
+                    "pre_stable": max_pc_corr(feats25_flat, pre_flat, stable),
+                    "post_stable": max_pc_corr(feats25_flat, post_flat, stable),
+                },
             }
+        )
         stats.append(out)
         print(out, flush=True)
-
-    import json
 
     Path("/tmp/opencode/t15_temporal_probe.json").write_text(
         json.dumps(stats, ensure_ascii=False, indent=1), encoding="utf-8"
     )
-    # aggregate: the differentials that should be positive if t1=2017/t2=2025
-    d_post = [
-        s["a25"]["post_changed"] - s["a17"]["post_changed"]
+    ok = [
+        s
         for s in stats
         if isinstance(s.get("a17"), dict)
         and s["a17"].get("pre_changed") is not None
-        and isinstance(s.get("a25"), dict)
         and s["a25"].get("post_changed") is not None
     ]
-    d_pre = [
-        s["a17"]["pre_changed"] - s["a25"]["pre_changed"]
-        for s in stats
-        if isinstance(s.get("a17"), dict)
-        and s["a17"].get("pre_changed") is not None
-        and isinstance(s.get("a25"), dict)
-        and s["a25"].get("pre_changed") is not None
-    ]
+    d_post = [s["a25"]["post_changed"] - s["a17"]["post_changed"] for s in ok]
+    d_pre = [s["a17"]["pre_changed"] - s["a25"]["pre_changed"] for s in ok]
     for name, values in (("D_post(post: a25-a17)", d_post), ("D_pre(pre: a17-a25)", d_pre)):
         if values:
-            med = float(np.median(values))
-            pos = sum(1 for v in values if v > 0)
-            print(f"{name}: median {med:+.3f}, positive on {pos}/{len(values)}")
+            print(
+                f"{name}: median {float(np.median(values)):+.3f}, "
+                f"positive on {sum(1 for v in values if v > 0)}/{len(values)}"
+            )
     print("wrote /tmp/opencode/t15_temporal_probe.json")
     return 0
 
 
 def _raw_path(scene: str, key: str) -> str:
-    import json
-
     for s in json.loads(SCENES.read_text()):
         if s.get("batch") == "b3" and s["scene"] == scene:
             return s[key]

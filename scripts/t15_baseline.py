@@ -83,6 +83,8 @@ class AefGeometry:
         self.aef_root = aef_root
         self.boxes: dict[str, tuple[int, int, int, int]] = {}
         self.exact: dict[str, tuple[float, float, float, float]] = {}
+        self.sample_rows: dict[str, np.ndarray] = {}
+        self.sample_cols: dict[str, np.ndarray] = {}
         self.meta: dict[str, dict] = {}
         scenes = json.loads(scenes_path.read_text(encoding="utf-8"))
         raw_paths = {
@@ -121,6 +123,9 @@ class AefGeometry:
             box, exact = self._crop_box(row["sample_id"], scene, transform, raw_crs)
             self.boxes[row["sample_id"]] = box
             self.exact[row["sample_id"]] = exact
+            rows_i, cols_i = self._code_indices(row["sample_id"], scene, transform, raw_crs)
+            self.sample_rows[row["sample_id"]] = rows_i
+            self.sample_cols[row["sample_id"]] = cols_i
 
     def _crop_box(
         self, sample_id: str, scene: str, transform, raw_crs
@@ -174,30 +179,50 @@ class AefGeometry:
         bottom = crop_height - (row0 - r0)
         return crop, (top, bottom, col0 - c0, col1 - c0)
 
+    def _code_indices(
+        self, sample_id: str, scene: str, transform, raw_crs
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Project each of the 16x16 tile-subdivision centres independently.
+
+        Output cell (i, j) is the centre of the i-th/j-th equal subdivision of
+        the **tile** in image pixel space; that point is mapped through the raw
+        image transform and the CRS warp to the AEF grid and the nearest native
+        cell is taken. This handles rotated / non-north-up imagery exactly,
+        unlike interpolating over the UTM bounding box of the tile corners
+        (review 2026-12-15 P1: rotated 15 deg synthetic tile gave 12.9 cell
+        error with the bbox interior sampling).
+        """
+        y, x = tile_offset(sample_id)
+        meta = self.meta[scene]
+        step = 512.0 / AEF_SIZE
+        centres = (np.arange(AEF_SIZE) + 0.5) * step
+        cols_px, rows_px = np.meshgrid(x + centres, y + centres)
+        east_raw, north_raw = transform * (cols_px.ravel(), rows_px.ravel())
+        east, north = warp_transform(raw_crs, meta["crs"], east_raw, north_raw)
+        east = np.asarray(east).reshape(AEF_SIZE, AEF_SIZE)
+        north = np.asarray(north).reshape(AEF_SIZE, AEF_SIZE)
+        col_f = (east - meta["east0"]) / meta["cell_x"]
+        row_f = (north - meta["north0"]) / meta["cell_y"]
+        grid = _AEF_GRIDS[(self.aef_root, scene)]
+        height, width = grid.shape[1:]
+        rows = np.clip(np.floor(row_f).astype(int), 0, height - 1)
+        cols = np.clip(np.floor(col_f).astype(int), 0, width - 1)
+        return rows.astype(np.int32), cols.astype(np.int32)
+
     def codes(self, sample_id: str, mode: str) -> np.ndarray:
         """Tile-exact ``AEF_SIZE`` x ``AEF_SIZE`` sampling of the grid (north-up).
 
-        Output cell (i, j) represents the centre of the i-th/j-th equal
-        subdivision of the *tile* extent; the nearest native cell is taken.
-        The earlier version linspace-sampled the padded crop (floor/ceil + 1
-        margins around the tile), which displaced the model input by ~1 cell
-        on average and up to ~3 cells at the tile edges (audit 2026-12-15).
+        Output cell (i, j) is the AEF cell nearest the centre of the i-th/j-th
+        equal subdivision of the *tile*, with the tile point projected through
+        the real image transform (handles rotation and CRS convergence).
         """
         if mode == "zero":
             return np.zeros((AEF_DIM, AEF_SIZE, AEF_SIZE), dtype=np.float16)
         scene = sample_id.split("__", 1)[0]
         grid = _AEF_GRIDS[(self.aef_root, scene)]
-        height, width = grid.shape[1:]
-        row_lo, row_hi, col_lo, col_hi = self.exact[sample_id]
-        out_rows = np.arange(AEF_SIZE)
-        out_cols = np.arange(AEF_SIZE)
-        # South-up grid coordinates of each output cell centre; row 0 is north.
-        rows_f = row_hi - (out_rows + 0.5) * (row_hi - row_lo) / AEF_SIZE - 0.5
-        cols_f = col_lo + (out_cols + 0.5) * (col_hi - col_lo) / AEF_SIZE - 0.5
-        rows = np.clip(np.rint(rows_f).astype(int), 0, height - 1)
-        cols = np.clip(np.rint(cols_f).astype(int), 0, width - 1)
-        # rows ascend from north to south, so the output is already north-up.
-        return grid[:, rows][:, :, cols].astype(np.float16)
+        rows = self.sample_rows[sample_id]
+        cols = self.sample_cols[sample_id]
+        return grid[:, rows, cols].astype(np.float16)
 
 
 def rows_by_split(manifest: Path) -> dict[str, list[dict]]:
