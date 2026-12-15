@@ -1,0 +1,20 @@
+protocol_id: lim_t8_gid5_adaln_a56_l12
+# T8 AEF high-resolution / shallow-injection 2x2 screen, E group (review
+# 2026-12-15): GID-5 five-class retrain with adaLN, 56x56 AEF input at s2/s3
+# (levels [1, 2]). Same recipe as lim_t8_gid5_adaln; panel: diagnostic.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+label_scheme: gid5
+aef_year: 2017
+seeds: [17, 42, 73]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 50
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T8]
+aef_size: 56
+aef_levels: [1, 2]

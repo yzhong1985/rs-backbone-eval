@@ -90,6 +90,7 @@ def test_registry_contains_expected_matrix() -> None:
         "lim_t8_gid5_adaln_a56",
         "lim_t8_gid5_adaln_l01",
         "lim_t8_gid5_adaln_a56_l01",
+        "lim_t8_gid5_adaln_a56_l12",
         "lim_t8_frozen",
         "lim_t8_frozen_e100",
         "lim_t8_r",
@@ -359,3 +360,13 @@ def test_t8_aef_screen_protocols_declare_size_and_levels():
     assert by_id["lim_t8_gid5_adaln_a56_l01"].aef_size == 56
     assert by_id["lim_t8_gid5_adaln_a56_l01"].aef_levels == [0, 1]
     assert by_id["lim_t8_gid5_adaln"].aef_size is None
+
+
+def test_t8_aef_e_group_protocol():
+    from rs_backbone_eval.registry import Registry
+
+    registry = Registry(Path("configs"))
+    by_id = {p.protocol_id: p for p in registry.protocols()}
+    p = by_id["lim_t8_gid5_adaln_a56_l12"]
+    assert p.aef_size == 56
+    assert p.aef_levels == [1, 2]

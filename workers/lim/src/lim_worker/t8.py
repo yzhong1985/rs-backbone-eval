@@ -103,6 +103,7 @@ T8_ARM_SPECS = {
     "lim_t8_gid5_adaln_a56": {"arm": "R", "aef": "real", "inject": "adaln"},
     "lim_t8_gid5_adaln_l01": {"arm": "R", "aef": "real", "inject": "adaln"},
     "lim_t8_gid5_adaln_a56_l01": {"arm": "R", "aef": "real", "inject": "adaln"},
+    "lim_t8_gid5_adaln_a56_l12": {"arm": "R", "aef": "real", "inject": "adaln"},
     # Resolution probe (RTX 5090): the same recipes as lim_t8_finetune_cos / _r at
     # chip_size 512. The chip size itself is the protocol field (single source);
     # these entries only carry the arm identity. The R arm reads a 512 re-chip
