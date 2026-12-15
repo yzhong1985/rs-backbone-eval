@@ -278,6 +278,22 @@ def test_score_grid_excludes_nodata_cells_from_the_correlation() -> None:
     assert masked is not None and masked < 0.5
 
 
+def test_temporal_probe_uses_common_geographic_cells() -> None:
+    """Both AEF years are indexed at the same geographic points (review P2)."""
+    module = load_module(ROOT / "scripts" / "t15_temporal_probe.py", "t15_temporal_probe_test")
+    meta17 = {"east0": 0.0, "north0": 0.0, "cell_x": 10.0, "cell_y": 10.0}
+    meta25 = {"east0": 0.0, "north0": 0.0, "cell_x": 10.0, "cell_y": 10.0}
+    grid25 = np.zeros((64, 4, 4), dtype=np.float32)
+    grid25[0, 1, 1] = 7.0
+    rows = np.array([[1, 1], [0, 0]])
+    cols = np.array([[1, 2], [0, 1]])
+    feats17 = np.zeros((64, 4), dtype=np.float32)
+    _, feats25, in_bounds = module.common_cell_features(feats17, meta17, rows, cols, grid25, meta25)
+    assert np.asarray(in_bounds).ravel().tolist() == [True] * 4
+    assert feats25[0, 0] == 7.0
+    assert feats25[0, 1] == 0.0
+
+
 def test_codes_offsets_uses_point_projection_on_rotated_imagery() -> None:
     """Independent audit: project the 16x16 centres through a rotated transform."""
     import rasterio.transform
