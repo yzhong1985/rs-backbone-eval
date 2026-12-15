@@ -135,6 +135,14 @@ class ProtocolSpec(RegistryModel):
     # smaller stride builds the paper's 50%-overlap test grid (512 -> 256). The
     # worker stitches each tile's owned rectangle so every pixel is scored once.
     test_stride: Literal[112, 256, 384] | None = None
+    # T8 AEF input side (native grid cells per chip). None keeps the historical
+    # 16x16 (~56 m at 224 px/4 m); 28/56 preserve more of the 10 m window so the
+    # injection can match the shallow s1/s2 feature levels. A different size is
+    # a different experimental condition and its cache is stored separately.
+    aef_size: Literal[16, 28, 56] | None = None
+    # T8 feature levels that receive the AEF injectors (0=s1 stride4, 1=s2
+    # stride8, 2=s3 stride16, 3=s4 stride32). None keeps the historical (2, 3).
+    aef_levels: list[Literal[0, 1, 2, 3]] | None = None
     # T8 training-tile filter from the FBP paper: keep only tiles that are more
     # than 50% annotated and contain >=2 classes. The per-chip statistics come
     # from the 512 re-chip tree; old 224 protocols leave this off.

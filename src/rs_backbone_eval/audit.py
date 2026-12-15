@@ -159,6 +159,9 @@ def required_fixes(task: str, model: str, regime: str, protocol: str | None = No
         "lim_t8_gid5_adaln",
         "lim_t8_gid5_film",
         "lim_t8_gid5_gate",
+        "lim_t8_gid5_adaln_a56",
+        "lim_t8_gid5_adaln_l01",
+        "lim_t8_gid5_adaln_a56_l01",
     }:
         # 27971b3 replaced the bbox resize with oriented corner sampling, so every
         # real/shuffled AEF run before it injected the bounding-box content (the
@@ -171,6 +174,9 @@ def required_fixes(task: str, model: str, regime: str, protocol: str | None = No
         "lim_t8_gid5_adaln",
         "lim_t8_gid5_film",
         "lim_t8_gid5_gate",
+        "lim_t8_gid5_adaln_a56",
+        "lim_t8_gid5_adaln_l01",
+        "lim_t8_gid5_adaln_a56_l01",
     }:
         # f8b603c made the GID-5 macro average score only the five foreground
         # classes. Before it the predicted-ignore bucket (snow/bareland) was a

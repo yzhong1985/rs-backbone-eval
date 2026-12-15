@@ -87,6 +87,9 @@ def test_registry_contains_expected_matrix() -> None:
         "lim_t8_gid5_adaln",
         "lim_t8_gid5_film",
         "lim_t8_gid5_gate",
+        "lim_t8_gid5_adaln_a56",
+        "lim_t8_gid5_adaln_l01",
+        "lim_t8_gid5_adaln_a56_l01",
         "lim_t8_frozen",
         "lim_t8_frozen_e100",
         "lim_t8_r",
@@ -342,3 +345,17 @@ def test_chip_size_is_constrained_to_the_declared_grids() -> None:
     assert spec(chip_size=512).chip_size == 512
     with pytest.raises(ValidationError):
         spec(chip_size=333)
+
+
+def test_t8_aef_screen_protocols_declare_size_and_levels():
+    from rs_backbone_eval.registry import Registry
+
+    registry = Registry(Path("configs"))
+    by_id = {p.protocol_id: p for p in registry.protocols()}
+    assert by_id["lim_t8_gid5_adaln_a56"].aef_size == 56
+    assert by_id["lim_t8_gid5_adaln_a56"].aef_levels is None
+    assert by_id["lim_t8_gid5_adaln_l01"].aef_size is None
+    assert by_id["lim_t8_gid5_adaln_l01"].aef_levels == [0, 1]
+    assert by_id["lim_t8_gid5_adaln_a56_l01"].aef_size == 56
+    assert by_id["lim_t8_gid5_adaln_a56_l01"].aef_levels == [0, 1]
+    assert by_id["lim_t8_gid5_adaln"].aef_size is None

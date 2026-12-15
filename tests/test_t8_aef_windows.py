@@ -474,3 +474,34 @@ def test_overlap_grid_ownership_covers_every_pixel_once():
     assert owned[-1][1] == width
     for (_, end), (begin, _) in zip(owned, owned[1:], strict=False):
         assert end == begin, owned
+
+
+def test_builder_supports_a_56_cache_without_touching_the_16_cache(tmp_path):
+    """The high-resolution screen stores its own cache files (review plan)."""
+    from rs_backbone_eval.gf2_chips import aef_cache_names
+
+    module = load_cache_module()
+    scene = tmp_path / "SCENE"
+    make_scene(scene, (2, 5, 6, 8))
+    assert module.build_scene(scene, force=True)[2] == "written"
+    assert module.build_scene(scene, force=True, aef_size=56)[2] == "written"
+
+    assert aef_cache_names(16) == ("aef_chips.npy", "aef_chips.json")
+    assert aef_cache_names(56) == ("aef_chips_56.npy", "aef_chips_56.json")
+    assert np.load(scene / "aef_chips.npy").shape == (1, BANDS, 16, 16)
+    assert np.load(scene / "aef_chips_56.npy").shape == (1, BANDS, 56, 56)
+    sidecar = json.loads((scene / "aef_chips_56.json").read_text(encoding="utf-8"))
+    assert sidecar["aef_size"] == 56
+
+    pytest.importorskip("torch")
+    from lim_worker.t8 import AEF_DIM, T8AefChips
+
+    rows = [make_scene(tmp_path / "SCENE56", (2, 5, 6, 8))]
+    assert module.build_scene(tmp_path / "SCENE56", force=True, aef_size=56)[2] == "written"
+    dataset = T8AefChips(
+        tmp_path, rows, sizes=[(224, 224)], aef_root=tmp_path, mode="real", aef_size=56
+    )
+    dataset.set_chips(dataset.full_grid())
+    item = dataset[0]["aef"]
+    assert item.shape == (AEF_DIM, 56, 56)
+    assert int(item.max()) > 0

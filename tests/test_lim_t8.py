@@ -562,3 +562,19 @@ def test_mean_iou_can_exclude_the_predicted_ignore_bucket():
         matrix[index, 0] = 1  # 1 false negative into the ignore bucket
     assert float(mean_iou(matrix, min_class=1)) == pytest.approx(0.9)
     assert float(mean_iou(matrix, 0)) == pytest.approx(0.75)
+
+
+def test_arm_model_accepts_shallow_aef_levels_and_a_56_input():
+    """The 2x2 screen injects at s1/s2 with a 56-wide AEF tensor."""
+    import torch
+    from lim_worker.arms import AEF_DIM, ArmModel
+    from lim_worker.t8 import CHANNELS
+
+    model = ArmModel("R", CHANNELS, 6, inject_mode="adaln", deep_levels=(0, 1)).eval()
+    assert sorted(model.injectors.keys()) == ["0", "1"]
+    feats = [
+        torch.randn(1, c, 224 // s, 224 // s) for c, s in zip(CHANNELS, (4, 8, 16, 32), strict=True)
+    ]
+    aef = torch.randn(1, AEF_DIM, 56, 56)
+    out = model(feats, torch.zeros(1, 4, 224, 224), aef)
+    assert out["logits"].shape == (1, 6, 224, 224)
