@@ -836,3 +836,21 @@ def test_residual_base_loader_rejects_wrong_protocol_seed_manifest_and_status(tm
                 load()
     finally:
         monkeypatch.undo()
+
+
+def test_t8_embedding_probe_accepts_64_and_128_channel_codes():
+    """The same probe script can score AEF64 and OlmoEarth128 caches."""
+    import importlib.util
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "t8_aef_probe.py"
+    spec = importlib.util.spec_from_file_location("t8_aef_probe_test", script)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    for dims in (64, 128):
+        model = module.AefProbe(embedding_dims=dims)
+        assert model.net[0].in_channels == dims + 1
+        codes = torch.zeros(2, dims, 16, 16, dtype=torch.int8)
+        logits = model(codes, (224, 224))
+        assert logits.shape == (2, 25, 224, 224)

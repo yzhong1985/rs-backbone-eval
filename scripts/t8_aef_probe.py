@@ -56,12 +56,17 @@ VAL_CHIPS_PER_SCENE = 16
 
 
 class AefProbe(nn.Module):
-    """3x3 conv stack on the native 16x16 AEF window; logits upsampled to the chip."""
+    """3x3 conv stack on the native 16x16 embedding window; logits upsampled to the chip."""
 
-    def __init__(self, num_classes: int = NUM_CLASSES, hidden: int = 128):
+    def __init__(
+        self,
+        num_classes: int = NUM_CLASSES,
+        hidden: int = 128,
+        embedding_dims: int = 64,
+    ):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Conv2d(65, hidden, 3, padding=1),
+            nn.Conv2d(int(embedding_dims) + 1, hidden, 3, padding=1),
             nn.GroupNorm(8, hidden),
             nn.GELU(),
             nn.Conv2d(hidden, hidden, 3, padding=1),
@@ -118,14 +123,43 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--num-workers", type=int, default=6)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--embedding-source",
+        choices=["aef", "olmoearth"],
+        default="aef",
+        help="annual embedding product to probe",
+    )
+    parser.add_argument(
+        "--dims",
+        type=int,
+        choices=[64, 128],
+        default=None,
+        help="leading embedding channels; defaults to 64 for AEF and 128 for OlmoEarth",
+    )
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     scene_root = Path(os.environ.get("RS_EVAL_FBP_ROOT", "/geodata/Five-Billion-Pixels")).resolve()
-    aef_root = Path(
-        os.environ.get("RS_EVAL_T8_AEF_ROOT", "/home/yzhong/rs-eval-cache/t8-aef2017-v2/extract")
-    ).resolve()
+    if args.embedding_source == "olmoearth":
+        root_value = os.environ.get(
+            "RS_EVAL_T8_OLMOEARTH_ROOT",
+            "/home/yzhong/rs-eval-cache/t8-olmoearth2017-v1/extract",
+        )
+    else:
+        root_value = os.environ.get(
+            "RS_EVAL_T8_AEF_ROOT",
+            "/home/yzhong/rs-eval-cache/t8-aef2017-v2/extract",
+        )
+    aef_root = Path(root_value).resolve()
+    source_dim = 64 if args.embedding_source == "aef" else 128
+    embedding_dims = int(args.dims if args.dims is not None else source_dim)
+    if args.embedding_source == "aef" and embedding_dims != 64:
+        parser.error("AEF has 64 channels")
+    if embedding_dims > source_dim:
+        parser.error(
+            f"{args.embedding_source} has {source_dim} channels, cannot use {embedding_dims}"
+        )
 
     def dataset(split: str):
         return chips_for(
@@ -136,6 +170,8 @@ def main() -> int:
             aef_mode="real",
             aef_year=2017,
             chip=224,
+            embedding_source=args.embedding_source,
+            embedding_dims=embedding_dims,
         )
 
     # Fixed training draw, preloaded: AEF chips are 16 KB each, so the probe is
@@ -156,7 +192,7 @@ def main() -> int:
     val.set_chips(val.draw(VAL_CHIPS_PER_SCENE, 99))
     val_loader = DataLoader(val, batch_size=args.batch_size, num_workers=args.num_workers)
 
-    model = AefProbe().to(args.device)
+    model = AefProbe(embedding_dims=embedding_dims).to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     steps = args.epochs * max(1, len(codes) // args.batch_size)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=steps)
@@ -201,6 +237,9 @@ def main() -> int:
     grouped = merge_confusion(matrix, GID5_LABEL_LUT, 6)
     result = {
         "manifest": str(args.manifest),
+        "embedding_source": args.embedding_source,
+        "embedding_dims": embedding_dims,
+        "embedding_root": str(aef_root),
         "epochs": args.epochs,
         "seed": args.seed,
         "train_chips": int(codes.shape[0]),
@@ -216,7 +255,8 @@ def main() -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(
-        f"AEF-only probe: val {best:.4f}, test 24-class {result['test_miou_24']:.4f}, "
+        f"{args.embedding_source} probe ({embedding_dims}d): val {best:.4f}, "
+        f"test 24-class {result['test_miou_24']:.4f}, "
         f"test GID-5 {result['test_miou_gid5']:.4f}"
     )
     return 0
