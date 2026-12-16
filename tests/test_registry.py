@@ -88,6 +88,9 @@ def test_registry_contains_expected_matrix() -> None:
         "lim_t8_finetune_olmo128_adaln_shuffle",
         "lim_t8_finetune_olmo128_adaln_global",
         "lim_t8_finetune_olmo128_adaln_global_zero",
+        "lim_t8_decoder_olmo128",
+        "lim_t8_decoder_olmo128_zero",
+        "lim_t8_decoder_olmo128_shuffle",
         "lim_t8_residual_aef64",
         "lim_t8_residual_aef64_zero",
         "lim_t8_residual_aef64_shuffle",
@@ -401,6 +404,28 @@ def test_t8_olmoearth_protocols_declare_source_dims_and_pool():
     # Existing historical protocols keep their implicit AEF/64/spatial identity.
     assert by_id["lim_t8_finetune_adaln"].embedding_source is None
     assert by_id["lim_t8_finetune_adaln"].embedding_dims is None
+
+
+def test_t8_decoder_protocols():
+    from rs_backbone_eval.registry import Registry
+
+    by_id = {p.protocol_id: p for p in Registry(Path("configs")).protocols()}
+    for pid in (
+        "lim_t8_decoder_olmo128",
+        "lim_t8_decoder_olmo128_zero",
+        "lim_t8_decoder_olmo128_shuffle",
+    ):
+        p = by_id[pid]
+        assert p.regime == "full_finetune"
+        assert p.train_backbone is True
+        assert p.train_head is True
+        assert p.embedding_source == "olmoearth"
+        assert p.embedding_dims == 128
+        assert p.embedding_pool == "spatial"
+        assert p.aef_year == 2017
+        assert p.epochs == 50
+        assert p.seeds == [17, 42, 73]
+        assert p.panel == "diagnostic"
 
 
 def test_t8_residual_protocols():

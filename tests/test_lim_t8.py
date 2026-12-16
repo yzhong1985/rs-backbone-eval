@@ -187,6 +187,9 @@ def test_locked_evaluate_covers_the_t8_aef_arms():
         "lim_t8_ab224_ft",
         "lim_t8_ab512_ft",
         "lim_t8_finetune_olmo128_adaln",
+        "lim_t8_decoder_olmo128",
+        "lim_t8_decoder_olmo128_zero",
+        "lim_t8_decoder_olmo128_shuffle",
         "lim_t8_residual_aef64",
         "lim_t8_residual_aef64_zero",
         "lim_t8_residual_aef64_global",
@@ -240,6 +243,9 @@ def test_runner_t8_allowlist_is_single_sourced():
         "lim_t8_r_e100",
         "lim_t8_finetune_olmo64_adaln",
         "lim_t8_finetune_olmo128_adaln",
+        "lim_t8_decoder_olmo128",
+        "lim_t8_decoder_olmo128_zero",
+        "lim_t8_decoder_olmo128_shuffle",
         "lim_t8_residual_aef64",
         "lim_t8_residual_image",
     ):
@@ -924,3 +930,55 @@ def test_residual_evaluate_rejects_superseded_stale_and_missing_base(tmp_path, m
         t8_residual.evaluate_t8_residual_run(
             request, None, None, protocol=protocol, task_spec=None, model_id="lim_mit_huge"
         )
+
+
+def test_decoder_concat_fusion_starts_as_exact_b0_and_masks_nodata():
+    """Plan 2026-12-16 scheme 2: zero-init concat residual starts at FT-B0/B0."""
+    from lim_worker.arms import ArmModel, DecoderConcatFusion
+    from lim_worker.t8 import CHANNELS, NUM_CLASSES
+
+    torch.manual_seed(7)
+    b0 = ArmModel("B0", CHANNELS, NUM_CLASSES).eval()
+    torch.manual_seed(99)
+    decoder = ArmModel(
+        "Decoder", CHANNELS, NUM_CLASSES, embedding_dims=128, inject_mode="concat"
+    ).eval()
+    decoder.head.load_state_dict(b0.head.state_dict())
+    feats = [
+        torch.randn(1, channels, 224 // stride, 224 // stride)
+        for channels, stride in zip(CHANNELS, (4, 8, 16, 32), strict=True)
+    ]
+    image = torch.zeros(1, 4, 224, 224)
+    aef = torch.randn(1, 128, 16, 16)
+    valid = torch.ones(1, 1, 16, 16)
+    with torch.no_grad():
+        base_logits = b0.head(feats, output_size=(224, 224))
+        fused_logits = decoder(feats, image, aef, aef_valid=valid)["logits"]
+    assert torch.allclose(fused_logits, base_logits, atol=1e-6)
+
+    # Invalid embedding cells stay masked even after the residual becomes non-zero.
+    fusion = DecoderConcatFusion(fused_dim=256, embedding_dim=128)
+    with torch.no_grad():
+        fusion.fuse[-1].weight.fill_(0.01)
+        fused = torch.randn(1, 256, 7, 7)
+        masked = fusion(fused, aef, torch.zeros(1, 1, 16, 16))
+    assert torch.allclose(masked, torch.zeros_like(masked), atol=1e-6)
+    with pytest.raises(RuntimeError, match="embedding"):
+        decoder(feats, image, None)
+
+
+def test_t8_result_fusion_head_accepts_olmoearth128_codes():
+    import importlib.util
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "t8_result_fusion.py"
+    spec = importlib.util.spec_from_file_location("t8_result_fusion_test", script)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    head = module.EmbeddingMLPHead(embedding_dims=128, hidden=128, num_classes=25)
+    codes = torch.zeros(2, 128, 16, 16, dtype=torch.int8)
+    logits, valid = module._head_logits(head, codes, (224, 224), "cpu")
+    assert logits.shape == (2, 25, 224, 224)
+    assert valid.shape == (2, 224, 224)
+    assert bool(valid.all())

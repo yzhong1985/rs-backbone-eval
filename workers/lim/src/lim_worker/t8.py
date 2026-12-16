@@ -127,6 +127,17 @@ T8_ARM_SPECS = {
         "aef": "zero",
         "inject": "adaln",
     },
+    # OlmoEarth v1.3 128-d decoder-feature concat fusion (2026-12-16 plan 4.2):
+    # the aligned embedding is concatenated with the 256-d UPerNet fused decoder
+    # feature and a zero-initialised conv predicts a 256-d residual; LIM and
+    # UPerNet are fully fine-tuned with the same 50-epoch recipe as FT-B0.
+    "lim_t8_decoder_olmo128": {"arm": "Decoder", "aef": "real", "inject": "concat"},
+    "lim_t8_decoder_olmo128_zero": {"arm": "Decoder", "aef": "zero", "inject": "concat"},
+    "lim_t8_decoder_olmo128_shuffle": {
+        "arm": "Decoder",
+        "aef": "shuffle",
+        "inject": "concat",
+    },
     # Post-hoc residual correction from the mature FT-B0 checkpoint (plan §5
     # stage 3). The base encoder/head are frozen; a zero-initialised residual
     # head reads UPerNet decoder features plus the external embedding.
@@ -518,7 +529,7 @@ def requires_aef_fingerprint(arm: str, aef_mode: str) -> bool:
     The zero-AEF arm never reads AEF pixels (its input is constant zeros), so an
     older run of it stays re-evaluable; real and shuffled AEF runs may not.
     """
-    return arm in ("R", "Residual") and aef_mode != "zero"
+    return arm in ("R", "Residual", "Decoder") and aef_mode != "zero"
 
 
 class T8AefChips(Gf2Chips):
@@ -940,9 +951,9 @@ def forward(
     aef_valid: torch.Tensor | None = None,
 ) -> torch.Tensor:
     feats = encoder(image)
-    if model.arm == "R":
+    if model.arm in ("R", "Decoder"):
         if aef is None:
-            raise RuntimeError("arm R needs a decoded embedding tensor")
+            raise RuntimeError(f"arm {model.arm} needs a decoded embedding tensor")
         return model(feats, image, aef, aef_valid=aef_valid)["logits"]
     return model.head(feats, output_size=tuple(image.shape[-2:]))
 
@@ -966,6 +977,8 @@ def _train_epoch(
     model.head.train()
     if model.injectors is not None:
         model.injectors.train()
+    if getattr(model, "fusion", None) is not None:
+        model.fusion.train()
     total, micro, pending, steps = 0.0, 0, 0, 0
     optimizer.zero_grad(set_to_none=True)
     for batch in loader:
@@ -1035,6 +1048,8 @@ def _evaluate(
     model.head.eval()
     if model.injectors is not None:
         model.injectors.eval()
+    if getattr(model, "fusion", None) is not None:
+        model.fusion.eval()
     matrix = torch.zeros(num_classes, num_classes, dtype=torch.long)
     for batch in loader:
         image = normalise(batch["image"].cuda().float(), mean, std)
@@ -1116,14 +1131,14 @@ def train_t8(
     if accumulation != 1:
         # Per-micro-batch means do not match a valid-pixel mean over an accumulated group.
         raise ValueError("accumulation > 1 is not implemented for T8; use micro_batch 2")
-    if arm == "R" and aef_root is None:
-        raise ValueError("arm R needs --aef-root (the R1 extraction directory)")
+    use_aef = arm in ("R", "Decoder")
+    if use_aef and aef_root is None:
+        raise ValueError("arm R/Decoder needs --aef-root (the extraction directory)")
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(f"{out} already holds a run; pick a new directory")
     torch.manual_seed(seed)
     device = "cuda"
     torch.cuda.reset_peak_memory_stats()
-    use_aef = arm == "R"
     aef_fingerprint = ""
     if use_aef:
         aef_fingerprint = aef_extraction_fingerprint(
@@ -1186,6 +1201,8 @@ def train_t8(
     model_params = list(model.head.parameters())
     if model.injectors is not None:
         model_params += list(model.injectors.parameters())
+    if getattr(model, "fusion", None) is not None:
+        model_params += list(model.fusion.parameters())
     groups = [{"params": model_params, "lr": head_lr}]
     if train_backbone:
         groups.append({"params": encoder.parameters(), "lr": backbone_lr})
@@ -1263,6 +1280,9 @@ def train_t8(
             "encoder": encoder.state_dict(),
             "head": model.head.state_dict(),
             "injectors": model.injectors.state_dict() if model.injectors is not None else None,
+            "fusion": model.fusion.state_dict()
+            if getattr(model, "fusion", None) is not None
+            else None,
             "mean": mean_np.tolist(),
             "std": std_np.tolist(),
             "val_mean_iou": miou,
@@ -1346,7 +1366,8 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
     aef_year = None
     aef_size = protocol.aef_size or AEF_SIZE
     aef_levels = tuple(protocol.aef_levels or (2, 3))
-    if arm == "R":
+    use_embedding = arm in ("R", "Decoder")
+    if use_embedding:
         aef_root = embedding_root(embed_source)
         if not aef_root.is_dir():
             raise FileNotFoundError(f"T8 {embed_source} extraction root not found: {aef_root}")
@@ -1419,18 +1440,18 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
             "test_evaluated": "no",
             "input_bands": "4",
             "arm": arm,
-            "aef_mode": aef_mode if arm == "R" else "none",
-            "inject_mode": inject if arm == "R" else "none",
+            "aef_mode": aef_mode if use_embedding else "none",
+            "inject_mode": inject if use_embedding else "none",
             "chip_size": str(protocol.chip_size or 224),
             "label_scheme": scheme,
             "train_label_filter": "yes" if protocol.train_label_filter else "no",
-            "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
+            "aef_year": str(protocol.aef_year or 2017) if use_embedding else "",
             "aef_root": str(aef_root) if aef_root is not None and embed_source == "aef" else "",
             "embedding_root": str(aef_root) if aef_root is not None else "",
-            "embedding_source": embed_source if arm == "R" else "",
-            "embedding_dims": str(embed_dims) if arm == "R" else "",
-            "embedding_pool": embed_pool if arm == "R" else "",
-            "aef_size": str(aef_size) if arm == "R" else "",
+            "embedding_source": embed_source if use_embedding else "",
+            "embedding_dims": str(embed_dims) if use_embedding else "",
+            "embedding_pool": embed_pool if use_embedding else "",
+            "aef_size": str(aef_size) if use_embedding else "",
             "aef_levels": ",".join(str(level) for level in aef_levels) if arm == "R" else "",
             "aef_fingerprint": summary["aef_extraction_fingerprint"],
             "scene_root": str(scene_root),
@@ -1537,10 +1558,11 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     embed_source = embedding_source(protocol)
     embed_dims = embedding_dims(protocol)
     embed_pool = embedding_pool(protocol)
+    use_embedding = arm in ("R", "Decoder")
     tags = record.get("tags") or {}
-    if arm == "R" and tags.get("arm") != "R":
-        raise RuntimeError(f"{train_run} was not trained as the R arm")
-    if arm == "R" and tags.get("inject_mode", "mlp") != inject:
+    if use_embedding and tags.get("arm") != arm:
+        raise RuntimeError(f"{train_run} was not trained as the {arm} arm")
+    if use_embedding and tags.get("inject_mode", "mlp") != inject:
         raise RuntimeError(
             f"{train_run} trained inject_mode {tags.get('inject_mode', 'mlp')!r}, "
             f"protocol asks for {inject!r}"
@@ -1575,7 +1597,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     recorded_aef_levels = tuple(
         int(part) for part in str(recorded_levels).split(",") if part.strip()
     )
-    if arm == "R" and recorded_aef_size != aef_size:
+    if use_embedding and recorded_aef_size != aef_size:
         raise RuntimeError(
             f"{train_run} trained with AEF size {recorded_aef_size}, protocol declares {aef_size}"
         )
@@ -1587,17 +1609,17 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     recorded_source = tags.get("embedding_source") or "aef"
     recorded_dims = int(tags.get("embedding_dims") or AEF_DIM)
     recorded_pool = tags.get("embedding_pool") or "spatial"
-    if arm == "R" and recorded_source != embed_source:
+    if use_embedding and recorded_source != embed_source:
         raise RuntimeError(
             f"{train_run} trained with embedding source {recorded_source!r}, "
             f"protocol declares {embed_source!r}"
         )
-    if arm == "R" and recorded_dims != embed_dims:
+    if use_embedding and recorded_dims != embed_dims:
         raise RuntimeError(
             f"{train_run} trained with embedding dims {recorded_dims}, "
             f"protocol declares {embed_dims}"
         )
-    if arm == "R" and recorded_pool != embed_pool:
+    if use_embedding and recorded_pool != embed_pool:
         raise RuntimeError(
             f"{train_run} trained with embedding pool {recorded_pool!r}, "
             f"protocol declares {embed_pool!r}"
@@ -1618,6 +1640,10 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         if state.get("injectors") is None:
             raise RuntimeError(f"{train_run} has no AEF injector state")
         model.injectors.load_state_dict(state["injectors"], strict=True)
+    elif arm == "Decoder":
+        if state.get("fusion") is None:
+            raise RuntimeError(f"{train_run} has no decoder fusion state")
+        model.fusion.load_state_dict(state["fusion"], strict=True)
     device = "cuda"
     encoder, model = encoder.to(device), model.to(device)
     mean = torch.tensor(state["mean"], device=device).view(1, 4, 1, 1)
@@ -1627,7 +1653,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     aef_year = None
     aef_fingerprint = ""
     aef_test_fingerprint = ""
-    if arm == "R":
+    if use_embedding:
         aef_root = embedding_root(embed_source)
         if not aef_root.is_dir():
             raise FileNotFoundError(f"T8 {embed_source} extraction root not found: {aef_root}")
@@ -1692,7 +1718,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         loader,
         mean,
         std,
-        use_aef=arm == "R",
+        use_aef=use_embedding,
         num_classes=num_classes,
         min_class=min_class,
     )
@@ -1734,18 +1760,18 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             "test_chips": str(len(test_ds)),
             "evaluate_seconds": f"{time.time() - started:.1f}",
             "arm": arm,
-            "aef_mode": aef_mode if arm == "R" else "none",
-            "inject_mode": inject if arm == "R" else "none",
+            "aef_mode": aef_mode if use_embedding else "none",
+            "inject_mode": inject if use_embedding else "none",
             "chip_size": str(chip_size),
             "label_scheme": scheme,
             "test_stride": str(test_stride),
-            "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
+            "aef_year": str(protocol.aef_year or 2017) if use_embedding else "",
             "aef_root": str(aef_root) if aef_root is not None and embed_source == "aef" else "",
             "embedding_root": str(aef_root) if aef_root is not None else "",
-            "embedding_source": embed_source if arm == "R" else "",
-            "embedding_dims": str(embed_dims) if arm == "R" else "",
-            "embedding_pool": embed_pool if arm == "R" else "",
-            "aef_size": str(aef_size) if arm == "R" else "",
+            "embedding_source": embed_source if use_embedding else "",
+            "embedding_dims": str(embed_dims) if use_embedding else "",
+            "embedding_pool": embed_pool if use_embedding else "",
+            "aef_size": str(aef_size) if use_embedding else "",
             "aef_levels": ",".join(str(level) for level in aef_levels) if arm == "R" else "",
             "aef_fingerprint": aef_fingerprint,
             "aef_test_fingerprint": aef_test_fingerprint,

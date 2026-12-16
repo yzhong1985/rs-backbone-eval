@@ -41,7 +41,7 @@ from torch import nn
 
 from rs_backbone_eval.heads import UPerNetHead
 
-ARMS = ("B0", "R", "D", "Bcap", "P")
+ARMS = ("B0", "R", "D", "Bcap", "P", "Decoder")
 PLUGIN_ARMS = ("Bcap", "P")
 AEF_DIM = 64
 AEF_NODATA = -128
@@ -217,6 +217,59 @@ class ConditionInjector(nn.Module):
         channels = feature.shape[1]
         normed = F.layer_norm(feature.permute(0, 2, 3, 1), (channels,)).permute(0, 3, 1, 2)
         return gamma * normed + beta
+
+
+class DecoderConcatFusion(nn.Module):
+    """Zero-initialised residual from UPerNet fused features + aligned embedding.
+
+    The external embedding (spatial 16x16 window) is resampled to the fused
+    decoder grid and concatenated with it (256 + 128 = 384 for T8 OE128). A
+    small 3x3 convolution then a zero-initialised 1x1 output convolution predict
+    a 256-d residual that is added back before the UPerNet classifier. At step 0
+    the residual is exactly zero, so the model equals the image-only B0 model.
+    """
+
+    def __init__(self, fused_dim: int = 256, embedding_dim: int = AEF_DIM):
+        super().__init__()
+        self.fused_dim = int(fused_dim)
+        self.embedding_dim = int(embedding_dim)
+        self.fuse = nn.Sequential(
+            nn.Conv2d(
+                self.fused_dim + self.embedding_dim, self.fused_dim, 3, padding=1, bias=False
+            ),
+            nn.GroupNorm(_groups(self.fused_dim, 8), self.fused_dim),
+            nn.GELU(),
+            nn.Conv2d(self.fused_dim, self.fused_dim, 1),
+        )
+        nn.init.zeros_(self.fuse[-1].weight)
+        nn.init.zeros_(self.fuse[-1].bias)
+
+    def forward(
+        self,
+        fused: torch.Tensor,
+        embedding: torch.Tensor | None = None,
+        embedding_valid: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if embedding is None:
+            raise RuntimeError("decoder fusion needs an embedding tensor")
+        height, width = fused.shape[-2:]
+        if embedding.shape[-2:] != (height, width):
+            embedding = F.interpolate(
+                embedding, size=(height, width), mode="bilinear", align_corners=False
+            )
+        mask = None
+        if embedding_valid is not None:
+            valid = embedding_valid.float()
+            if valid.shape[-2:] != (height, width):
+                valid = F.interpolate(
+                    valid, size=(height, width), mode="bilinear", align_corners=False
+                )
+            mask = valid.clamp(0.0, 1.0)
+            embedding = embedding * mask
+        residual = self.fuse(torch.cat([fused, embedding], dim=1))
+        if mask is not None:
+            residual = residual * mask
+        return residual
 
 
 class QueryHead(nn.Module):
@@ -476,6 +529,7 @@ class ArmModel(nn.Module):
         self.deep_levels = tuple(int(i) for i in plugin.pop("deep_levels", deep_levels))
         self.head = UPerNetHead(self.in_channels, num_classes=num_classes, fpn_dim=fpn_dim)
         self.injectors: nn.ModuleDict | None = None
+        self.fusion: DecoderConcatFusion | None = None
         self.plugin: RegionalPlugin | None = None
         self.plugin_enabled = True
         if arm == "R":
@@ -502,6 +556,10 @@ class ArmModel(nn.Module):
                 )
             else:
                 raise ValueError(f"unknown inject_mode {self.inject_mode!r}")
+        elif arm == "Decoder":
+            if self.embedding_pool != "spatial":
+                raise ValueError("Decoder fusion needs spatial embedding pooling")
+            self.fusion = DecoderConcatFusion(fpn_dim, self.embedding_dims)
         elif arm in PLUGIN_ARMS:
             self.plugin = RegionalPlugin(self.in_channels, deep_levels=self.deep_levels, **plugin)
 
@@ -524,6 +582,9 @@ class ArmModel(nn.Module):
         if self.injectors is not None:
             for p in self.injectors.parameters():
                 p.requires_grad_(True)
+        if self.fusion is not None:
+            for p in self.fusion.parameters():
+                p.requires_grad_(True)
         if self.plugin is not None:
             for name, p in self.plugin.named_parameters():
                 p.requires_grad_(not (freeze_codebook and name == "codebook"))
@@ -544,7 +605,7 @@ class ArmModel(nn.Module):
         masked mean vector per sample before conditioning, so the injector
         learns a chip-level regional prior instead of a per-position map.
         """
-        if aef is not None and self.arm != "R":
+        if aef is not None and self.arm not in ("R", "Decoder"):
             raise RuntimeError(f"arm {self.arm} is image-only and must not receive AEF")
         if len(feats) != len(self.in_channels):
             raise ValueError(f"expected {len(self.in_channels)} levels, got {len(feats)}")
@@ -567,6 +628,18 @@ class ArmModel(nn.Module):
                     levels[i] = levels[i] + injector(aef, levels[i].shape[-2:])
                 else:
                     levels[i] = levels[i] + injector(aef, levels[i])
+        elif self.arm == "Decoder":
+            if aef is None:
+                raise RuntimeError("arm Decoder needs the embedding input")
+            fused = self.head.decode_fused(levels)
+            residual = self.fusion(fused, aef, aef_valid)
+            logits = self.head.classifier(fused + residual)
+            if tuple(logits.shape[-2:]) != tuple(image.shape[-2:]):
+                logits = F.interpolate(
+                    logits, size=tuple(image.shape[-2:]), mode="bilinear", align_corners=False
+                )
+            out["logits"] = logits
+            return out
         elif self.plugin is not None and self.plugin_enabled:
             plug = self.plugin(levels, image)
             levels = plug["fused"]
