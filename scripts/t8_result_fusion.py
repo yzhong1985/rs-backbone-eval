@@ -513,11 +513,12 @@ def main() -> int:
             base_probs = torch.softmax(base_logits, dim=1)
             oe_logits, valid_up = _head_logits(head, batch["aef"], (224, 224), device)
             oe_probs = torch.softmax(oe_logits, dim=1)
+            valid_np = valid_up.cpu().numpy()
             mask = valid_up.unsqueeze(1).float()
             delta = mask * (oe_probs - base_probs)
             keep = target != IGNORE_INDEX
             labelled += int(keep.sum())
-            valid_pixels += int((keep & mask[:, 0].cpu().numpy()).sum())
+            valid_pixels += int((keep & valid_np).sum())
             for alpha in alphas:
                 blended = base_probs if alpha == 0.0 else base_probs + alpha * delta
                 pred = blended.argmax(dim=1)[:, :, :].cpu().numpy()
@@ -555,6 +556,7 @@ def main() -> int:
             base_probs = torch.softmax(base_logits, dim=1)
             oe_logits, valid_up = _head_logits(head, batch["aef"], (224, 224), device)
             oe_probs = torch.softmax(oe_logits, dim=1)
+            valid_np = valid_up.cpu().numpy()
             mask = valid_up.unsqueeze(1).float()
             delta = mask * (oe_probs - base_probs)
             blended = base_probs if alpha == 0.0 else base_probs + alpha * delta
@@ -563,7 +565,7 @@ def main() -> int:
             fused_pred = blended.argmax(dim=1).cpu().numpy()
             keep = target != IGNORE_INDEX
             labelled += int(keep.sum())
-            common = keep & mask[:, 0].cpu().numpy()
+            common = keep & valid_np
             valid_labelled += int(common.sum())
             base_matrix += _matrix_from_pred(base_pred, target)
             oe_matrix += _matrix_from_pred(oe_pred, target)
