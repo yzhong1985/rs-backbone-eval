@@ -725,3 +725,23 @@ def test_olmoearth_cache_reader_slices_prefix_and_controls(tmp_path):
     )
     shuffled.set_chips(shuffled.full_grid())
     assert int(shuffled[0]["aef"].min()) == 7
+
+
+def test_residual_fusion_head_starts_as_exact_zero_correction():
+    """The post-hoc residual head must leave FT-B0 logits bit-identical at step 0."""
+    from lim_worker.t8_residual import ResidualFusionHead
+
+    fused = torch.randn(1, 256, 56, 56)
+    emb = torch.randn(1, 64, 16, 16)
+    valid = torch.ones(1, 1, 16, 16)
+    for head in (
+        ResidualFusionHead(fused_dim=256, embedding_dim=64, pool="spatial"),
+        ResidualFusionHead(fused_dim=256, embedding_dim=64, pool="global"),
+        ResidualFusionHead(fused_dim=256, embedding_dim=64, use_embedding=False),
+    ):
+        head.eval()
+        with torch.no_grad():
+            out = head(fused, emb, valid)
+        assert out.shape == (1, 25, 56, 56)
+        assert torch.allclose(out, torch.zeros_like(out), atol=1e-6)
+        assert any(p.requires_grad for p in head.parameters())

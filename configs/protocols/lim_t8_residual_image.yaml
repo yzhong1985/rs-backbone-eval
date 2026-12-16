@@ -1,0 +1,17 @@
+protocol_id: lim_t8_residual_image
+# T8 post-hoc residual correction from the mature FT-B0 checkpoint (plan §5 step 3).
+# image-only residual head structure control. Base encoder + UPerNet head are frozen from RS_EVAL_T8_BASE_RUN;
+# only a zero-initialised residual head trains for 20 epochs at the same 224 grid.
+# Panel: diagnostic; never a headline/D1 cell.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+aef_year: 2017
+seeds: [17]
+learning_rate: 0.001
+epochs: 20
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T8]

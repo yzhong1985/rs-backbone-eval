@@ -127,7 +127,31 @@ T8_ARM_SPECS = {
         "aef": "zero",
         "inject": "adaln",
     },
+    # Post-hoc residual correction from the mature FT-B0 checkpoint (plan §5
+    # stage 3). The base encoder/head are frozen; a zero-initialised residual
+    # head reads UPerNet decoder features plus the external embedding.
+    "lim_t8_residual_aef64": {"arm": "Residual", "aef": "real", "inject": "residual"},
+    "lim_t8_residual_aef64_zero": {"arm": "Residual", "aef": "zero", "inject": "residual"},
+    "lim_t8_residual_aef64_shuffle": {
+        "arm": "Residual",
+        "aef": "shuffle",
+        "inject": "residual",
+    },
+    "lim_t8_residual_aef64_global": {
+        "arm": "Residual",
+        "aef": "real",
+        "inject": "residual",
+    },
+    "lim_t8_residual_aef64_global_zero": {
+        "arm": "Residual",
+        "aef": "zero",
+        "inject": "residual",
+    },
+    "lim_t8_residual_image": {"arm": "Residual", "aef": "none", "inject": "residual"},
 }
+T8_RESIDUAL_PROTOCOLS = frozenset(
+    protocol_id for protocol_id, spec in T8_ARM_SPECS.items() if spec.get("arm") == "Residual"
+)
 T8_TRAIN_PROTOCOLS = frozenset(
     {
         "lim_t8_finetune",
@@ -494,7 +518,7 @@ def requires_aef_fingerprint(arm: str, aef_mode: str) -> bool:
     The zero-AEF arm never reads AEF pixels (its input is constant zeros), so an
     older run of it stays re-evaluable; real and shuffled AEF runs may not.
     """
-    return arm == "R" and aef_mode != "zero"
+    return arm in ("R", "Residual") and aef_mode != "zero"
 
 
 class T8AefChips(Gf2Chips):
@@ -1291,6 +1315,17 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
     """
     if protocol.protocol_id not in T8_TRAIN_PROTOCOLS:
         raise ValueError(f"no T8 training for protocol {protocol.protocol_id}")
+    if protocol.protocol_id in T8_RESIDUAL_PROTOCOLS:
+        from .t8_residual import train_t8_residual_run
+
+        return train_t8_residual_run(
+            request,
+            writer,
+            emit,
+            protocol=protocol,
+            task_spec=task_spec,
+            model_id=model_id,
+        )
     run_id = request.run_id
     smoke_epochs = os.environ.get("LIM_WORKER_EPOCHS", "")
     epochs = _int_env("LIM_WORKER_EPOCHS", protocol.epochs or 0)
@@ -1427,6 +1462,17 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     one completed training run (``LIM_WORKER_TRAIN_RUN``) on the test split, once."""
     if protocol.protocol_id not in T8_EVALUATE_PROTOCOLS:
         raise ValueError(f"no T8 evaluate for protocol {protocol.protocol_id}")
+    if protocol.protocol_id in T8_RESIDUAL_PROTOCOLS:
+        from .t8_residual import evaluate_t8_residual_run
+
+        return evaluate_t8_residual_run(
+            request,
+            writer,
+            emit,
+            protocol=protocol,
+            task_spec=task_spec,
+            model_id=model_id,
+        )
     train_run = os.environ.get("LIM_WORKER_TRAIN_RUN", "")
     if not train_run:
         raise ValueError("set LIM_WORKER_TRAIN_RUN to the completed T8 training run")
