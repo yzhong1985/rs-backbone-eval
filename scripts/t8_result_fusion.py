@@ -298,7 +298,6 @@ def _format_correction(fix: np.ndarray, hurt: np.ndarray, support: np.ndarray) -
     }
 
 
-@torch.no_grad()
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs-root", type=Path, default=Path("/geodata/rs-eval/runs"))

@@ -982,3 +982,19 @@ def test_t8_result_fusion_head_accepts_olmoearth128_codes():
     assert logits.shape == (2, 25, 224, 224)
     assert valid.shape == (2, 224, 224)
     assert bool(valid.all())
+
+
+def test_t8_result_fusion_head_training_keeps_gradients():
+    import importlib.util
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "t8_result_fusion.py"
+    spec = importlib.util.spec_from_file_location("t8_result_fusion_grad_test", script)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    head = module.EmbeddingMLPHead(embedding_dims=128, hidden=128, num_classes=25)
+    logits = head(torch.randn(1, 128, 16, 16))
+    loss = logits.square().mean()
+    loss.backward()
+    assert head.net[0].weight.grad is not None
