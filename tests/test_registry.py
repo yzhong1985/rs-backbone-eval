@@ -80,6 +80,14 @@ def test_registry_contains_expected_matrix() -> None:
         "lim_t8_finetune_adaln",
         "lim_t8_finetune_gate",
         "lim_t8_finetune_film_zero",
+        "lim_t8_finetune_olmo64_adaln",
+        "lim_t8_finetune_olmo64_adaln_zero",
+        "lim_t8_finetune_olmo64_adaln_shuffle",
+        "lim_t8_finetune_olmo128_adaln",
+        "lim_t8_finetune_olmo128_adaln_zero",
+        "lim_t8_finetune_olmo128_adaln_shuffle",
+        "lim_t8_finetune_olmo128_adaln_global",
+        "lim_t8_finetune_olmo128_adaln_global_zero",
         "lim_t8_finetune_cos_512",
         "lim_t8_finetune_r_512",
         "lim_t8_gid5_ftb0",
@@ -360,6 +368,33 @@ def test_t8_aef_screen_protocols_declare_size_and_levels():
     assert by_id["lim_t8_gid5_adaln_a56_l01"].aef_size == 56
     assert by_id["lim_t8_gid5_adaln_a56_l01"].aef_levels == [0, 1]
     assert by_id["lim_t8_gid5_adaln"].aef_size is None
+
+
+def test_t8_olmoearth_protocols_declare_source_dims_and_pool():
+    from rs_backbone_eval.registry import Registry
+
+    registry = Registry(Path("configs"))
+    by_id = {p.protocol_id: p for p in registry.protocols()}
+    for protocol_id, dims, pool in (
+        ("lim_t8_finetune_olmo64_adaln", 64, "spatial"),
+        ("lim_t8_finetune_olmo64_adaln_zero", 64, "spatial"),
+        ("lim_t8_finetune_olmo64_adaln_shuffle", 64, "spatial"),
+        ("lim_t8_finetune_olmo128_adaln", 128, "spatial"),
+        ("lim_t8_finetune_olmo128_adaln_zero", 128, "spatial"),
+        ("lim_t8_finetune_olmo128_adaln_shuffle", 128, "spatial"),
+        ("lim_t8_finetune_olmo128_adaln_global", 128, "global"),
+        ("lim_t8_finetune_olmo128_adaln_global_zero", 128, "global"),
+    ):
+        p = by_id[protocol_id]
+        assert p.embedding_source == "olmoearth"
+        assert p.embedding_dims == dims
+        assert p.embedding_pool == pool
+        assert p.aef_year == 2017
+        assert p.panel == "diagnostic"
+        assert p.seeds == [17, 42, 73]
+    # Existing historical protocols keep their implicit AEF/64/spatial identity.
+    assert by_id["lim_t8_finetune_adaln"].embedding_source is None
+    assert by_id["lim_t8_finetune_adaln"].embedding_dims is None
 
 
 def test_t8_aef_e_group_protocol():

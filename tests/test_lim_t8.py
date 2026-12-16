@@ -578,3 +578,150 @@ def test_arm_model_accepts_shallow_aef_levels_and_a_56_input():
     aef = torch.randn(1, AEF_DIM, 56, 56)
     out = model(feats, torch.zeros(1, 4, 224, 224), aef)
     assert out["logits"].shape == (1, 6, 224, 224)
+
+
+def test_arm_model_supports_128d_embedding_and_global_pool():
+    """OlmoEarth 128-d and the masked chip-level pooling control start as exact B0."""
+    from lim_worker.arms import ArmModel
+    from lim_worker.t8 import CHANNELS, NUM_CLASSES
+
+    model = ArmModel(
+        "R",
+        CHANNELS,
+        NUM_CLASSES,
+        inject_mode="adaln",
+        embedding_dims=128,
+        embedding_pool="global",
+    ).eval()
+    assert model.injectors["2"].trunk[0].in_channels == 128
+    feats = [
+        torch.randn(1, channels, 224 // stride, 224 // stride)
+        for channels, stride in zip(CHANNELS, (4, 8, 16, 32), strict=True)
+    ]
+    image = torch.zeros(1, 4, 224, 224)
+    aef = torch.randn(1, 128, 16, 16)
+    valid = torch.zeros(1, 1, 16, 16)
+    valid[:, :, :8, :] = 1.0
+    with torch.no_grad():
+        out = model(feats, image, aef, aef_valid=valid)["logits"]
+        base = model.head(feats, output_size=(224, 224))
+    assert out.shape == (1, NUM_CLASSES, 224, 224)
+    assert torch.allclose(out, base, atol=1e-6)
+
+
+def test_olmoearth_cache_reader_slices_prefix_and_controls(tmp_path):
+    import hashlib
+    import json
+
+    rasterio = pytest.importorskip("rasterio")
+    import numpy as np
+    from lim_worker.t8 import AEF_SIZE, T8AefChips
+
+    def make_scene(name: str, value: int) -> dict:
+        directory = tmp_path / name
+        directory.mkdir()
+        for fname, count, dtype, fill in (
+            ("image.tif", 4, "uint8", 0),
+            ("label.tif", 1, "uint8", 1),
+        ):
+            with rasterio.open(
+                directory / fname, "w", driver="GTiff", width=224, height=224,
+                count=count, dtype=dtype,
+            ) as dst:  # fmt: skip
+                dst.write(np.full((count, 224, 224), fill, dtype=dtype))
+        np.savez(
+            directory / "chips.npz",
+            origins=np.array([[0, 0]], dtype=np.int32),
+            windows_raw=np.array([[0, 0, 8, 8]], dtype=np.int32),
+            corners=np.array([[[0, 8], [8, 8], [0, 0], [8, 0]]], dtype=np.float64),
+        )
+        codes = np.full((1, 128, AEF_SIZE, AEF_SIZE), value, dtype=np.int8)
+        cache_path = directory / "olmoearth_chips.npy"
+        np.save(cache_path, codes)
+        stat = cache_path.stat()
+        chips_sha = hashlib.sha256((directory / "chips.npz").read_bytes()).hexdigest()
+        sidecar = {
+            "cache_version": 5,
+            "convention": "row0,col0,row1,col1",
+            "aef_size": AEF_SIZE,
+            "shape": list(codes.shape),
+            "dtype": "int8",
+            "embedding_source": "olmoearth",
+            "embedding_dim": 128,
+            "cache_bytes": stat.st_size,
+            "cache_mtime_ns": stat.st_mtime_ns,
+            "cache_sha256": hashlib.sha256(cache_path.read_bytes()).hexdigest(),
+            "source": {
+                "chips": {"name": "chips.npz", "sha256": chips_sha},
+                "olmoearth": {
+                    "zarr_uri": "s3://olmoearth/olmoearth-v1-3-embeddings/embeddings.zarr",
+                    "year": 2017,
+                },
+            },
+        }
+        (directory / "olmoearth_chips.json").write_text(json.dumps(sidecar), encoding="utf-8")
+        (directory / "summary.json").write_text(
+            json.dumps(
+                {
+                    "aef_year": 2017,
+                    "embedding_source": "olmoearth",
+                    "embedding_dim": 128,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {
+            "sample_id": name,
+            "image_paths": [f"{name}/image.tif"],
+            "label_path": f"{name}/label.tif",
+            "group_id": f"g-{name}",
+        }
+
+    rows = [make_scene("SCENE_A", 3), make_scene("SCENE_B", 7)]
+    oe64 = T8AefChips(
+        tmp_path,
+        rows,
+        sizes=[(224, 224), (224, 224)],
+        aef_root=tmp_path,
+        mode="real",
+        source="olmoearth",
+        dims=64,
+    )
+    oe64.set_chips(oe64.full_grid())
+    assert oe64[0]["aef"].shape == (64, AEF_SIZE, AEF_SIZE)
+    assert int(oe64[0]["aef"].max()) == 3
+    oe128 = T8AefChips(
+        tmp_path,
+        rows,
+        sizes=[(224, 224), (224, 224)],
+        aef_root=tmp_path,
+        mode="real",
+        source="olmoearth",
+        dims=128,
+    )
+    oe128.set_chips(oe128.full_grid())
+    assert oe128[0]["aef"].shape == (128, AEF_SIZE, AEF_SIZE)
+    assert int(oe128[1]["aef"].max()) == 7
+    zero = T8AefChips(
+        tmp_path,
+        rows,
+        sizes=[(224, 224), (224, 224)],
+        aef_root=tmp_path,
+        mode="zero",
+        source="olmoearth",
+        dims=64,
+    )
+    zero.set_chips(zero.full_grid())
+    assert zero[0]["aef"].shape == (64, AEF_SIZE, AEF_SIZE)
+    assert not zero[0]["aef"].any()
+    shuffled = T8AefChips(
+        tmp_path,
+        rows,
+        sizes=[(224, 224), (224, 224)],
+        aef_root=tmp_path,
+        mode="shuffle",
+        source="olmoearth",
+        dims=64,
+    )
+    shuffled.set_chips(shuffled.full_grid())
+    assert int(shuffled[0]["aef"].min()) == 7

@@ -143,6 +143,13 @@ class ProtocolSpec(RegistryModel):
     # T8 feature levels that receive the AEF injectors (0=s1 stride4, 1=s2
     # stride8, 2=s3 stride16, 3=s4 stride32). None keeps the historical (2, 3).
     aef_levels: list[Literal[0, 1, 2, 3]] | None = None
+    # T8 external annual-embedding source and channel count. None/"aef" keeps
+    # the historical AEF 64-d input; "olmoearth" reads OlmoEarth v1.3 (128-d
+    # cache, optionally sliced to its 64-d Matryoshka prefix). The source,
+    # dimensions and pooling mode are part of the protocol identity tags.
+    embedding_source: Literal["aef", "olmoearth"] | None = None
+    embedding_dims: Literal[64, 128] | None = None
+    embedding_pool: Literal["spatial", "global"] | None = None
     # T8 training-tile filter from the FBP paper: keep only tiles that are more
     # than 50% annotated and contain >=2 classes. The per-chip statistics come
     # from the 512 re-chip tree; old 224 protocols leave this off.

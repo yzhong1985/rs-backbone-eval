@@ -93,11 +93,12 @@ class Windows:
     pixels differed).
     """
 
-    def __init__(self, cache: Path, product: str, keep: int = 4) -> None:
+    def __init__(self, cache: Path, product: str, keep: int = 4, dims: int | None = None) -> None:
         self.cache = cache
         self.product = "aef" if product == "aef" else "olmo"
         self.other = "olmo" if self.product == "aef" else "aef"
         self.keep = keep
+        self.dims = dims if dims is not None else (64 if self.product == "aef" else 128)
         self._cache: dict[str, list[dict]] = {}
         self._seen: set[str] = set()
         self.dropped = 0
@@ -120,9 +121,11 @@ class Windows:
                 if name not in self._seen:
                     self.dropped += 1
                 continue
+            if self.dims > source.shape[0]:
+                raise ValueError(f"{name}: requested {self.dims} dims, cache has {source.shape[0]}")
             samples.append(
                 {
-                    "x": source.astype(np.float16),
+                    "x": source[: self.dims].astype(np.float16),
                     "y": target.astype(np.int64),
                     "usable": usable,
                 }
@@ -237,6 +240,13 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--lr", type=float, default=3e-3)
     parser.add_argument("--batch", type=int, default=2)
+    parser.add_argument(
+        "--dims",
+        type=int,
+        choices=[64, 128],
+        default=None,
+        help="leading embedding channels to use; default 64 for AEF, 128 for OlmoEarth",
+    )
     args = parser.parse_args()
 
     import torch
@@ -249,8 +259,10 @@ def main() -> None:
         scenes[part].append(scene)
     print(f"{args.product}: scenes {[len(v) for v in scenes.values()]}", flush=True)
 
-    loader = Windows(args.cache, args.product)
-    channels = 64 if args.product == "aef" else 128
+    channels = args.dims if args.dims is not None else (64 if args.product == "aef" else 128)
+    if args.product == "aef" and channels != 64:
+        parser.error("AEF has 64 channels")
+    loader = Windows(args.cache, args.product, dims=channels)
     runs = []
     for seed in args.seeds:
         metrics = train_once(

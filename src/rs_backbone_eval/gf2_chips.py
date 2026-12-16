@@ -68,6 +68,22 @@ def aef_cache_names(aef_size: int = 16) -> tuple[str, str]:
     return f"aef_chips_{int(aef_size)}.npy", f"aef_chips_{int(aef_size)}.json"
 
 
+def embedding_cache_names(source: str = "aef", size: int = 16) -> tuple[str, str]:
+    """Cache names for a T8 external embedding source.
+
+    AEF keeps its historical filenames so old caches remain byte-compatible.
+    OlmoEarth has its own cache stem and stores all 128 channels even when a
+    protocol asks for the 64-channel Matryoshka prefix (the reader slices the
+    prefix; it never silently retrains a second projector).
+    """
+    if source == "aef":
+        return aef_cache_names(size)
+    if source == "olmoearth":
+        stem = "olmoearth_chips" if int(size) == 16 else f"olmoearth_chips_{int(size)}"
+        return f"{stem}.npy", f"{stem}.json"
+    raise ValueError(f"unknown embedding source {source!r}")
+
+
 # Version of the per-chip label statistics in chips.npz. 1 = axis-aligned AEF
 # bbox on label10.tif (27971b3); 2 = raw label window (col,row,chip,chip) that
 # training actually reads (bf4d9e7). The worker refuses anything older than 2.

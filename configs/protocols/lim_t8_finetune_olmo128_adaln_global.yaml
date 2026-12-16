@@ -1,0 +1,21 @@
+protocol_id: lim_t8_finetune_olmo128_adaln_global
+# T8 OlmoEarth v1.3 annual-embedding fusion screen (2026-12-16).
+# OlmoEarth v1.3 128-d, masked global chip embedding + AdaLN. Same 224-chip full fine-tune recipe as lim_t8_finetune_cos /
+# lim_t8_finetune_adaln: only the external embedding source/dims/pool differ.
+# Panel: diagnostic; never a headline/D1 cell.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+aef_year: 2017
+embedding_source: olmoearth
+embedding_dims: 128
+embedding_pool: global
+seeds: [17, 42, 73]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 50
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T8]

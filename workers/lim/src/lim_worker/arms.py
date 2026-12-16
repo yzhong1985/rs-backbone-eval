@@ -454,6 +454,8 @@ class ArmModel(nn.Module):
         deep_levels: Sequence[int] = (2, 3),
         plugin: dict[str, Any] | None = None,
         inject_mode: str = "mlp",
+        embedding_dims: int = AEF_DIM,
+        embedding_pool: str = "spatial",
     ):
         super().__init__()
         if arm not in ARMS:
@@ -461,6 +463,14 @@ class ArmModel(nn.Module):
         self.arm = arm
         plugin = dict(plugin or {})
         self.inject_mode = str(inject_mode)
+        self.embedding_dims = int(embedding_dims)
+        if self.embedding_dims <= 0:
+            raise ValueError(f"embedding_dims must be positive, got {embedding_dims}")
+        self.embedding_pool = str(embedding_pool)
+        if self.embedding_pool not in ("spatial", "global"):
+            raise ValueError(
+                f"unknown embedding_pool {self.embedding_pool!r}; expected spatial or global"
+            )
         self.in_channels = [int(c) for c in in_channels]
         # a plugin config may narrow the deep levels (tests, ablations); R uses the same set
         self.deep_levels = tuple(int(i) for i in plugin.pop("deep_levels", deep_levels))
@@ -470,20 +480,23 @@ class ArmModel(nn.Module):
         self.plugin_enabled = True
         if arm == "R":
             # Same levels and injector as the plugin's deep path, so R and P
-            # differ only in where the 64-d vector comes from. ``inject_mode``
-            # picks the conditioning module; mlp keeps the original class so
-            # existing checkpoints stay loadable.
+            # differ only in where the vector comes from. ``inject_mode`` picks
+            # the conditioning module; mlp keeps the original class so existing
+            # checkpoints stay loadable. T8 OlmoEarth uses the same injector
+            # with that source's channel width (64 or 128).
             if self.inject_mode == "mlp":
                 self.injectors = nn.ModuleDict(
                     {
-                        str(i): ZeroInjector(AEF_DIM, self.in_channels[i], "mlp")
+                        str(i): ZeroInjector(self.embedding_dims, self.in_channels[i], "mlp")
                         for i in self.deep_levels
                     }
                 )
             elif self.inject_mode in ("gate", "film", "adaln"):
                 self.injectors = nn.ModuleDict(
                     {
-                        str(i): ConditionInjector(AEF_DIM, self.in_channels[i], self.inject_mode)
+                        str(i): ConditionInjector(
+                            self.embedding_dims, self.in_channels[i], self.inject_mode
+                        )
                         for i in self.deep_levels
                     }
                 )
@@ -523,8 +536,14 @@ class ArmModel(nn.Module):
         feats: Sequence[torch.Tensor],
         image: torch.Tensor,
         aef: torch.Tensor | None = None,
+        aef_valid: torch.Tensor | None = None,
     ) -> dict[str, Any]:
-        """``feats``: LIM pyramid; ``image``: normalised bands; ``aef``: decoded, R only."""
+        """``feats``: LIM pyramid; ``image``: normalised bands; ``aef``: decoded, R only.
+
+        ``embedding_pool="global"`` reduces the spatial embedding map to one
+        masked mean vector per sample before conditioning, so the injector
+        learns a chip-level regional prior instead of a per-position map.
+        """
         if aef is not None and self.arm != "R":
             raise RuntimeError(f"arm {self.arm} is image-only and must not receive AEF")
         if len(feats) != len(self.in_channels):
@@ -534,6 +553,14 @@ class ArmModel(nn.Module):
         if self.arm == "R":
             if aef is None:
                 raise RuntimeError("arm R needs the AEF input (zeros or shuffled for R_null)")
+            if self.embedding_pool == "global":
+                if aef_valid is None:
+                    pooled = aef.mean(dim=(-2, -1), keepdim=True)
+                else:
+                    weight = aef_valid.to(aef.dtype)
+                    denom = weight.sum(dim=(-2, -1), keepdim=True).clamp_min(1.0)
+                    pooled = (aef * weight).sum(dim=(-2, -1), keepdim=True) / denom
+                aef = pooled
             for i in self.deep_levels:
                 injector = self.injectors[str(i)]
                 if isinstance(injector, ZeroInjector):

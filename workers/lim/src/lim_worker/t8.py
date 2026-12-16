@@ -46,6 +46,7 @@ from rs_backbone_eval.gf2_chips import (
     aef_cache_names,
     aef_window_bounds,
     channel_statistics,
+    embedding_cache_names,
     epoch_seed,
     grid,
     load_split,
@@ -111,6 +112,21 @@ T8_ARM_SPECS = {
     # panel, never comparable to the 224 cells.
     "lim_t8_finetune_cos_512": {"arm": "B0", "aef": "real"},
     "lim_t8_finetune_r_512": {"arm": "R", "aef": "real", "inject": "mlp"},
+    # External annual embeddings (OlmoEarth v1.3 2017): source, channel width
+    # and pooling mode live in the protocol, not in this arm table. All use
+    # the same full fine-tune recipe and AdaLN injection as lim_t8_finetune_adaln.
+    "lim_t8_finetune_olmo64_adaln": {"arm": "R", "aef": "real", "inject": "adaln"},
+    "lim_t8_finetune_olmo64_adaln_zero": {"arm": "R", "aef": "zero", "inject": "adaln"},
+    "lim_t8_finetune_olmo64_adaln_shuffle": {"arm": "R", "aef": "shuffle", "inject": "adaln"},
+    "lim_t8_finetune_olmo128_adaln": {"arm": "R", "aef": "real", "inject": "adaln"},
+    "lim_t8_finetune_olmo128_adaln_zero": {"arm": "R", "aef": "zero", "inject": "adaln"},
+    "lim_t8_finetune_olmo128_adaln_shuffle": {"arm": "R", "aef": "shuffle", "inject": "adaln"},
+    "lim_t8_finetune_olmo128_adaln_global": {"arm": "R", "aef": "real", "inject": "adaln"},
+    "lim_t8_finetune_olmo128_adaln_global_zero": {
+        "arm": "R",
+        "aef": "zero",
+        "inject": "adaln",
+    },
 }
 T8_TRAIN_PROTOCOLS = frozenset(
     {
@@ -145,8 +161,57 @@ T8_EVALUATE_PROTOCOLS = frozenset(
 # injector then interpolates it to the stride-16/32 feature maps.
 AEF_SIZE = 16
 AEF_FILL = -128
+# ``embedding_source`` protocol values and the physical cache/grid each one
+# reads. AEF keeps its historical 64-d files; OlmoEarth v1.3 stores 128 channels
+# and a 64-d protocol slices the leading Matryoshka prefix from the same cache.
+EMBEDDING_SOURCES: dict[str, dict[str, object]] = {
+    "aef": {
+        "source_dim": AEF_DIM,
+        "grid_name": "aef10.tif",
+        "root_env": "RS_EVAL_T8_AEF_ROOT",
+        "default_root": "/home/yzhong/rs-eval-cache/t8-aef2017/extract",
+    },
+    "olmoearth": {
+        "source_dim": 128,
+        "grid_name": "olmo10.tif",
+        "root_env": "RS_EVAL_T8_OLMOEARTH_ROOT",
+        "default_root": "/home/yzhong/rs-eval-cache/t8-olmoearth2017-v1/extract",
+    },
+}
 # Column order of the BLUE, GREEN, RED, NIR_BROAD release bands fed to the RGB-trained stem.
 RGBN_ORDER = (2, 1, 0, 3)
+
+
+def embedding_source(protocol) -> str:
+    source = getattr(protocol, "embedding_source", None) or "aef"
+    if source not in EMBEDDING_SOURCES:
+        raise ValueError(f"unknown embedding source {source!r}")
+    return str(source)
+
+
+def embedding_source_dim(source: str) -> int:
+    return int(EMBEDDING_SOURCES[source]["source_dim"])
+
+
+def embedding_dims(protocol) -> int:
+    source = embedding_source(protocol)
+    source_dim = embedding_source_dim(source)
+    dims = getattr(protocol, "embedding_dims", None) or (64 if source == "aef" else source_dim)
+    if source == "aef" and dims != AEF_DIM:
+        raise ValueError(f"AEF has {AEF_DIM} channels; protocol asks for {dims}")
+    if dims not in (64, 128) or dims > source_dim:
+        raise ValueError(f"source {source} has {source_dim} channels; protocol asks for {dims}")
+    return int(dims)
+
+
+def embedding_pool(protocol) -> str:
+    return str(getattr(protocol, "embedding_pool", None) or "spatial")
+
+
+def embedding_root(source: str) -> Path:
+    spec = EMBEDDING_SOURCES[source]
+    value = os.environ.get(str(spec["root_env"]), str(spec["default_root"]))
+    return Path(value).resolve()
 
 
 def build_encoder(checkpoint: Path, in_chans: int = 4) -> torch.nn.Module:
@@ -169,11 +234,21 @@ def build_model(
     inject: str = "mlp",
     num_classes: int = NUM_CLASSES,
     deep_levels: tuple[int, ...] = (2, 3),
+    embedding_dims: int = AEF_DIM,
+    embedding_pool: str = "spatial",
 ) -> tuple[torch.nn.Module, ArmModel]:
     """Four-band encoder and a UPerNet head with ``num_classes`` outputs."""
     return (
         build_encoder(checkpoint, 4),
-        ArmModel(arm, CHANNELS, num_classes, inject_mode=inject, deep_levels=deep_levels),
+        ArmModel(
+            arm,
+            CHANNELS,
+            num_classes,
+            inject_mode=inject,
+            deep_levels=deep_levels,
+            embedding_dims=embedding_dims,
+            embedding_pool=embedding_pool,
+        ),
     )
 
 
@@ -185,20 +260,32 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def open_chip_cache(
-    directory: Path, chips_path: Path, aef_path: Path, count: int, aef_size: int = AEF_SIZE
-) -> np.ndarray | None:
-    """Memory-map ``aef_chips.npy`` only when its sidecar pins this scene's sources.
+def _cache_sidecar_name(source: str, source_dim: int, aef_size: int) -> tuple[str, str]:
+    cache_name, sidecar_name = embedding_cache_names(source, aef_size)
+    return cache_name, sidecar_name
 
-    The review of 2026-12-08 found that a shape-only check happily read a cache
-    built from the wrong window convention. The sidecar must therefore record
-    the convention, the array layout, the ``chips.npz`` content hash (cheap,
-    ~20 KB) and the ``aef10.tif`` size/mtime plus its full sha256. Hashing every
-    ~400 MB scene inside each DataLoader worker would dominate an epoch, so the
-    worker compares the cheap fields and the builder writes the full hash for
-    audits; ``scripts/t8_aef_chip_cache.py --verify`` re-hashes end to end.
+
+def open_chip_cache(
+    directory: Path,
+    chips_path: Path,
+    grid_path: Path | None,
+    count: int,
+    aef_size: int = AEF_SIZE,
+    *,
+    source: str = "aef",
+    source_dim: int = AEF_DIM,
+) -> np.ndarray | None:
+    """Memory-map a per-chip embedding cache only when its sidecar pins the sources.
+
+    AEF keeps its historical ``aef_chips.npy`` sidecar contract (``aef10.tif``
+    bytes/mtime/sha256, ``chips.npz`` sha256, shape ``[count, 64, size, size]``).
+    OlmoEarth stores 128 channels in ``olmoearth_chips.npy`` and its sidecar
+    pins the source (year/zarr URL), ``chips.npz`` hash, cache bytes/mtime/sha256
+    and shape ``[count, 128, size, size]``; it has no per-scene grid TIFF, so a
+    missing or mismatched cache remains a hard error. A 64-d protocol slices the
+    leading 64 channels from the 128-d cache instead of reading a second cache.
     """
-    cache_name, sidecar_name = aef_cache_names(aef_size)
+    cache_name, sidecar_name = _cache_sidecar_name(source, source_dim, aef_size)
     cache_path = directory / cache_name
     sidecar_path = directory / sidecar_name
     if not cache_path.is_file() or not sidecar_path.is_file():
@@ -213,26 +300,38 @@ def open_chip_cache(
         return None
     if sidecar.get("aef_size") != aef_size:
         return None
+    if (sidecar.get("embedding_source") or "aef") != source:
+        return None
+    recorded_dim = sidecar.get("embedding_dim", sidecar.get("aef_dim"))
+    if recorded_dim != source_dim:
+        return None
     shape = sidecar.get("shape")
-    if shape != [count, AEF_DIM, aef_size, aef_size]:
+    if shape != [count, source_dim, aef_size, aef_size]:
         return None
     sources = sidecar.get("source") or {}
     chips_meta = sources.get("chips") or {}
-    aef_meta = sources.get("aef10") or {}
     try:
         if chips_meta.get("sha256") != _sha256_file(chips_path):
             return None
-        stat = aef_path.stat()
         cache_stat = cache_path.stat()
+        if source == "aef":
+            if grid_path is None or not grid_path.is_file():
+                return None
+            aef_meta = sources.get("aef10") or {}
+            stat = grid_path.stat()
+            if (
+                aef_meta.get("bytes") != stat.st_size
+                or aef_meta.get("mtime_ns") != stat.st_mtime_ns
+            ):
+                return None
+        else:
+            if not (sources.get("olmoearth") or {}).get("zarr_uri"):
+                return None
     except OSError:
-        return None
-    if aef_meta.get("bytes") != stat.st_size or aef_meta.get("mtime_ns") != stat.st_mtime_ns:
         return None
     # mtime_ns alone is not trustworthy: on tmpfs an equal-length rewrite can
     # keep the same size AND mtime (review 2026-12-09 P2: 27/30 overwrites
-    # unchanged). Pin the bytes as well: 16 MB per scene, hashed once per worker
-    # process, roughly 0.3 s per epoch across the six workers. The run-start
-    # fingerprint owns the source hashes; this check owns the cache content.
+    # unchanged). Pin the bytes as well.
     if sidecar.get("cache_bytes") != cache_stat.st_size:
         return None
     if sidecar.get("cache_mtime_ns") != cache_stat.st_mtime_ns:
@@ -240,48 +339,93 @@ def open_chip_cache(
     if sidecar.get("cache_sha256") != _sha256_file(cache_path):
         return None
     loaded = np.load(cache_path, mmap_mode="r")
-    if loaded.shape != (count, AEF_DIM, aef_size, aef_size):
+    if loaded.shape != (count, source_dim, aef_size, aef_size):
         return None
     return loaded
 
 
-def _scene_identity(directory: Path, *, verify_cache: bool, aef_size: int = AEF_SIZE) -> str:
-    """Identity of one scene from the bytes actually on disk.
+def _scene_identity(
+    directory: Path,
+    *,
+    verify_cache: bool,
+    aef_size: int = AEF_SIZE,
+    source: str = "aef",
+    source_dim: int = AEF_DIM,
+) -> str:
+    """Identity of one scene from the embedding bytes actually on disk.
 
-    The first version trusted the cache sidecar, so a stale cache (the worker
-    then falls back to ``aef10.tif``) and a missing sidecar could change what was
-    read without changing the fingerprint (review 2026-12-08 P1). Hash the two
-    R1 sources instead, and when a cache exists require it to match the sources
-    and bytes it claims; ``verify_cache=False`` is for diagnostics only.
+    AEF hashes its R1 ``chips.npz`` and ``aef10.tif`` bytes (old behavior kept
+    bit-for-bit for existing runs). OlmoEarth has no per-scene grid TIFF in the
+    compact cache tree: it hashes ``chips.npz`` and the pinned
+    ``olmoearth_chips.npy`` cache, and verifies the sidecar's source/dimension
+    metadata when ``verify_cache`` is on.
     """
     chips_path = directory / "chips.npz"
-    aef_path = directory / "aef10.tif"
     chips_sha = _sha256_file(chips_path)
-    aef_sha = _sha256_file(aef_path)
+    if source == "aef":
+        grid_path = directory / "aef10.tif"
+        grid_sha = _sha256_file(grid_path)
+        if verify_cache:
+            cache_name, sidecar_name = aef_cache_names(aef_size)
+            sidecar_path = directory / sidecar_name
+            if sidecar_path.is_file():
+                try:
+                    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise RuntimeError(f"{directory.name}: unreadable chip-cache sidecar") from exc
+                sources = sidecar.get("source") or {}
+                if (sources.get("chips") or {}).get("sha256") != chips_sha or (
+                    sources.get("aef10") or {}
+                ).get("sha256") != grid_sha:
+                    raise RuntimeError(
+                        f"{directory.name}: chip cache was built from other sources; "
+                        "rebuild it before running"
+                    )
+                if sidecar.get("aef_size") != aef_size:
+                    raise RuntimeError(f"{directory.name}: chip cache is not {aef_size}x{aef_size}")
+                cache_path = directory / cache_name
+                if sidecar.get("cache_version") != AEF_CHIP_CACHE_VERSION:
+                    raise RuntimeError(f"{directory.name}: chip cache version is stale; rebuild it")
+                if not cache_path.is_file() or sidecar.get("cache_sha256") != _sha256_file(
+                    cache_path
+                ):
+                    raise RuntimeError(f"{directory.name}: chip cache bytes changed; rebuild it")
+        return f"{chips_sha}:{grid_sha}"
+
+    cache_name, sidecar_name = embedding_cache_names(source, aef_size)
+    cache_path = directory / cache_name
+    sidecar_path = directory / sidecar_name
+    if not cache_path.is_file() or not sidecar_path.is_file():
+        raise RuntimeError(
+            f"{directory.name}: missing {cache_name}/{sidecar_name}; build the {source} "
+            "chip cache before training/evaluation"
+        )
     if verify_cache:
-        cache_name, sidecar_name = aef_cache_names(aef_size)
-        sidecar_path = directory / sidecar_name
-        if sidecar_path.is_file():
-            try:
-                sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise RuntimeError(f"{directory.name}: unreadable chip-cache sidecar") from exc
-            source = sidecar.get("source") or {}
-            if (source.get("chips") or {}).get("sha256") != chips_sha or (
-                source.get("aef10") or {}
-            ).get("sha256") != aef_sha:
-                raise RuntimeError(
-                    f"{directory.name}: chip cache was built from other sources; "
-                    "rebuild it before running"
-                )
-            if sidecar.get("aef_size") != aef_size:
-                raise RuntimeError(f"{directory.name}: chip cache is not {aef_size}x{aef_size}")
-            cache_path = directory / cache_name
-            if sidecar.get("cache_version") != AEF_CHIP_CACHE_VERSION:
-                raise RuntimeError(f"{directory.name}: chip cache version is stale; rebuild it")
-            if not cache_path.is_file() or sidecar.get("cache_sha256") != _sha256_file(cache_path):
-                raise RuntimeError(f"{directory.name}: chip cache bytes changed; rebuild it")
-    return f"{chips_sha}:{aef_sha}"
+        try:
+            sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"{directory.name}: unreadable chip-cache sidecar") from exc
+        if sidecar.get("cache_version") != AEF_CHIP_CACHE_VERSION:
+            raise RuntimeError(f"{directory.name}: chip cache version is stale; rebuild it")
+        if (sidecar.get("embedding_source") or "") != source:
+            raise RuntimeError(
+                f"{directory.name}: chip cache source {sidecar.get('embedding_source')!r} "
+                f"is not {source!r}"
+            )
+        recorded_dim = sidecar.get("embedding_dim", sidecar.get("aef_dim"))
+        if recorded_dim != source_dim:
+            raise RuntimeError(
+                f"{directory.name}: chip cache dim {recorded_dim!r} is not {source_dim}"
+            )
+        sources = sidecar.get("source") or {}
+        if (sources.get("chips") or {}).get("sha256") != chips_sha:
+            raise RuntimeError(
+                f"{directory.name}: chip cache was built from other chips.windows; rebuild it"
+            )
+        if not (sources.get("olmoearth") or {}).get("zarr_uri"):
+            raise RuntimeError(f"{directory.name}: chip cache is missing source metadata")
+    cache_sha = _sha256_file(cache_path)
+    return f"{chips_sha}:{cache_sha}"
 
 
 def aef_extraction_fingerprint(
@@ -292,15 +436,15 @@ def aef_extraction_fingerprint(
     splits: tuple[str, ...] | None = None,
     verify_cache: bool = True,
     aef_size: int = AEF_SIZE,
+    source: str = "aef",
 ) -> str:
-    """Identity of the R1 extraction a run reads, from the current files.
+    """Identity of the embedding extraction a run reads, from the current files.
 
-    Covers the chosen scenes (manifest, optionally filtered by split), the
-    declared AEF year and the actual ``chips.npz``/``aef10.tif`` bytes. Training
-    passes train/validation only so it never touches test imagery; the locked
-    evaluate re-checks those and fingerprints the test split separately
-    (review 2026-12-08 P2). With ``verify_cache`` a stale chip cache is a hard
-    error rather than a silent fallback.
+    ``source`` selects AEF (historical default) or OlmoEarth; the year check in
+    each scene's ``summary.json`` applies to both. Training passes
+    train/validation only so it never touches test imagery; the locked evaluate
+    re-checks those and fingerprints the test split separately. With
+    ``verify_cache`` a stale cache is a hard error rather than a silent fallback.
     """
     rows: list[dict] = []
     with Path(manifest).open("r", encoding="utf-8") as handle:
@@ -313,6 +457,7 @@ def aef_extraction_fingerprint(
         if not rows:
             raise ValueError(f"manifest has no {sorted(wanted)} scenes")
     rows.sort(key=lambda row: row["sample_id"])
+    source_dim = embedding_source_dim(source)
 
     def one(row: dict) -> str:
         directory = Path(aef_root) / row["sample_id"]
@@ -321,12 +466,21 @@ def aef_extraction_fingerprint(
         recorded = summary.get("aef_year")
         if recorded is None or int(recorded) != int(year):
             raise ValueError(f"{row['sample_id']}: extraction year {recorded!r}, expected {year}")
-        return (
-            f"{row['sample_id']}:"
-            f"{_scene_identity(directory, verify_cache=verify_cache, aef_size=aef_size)}"
+        if source != "aef" and (summary.get("embedding_source") or "") != source:
+            raise ValueError(
+                f"{row['sample_id']}: extraction source {summary.get('embedding_source')!r}, "
+                f"expected {source!r}"
+            )
+        identity = _scene_identity(
+            directory,
+            verify_cache=verify_cache,
+            aef_size=aef_size,
+            source=source,
+            source_dim=source_dim,
         )
+        return f"{row['sample_id']}:{identity}"
 
-    # Hashing ~400 MB per scene releases the GIL, so a thread pool turns a minute
+    # Hashing ~400 MB per AEF scene releases the GIL, so a thread pool turns a minute
     # of serial I/O into a few seconds on NVMe.
     workers = min(8, max(1, len(rows)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -344,19 +498,20 @@ def requires_aef_fingerprint(arm: str, aef_mode: str) -> bool:
 
 
 class T8AefChips(Gf2Chips):
-    """Gf2Chips plus the R1 AEF window for each chip.
+    """Gf2Chips plus an external annual embedding window for each chip.
 
-    ``chips.npz`` (written by ``scripts/t8_aef_extract.py``) stores the chip
-    origins on the raw image and ``windows_raw``: the matching corner window
-    ``[row0, col0, row1, col1]`` on the 10 m AEF grid. Windows are read lazily
-    and resized to ``AEF_SIZE`` so chips from scenes with slightly different
-    extents batch together.
+    The default source is AEF (historical behavior): ``chips.npz`` stores the
+    chip origins and ``windows_raw`` corner windows on the 10 m grid, and the
+    per-scene ``aef10.tif`` / ``aef_chips.npy`` supply the 64-d codes. The
+    ``source="olmoearth"`` mode reads a compact per-scene ``olmoearth_chips.npy``
+    cache (128-d, same corner windows) and no grid TIFF; a 64-d protocol slices
+    the leading Matryoshka prefix from that cache.
 
     ``mode``:
-    * ``real``    - the scene's own AEF window;
-    * ``zero``    - all-zero codes (R_null_zero; decode gives zero features);
-    * ``shuffle`` - the AEF of the scene half the split away at the same chip
-      grid position (R_null_shuffle; never the same scene).
+    * ``real``    - the scene's own embedding window;
+    * ``zero``    - all-zero codes (structural control; decode gives zero features);
+    * ``shuffle`` - embedding of the scene half the split away at the same chip
+      grid position (wrong-content control; never the same scene).
     """
 
     def __init__(
@@ -368,13 +523,26 @@ class T8AefChips(Gf2Chips):
         mode: str = "real",
         aef_year: int | None = None,
         aef_size: int = AEF_SIZE,
+        source: str = "aef",
+        dims: int | None = None,
         **kwargs,
     ) -> None:
         super().__init__(root, rows, **kwargs)
         if mode not in ("real", "zero", "shuffle"):
-            raise ValueError(f"unknown AEF mode {mode!r}")
+            raise ValueError(f"unknown embedding mode {mode!r}")
+        if source not in EMBEDDING_SOURCES:
+            raise ValueError(f"unknown embedding source {source!r}")
         self.aef_root = Path(aef_root)
         self.mode = mode
+        self.source = source
+        self.source_dim = embedding_source_dim(source)
+        self.embedding_dims = int(dims if dims is not None else self.source_dim)
+        if self.embedding_dims <= 0 or self.embedding_dims > self.source_dim:
+            raise ValueError(
+                f"embedding dims {self.embedding_dims} invalid for source {source} "
+                f"({self.source_dim} channels)"
+            )
+        self.grid_name = str(EMBEDDING_SOURCES[source]["grid_name"])
         self.aef_size = int(aef_size)
         # The protocol declares aef_year 2017; the directory comes from an env var,
         # so every scene summary must confirm the year before its windows are used
@@ -382,7 +550,7 @@ class T8AefChips(Gf2Chips):
         self.aef_year = aef_year
         self._validate_chip_grid()
         self._aef_cache: dict[
-            int, tuple[dict[tuple[int, int], int], np.ndarray, Path, np.ndarray | None]
+            int, tuple[dict[tuple[int, int], int], np.ndarray, np.ndarray, Path, np.ndarray | None]
         ] = {}
         self._aef_handles: dict[int, object] = {}
 
@@ -404,10 +572,10 @@ class T8AefChips(Gf2Chips):
             expected = set(grid(width, height, self.chip, self.stride))
             if not expected <= origins:
                 raise ValueError(
-                    f"{row['sample_id']}: the AEF extraction does not cover the "
+                    f"{row['sample_id']}: the embedding extraction does not cover the "
                     f"{self.chip}-chip grid (stride {self.stride}; "
                     f"{len(expected - origins)} of {len(expected)} origins missing from "
-                    f"chips.npz); point RS_EVAL_T8_AEF_ROOT at the matching tree"
+                    "chips.npz); point the embedding root at the matching tree"
                 )
 
     def _scene_aef(
@@ -433,9 +601,9 @@ class T8AefChips(Gf2Chips):
                     f"{len(windows)} chip windows"
                 )
             index = {(int(col), int(row_)): i for i, (col, row_) in enumerate(origins)}
-            aef_path = directory / "aef10.tif"
-            if not aef_path.is_file():
-                raise FileNotFoundError(f"{row['sample_id']}: missing {aef_path}")
+            grid_path = directory / self.grid_name
+            if self.source == "aef" and not grid_path.is_file():
+                raise FileNotFoundError(f"{row['sample_id']}: missing {grid_path}")
             if self.aef_year is not None:
                 summary_path = directory / "summary.json"
                 try:
@@ -450,14 +618,41 @@ class T8AefChips(Gf2Chips):
                         f"{row['sample_id']}: extraction is {recorded!r}, protocol declares "
                         f"{self.aef_year}"
                     )
+                if self.source != "aef":
+                    if (summary.get("embedding_source") or "") != self.source:
+                        raise ValueError(
+                            f"{row['sample_id']}: extraction source "
+                            f"{summary.get('embedding_source')!r}, protocol declares "
+                            f"{self.source!r}"
+                        )
+                    recorded_dim = summary.get("embedding_dim")
+                    if recorded_dim is not None and int(recorded_dim) != self.source_dim:
+                        raise ValueError(
+                            f"{row['sample_id']}: extraction dim {recorded_dim!r}, expected "
+                            f"{self.source_dim}"
+                        )
             cache = open_chip_cache(
-                directory, chips_path, aef_path, len(windows), aef_size=self.aef_size
+                directory,
+                chips_path,
+                grid_path if self.source == "aef" else None,
+                len(windows),
+                aef_size=self.aef_size,
+                source=self.source,
+                source_dim=self.source_dim,
             )
-            self._aef_cache[scene] = (index, windows, corners, aef_path, cache)
+            if cache is None and self.source != "aef":
+                cache_name, _ = embedding_cache_names(self.source, self.aef_size)
+                raise FileNotFoundError(
+                    f"{row['sample_id']}: missing verified {cache_name}; build the "
+                    f"{self.source} cache (scripts/t8_olmoearth_extract.py)"
+                )
+            self._aef_cache[scene] = (index, windows, corners, grid_path, cache)
         return self._aef_cache[scene]
 
     def _aef_handle(self, scene: int):
-        """Fallback raster handle (only used when the chip cache is absent)."""
+        """Fallback raster handle (AEF only; OlmoEarth uses the compact cache)."""
+        if self.source != "aef":
+            raise RuntimeError("OlmoEarth has no per-scene grid TIFF; build its chip cache")
         if scene not in self._aef_handles:
             import rasterio
 
@@ -470,12 +665,14 @@ class T8AefChips(Gf2Chips):
     ) -> np.ndarray:
         col_off, row_off, width, height = aef_window_bounds(windows[index])
         if width <= 0 or height <= 0:
-            return np.full((AEF_DIM, self.aef_size, self.aef_size), AEF_FILL, dtype=np.int8)
+            return np.full((self.source_dim, self.aef_size, self.aef_size), AEF_FILL, dtype=np.int8)
         from rasterio.windows import Window
 
         source = self._aef_handle(scene)
-        if source.count != AEF_DIM:
-            raise ValueError(f"{source.name}: expected {AEF_DIM} AEF bands, got {source.count}")
+        if source.count != self.source_dim:
+            raise ValueError(
+                f"{source.name}: expected {self.source_dim} embedding bands, got {source.count}"
+            )
         codes = source.read(window=Window(col_off, row_off, width, height))
         return sample_oriented(
             codes.astype(np.int8, copy=False),
@@ -496,15 +693,17 @@ class T8AefChips(Gf2Chips):
         cache: np.ndarray | None,
     ) -> np.ndarray:
         if cache is not None:
-            return np.asarray(cache[index], dtype=np.int8)
-        return self._read_window(scene, index, windows, corners)
+            codes = np.asarray(cache[index], dtype=np.int8)
+        else:
+            codes = self._read_window(scene, index, windows, corners)
+        return codes[: self.embedding_dims]
 
     def _donor(
         self, chip: Chip, index: int
     ) -> tuple[int, int, np.ndarray, np.ndarray, np.ndarray | None]:
         count = len(self.rows)
         if count < 2:
-            raise ValueError("the shuffled-AEF control needs at least two scenes")
+            raise ValueError("the shuffled-embedding control needs at least two scenes")
         donor = (chip.scene + max(count // 2, 1)) % count
         donor_index, donor_windows, donor_corners, _, donor_cache = self._scene_aef(donor)
         position = donor_index.get((chip.col, chip.row))
@@ -517,9 +716,11 @@ class T8AefChips(Gf2Chips):
     def __getitem__(self, index: int) -> dict:
         item = super().__getitem__(index)
         if self.mode == "zero":
-            # The zero arm never reads AEF pixels, so it also does not need the
-            # corner coordinates (old extraction trees stay re-evaluable).
-            item["aef"] = np.zeros((AEF_DIM, self.aef_size, self.aef_size), dtype=np.int8)
+            # The zero arm never reads embedding pixels, so it also does not need
+            # the corner coordinates (old extraction trees stay re-evaluable).
+            item["aef"] = np.zeros(
+                (self.embedding_dims, self.aef_size, self.aef_size), dtype=np.int8
+            )
             return item
         chip = self.chips[index]
         index_map, windows, corners, _, cache = self._scene_aef(chip.scene)
@@ -529,7 +730,9 @@ class T8AefChips(Gf2Chips):
         else:
             position = index_map.get((chip.col, chip.row))
             if position is None:
-                raise KeyError(f"{self.rows[chip.scene]['sample_id']}: no AEF window for {chip}")
+                raise KeyError(
+                    f"{self.rows[chip.scene]['sample_id']}: no embedding window for {chip}"
+                )
             item["aef"] = self._window(chip.scene, position, windows, corners, cache)
         return item
 
@@ -634,6 +837,8 @@ def chips_for(
     stride: int | None = None,
     filter_root: Path | None = None,
     label_lut: np.ndarray | None = None,
+    embedding_source: str = "aef",
+    embedding_dims: int = AEF_DIM,
 ) -> Gf2Chips:
     """Chip dataset for one split. ``limit`` caps the scene count for smoke runs.
 
@@ -662,6 +867,8 @@ def chips_for(
             chip=chip,
             stride=stride,
             label_lut=label_lut,
+            source=embedding_source,
+            dims=embedding_dims,
         )
     if filter_root is not None:
         dataset.set_valid_origins(label_chip_filter(filter_root, rows, chip, sizes=dataset.sizes))
@@ -706,12 +913,13 @@ def forward(
     model: ArmModel,
     image: torch.Tensor,
     aef: torch.Tensor | None = None,
+    aef_valid: torch.Tensor | None = None,
 ) -> torch.Tensor:
     feats = encoder(image)
     if model.arm == "R":
         if aef is None:
-            raise RuntimeError("arm R needs a decoded AEF tensor")
-        return model(feats, image, aef)["logits"]
+            raise RuntimeError("arm R needs a decoded embedding tensor")
+        return model(feats, image, aef, aef_valid=aef_valid)["logits"]
     return model.head(feats, output_size=tuple(image.shape[-2:]))
 
 
@@ -745,10 +953,11 @@ def _train_epoch(
             continue
         image = normalise(batch["image"].cuda().float(), mean, std)
         aef = None
+        aef_valid = None
         if use_aef:
-            aef, _ = decode_aef(batch["aef"].cuda())
+            aef, aef_valid = decode_aef(batch["aef"].cuda())
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            logits = forward(encoder, model, image, aef)
+            logits = forward(encoder, model, image, aef, aef_valid=aef_valid)
         loss = F.cross_entropy(logits.float(), target, ignore_index=IGNORE_INDEX)
         if not torch.isfinite(loss):
             raise RuntimeError("non-finite training loss; the run is stopped")
@@ -806,10 +1015,11 @@ def _evaluate(
     for batch in loader:
         image = normalise(batch["image"].cuda().float(), mean, std)
         aef = None
+        aef_valid = None
         if use_aef:
-            aef, _ = decode_aef(batch["aef"].cuda())
+            aef, aef_valid = decode_aef(batch["aef"].cuda())
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            logits = forward(encoder, model, image, aef)
+            logits = forward(encoder, model, image, aef, aef_valid=aef_valid)
         if not torch.isfinite(logits).all():
             raise RuntimeError("non-finite validation logits; no checkpoint is selected")
         pred = logits.argmax(dim=1).cpu()
@@ -857,6 +1067,9 @@ def train_t8(
     aef_size: int = AEF_SIZE,
     aef_levels: tuple[int, ...] = (2, 3),
     inject: str = "mlp",
+    embedding_source: str = "aef",
+    embedding_dims: int = AEF_DIM,
+    embedding_pool: str = "spatial",
     chip_size: int = 224,
     chip_filter_root: Path | None = None,
     num_classes: int = NUM_CLASSES,
@@ -895,6 +1108,7 @@ def train_t8(
             aef_year or 2017,
             splits=("train", "validation"),
             aef_size=aef_size,
+            source=embedding_source,
         )
     train_ds = chips_for(
         manifest,
@@ -908,6 +1122,8 @@ def train_t8(
         chip=chip_size,
         filter_root=chip_filter_root,
         label_lut=label_lut,
+        embedding_source=embedding_source,
+        embedding_dims=embedding_dims,
     )
     val_ds = chips_for(
         manifest,
@@ -920,6 +1136,8 @@ def train_t8(
         aef_size=aef_size,
         chip=chip_size,
         label_lut=label_lut,
+        embedding_source=embedding_source,
+        embedding_dims=embedding_dims,
     )
     val_ds.set_chips(val_ds.draw(VALIDATION_CHIPS_PER_SCENE, VALIDATION_DRAW_SEED))
     # Statistics from one fixed draw of training chips, in release band order.
@@ -928,7 +1146,15 @@ def train_t8(
     mean = torch.tensor(mean_np, device=device).view(1, 4, 1, 1)
     std = torch.tensor(std_np, device=device).view(1, 4, 1, 1)
 
-    encoder, model = build_model(checkpoint, arm, inject, num_classes, deep_levels=aef_levels)
+    encoder, model = build_model(
+        checkpoint,
+        arm,
+        inject,
+        num_classes,
+        deep_levels=aef_levels,
+        embedding_dims=embedding_dims,
+        embedding_pool=embedding_pool,
+    )
     encoder, model = encoder.to(device), model.to(device)
     # A frozen backbone gets no gradients and no optimizer state; only the head
     # (and, for R, the zero-initialised AEF injectors) is trained.
@@ -1032,6 +1258,7 @@ def train_t8(
             aef_year or 2017,
             splits=("train", "validation"),
             aef_size=aef_size,
+            source=embedding_source,
         )
         if after != aef_fingerprint:
             raise RuntimeError("the R1 extraction changed during training; results are invalid")
@@ -1077,16 +1304,17 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
     arm = spec["arm"]
     aef_mode = spec.get("aef", "real")
     inject = spec.get("inject", "mlp")
+    embed_source = embedding_source(protocol)
+    embed_dims = embedding_dims(protocol)
+    embed_pool = embedding_pool(protocol)
     aef_root = None
     aef_year = None
     aef_size = protocol.aef_size or AEF_SIZE
     aef_levels = tuple(protocol.aef_levels or (2, 3))
     if arm == "R":
-        aef_root = Path(
-            os.environ.get("RS_EVAL_T8_AEF_ROOT", "/home/yzhong/rs-eval-cache/t8-aef2017/extract")
-        ).resolve()
+        aef_root = embedding_root(embed_source)
         if not aef_root.is_dir():
-            raise FileNotFoundError(f"T8 AEF extraction root not found: {aef_root}")
+            raise FileNotFoundError(f"T8 {embed_source} extraction root not found: {aef_root}")
         aef_year = protocol.aef_year or 2017
     # The chip size comes from the protocol (single source); the ARM spec never
     # carries it, so the two cannot drift.
@@ -1127,6 +1355,9 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         aef_size=aef_size,
         aef_levels=aef_levels,
         inject=inject,
+        embedding_source=embed_source,
+        embedding_dims=embed_dims,
+        embedding_pool=embed_pool,
         chip_size=chip_size,
         chip_filter_root=chip_filter_root,
         num_classes=num_classes,
@@ -1159,7 +1390,11 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
             "label_scheme": scheme,
             "train_label_filter": "yes" if protocol.train_label_filter else "no",
             "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
-            "aef_root": str(aef_root) if aef_root is not None else "",
+            "aef_root": str(aef_root) if aef_root is not None and embed_source == "aef" else "",
+            "embedding_root": str(aef_root) if aef_root is not None else "",
+            "embedding_source": embed_source if arm == "R" else "",
+            "embedding_dims": str(embed_dims) if arm == "R" else "",
+            "embedding_pool": embed_pool if arm == "R" else "",
             "aef_size": str(aef_size) if arm == "R" else "",
             "aef_levels": ",".join(str(level) for level in aef_levels) if arm == "R" else "",
             "aef_fingerprint": summary["aef_extraction_fingerprint"],
@@ -1253,6 +1488,9 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     arm = spec["arm"]
     aef_mode = spec.get("aef", "real")
     inject = spec.get("inject", "mlp")
+    embed_source = embedding_source(protocol)
+    embed_dims = embedding_dims(protocol)
+    embed_pool = embedding_pool(protocol)
     tags = record.get("tags") or {}
     if arm == "R" and tags.get("arm") != "R":
         raise RuntimeError(f"{train_run} was not trained as the R arm")
@@ -1300,9 +1538,35 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             f"{train_run} trained with AEF levels {recorded_aef_levels}, "
             f"protocol declares {aef_levels}"
         )
+    recorded_source = tags.get("embedding_source") or "aef"
+    recorded_dims = int(tags.get("embedding_dims") or AEF_DIM)
+    recorded_pool = tags.get("embedding_pool") or "spatial"
+    if arm == "R" and recorded_source != embed_source:
+        raise RuntimeError(
+            f"{train_run} trained with embedding source {recorded_source!r}, "
+            f"protocol declares {embed_source!r}"
+        )
+    if arm == "R" and recorded_dims != embed_dims:
+        raise RuntimeError(
+            f"{train_run} trained with embedding dims {recorded_dims}, "
+            f"protocol declares {embed_dims}"
+        )
+    if arm == "R" and recorded_pool != embed_pool:
+        raise RuntimeError(
+            f"{train_run} trained with embedding pool {recorded_pool!r}, "
+            f"protocol declares {embed_pool!r}"
+        )
     encoder = mit_huge(in_chans=4)
     encoder.load_state_dict(state["encoder"], strict=True)
-    model = ArmModel(arm, CHANNELS, num_classes, inject_mode=inject, deep_levels=aef_levels)
+    model = ArmModel(
+        arm,
+        CHANNELS,
+        num_classes,
+        inject_mode=inject,
+        deep_levels=aef_levels,
+        embedding_dims=embed_dims,
+        embedding_pool=embed_pool,
+    )
     model.head.load_state_dict(state["head"], strict=True)
     if arm == "R":
         if state.get("injectors") is None:
@@ -1318,22 +1582,21 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     aef_fingerprint = ""
     aef_test_fingerprint = ""
     if arm == "R":
-        aef_root = Path(
-            os.environ.get("RS_EVAL_T8_AEF_ROOT", "/home/yzhong/rs-eval-cache/t8-aef2017/extract")
-        ).resolve()
+        aef_root = embedding_root(embed_source)
         if not aef_root.is_dir():
-            raise FileNotFoundError(f"T8 AEF extraction root not found: {aef_root}")
+            raise FileNotFoundError(f"T8 {embed_source} extraction root not found: {aef_root}")
         aef_year = protocol.aef_year or 2017
         if requires_aef_fingerprint(arm, aef_mode):
             expected = tags.get("aef_fingerprint") or ""
             if not expected:
-                raise RuntimeError(f"{train_run} has no recorded AEF extraction fingerprint")
+                raise RuntimeError(f"{train_run} has no recorded embedding fingerprint")
             current = aef_extraction_fingerprint(
                 Path(request.manifest_path),
                 aef_root,
                 aef_year,
                 splits=("train", "validation"),
                 aef_size=aef_size,
+                source=embed_source,
             )
             if current != expected:
                 raise RuntimeError(
@@ -1349,6 +1612,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
                 aef_year,
                 splits=("test",),
                 aef_size=aef_size,
+                source=embed_source,
             )
     test_stride = protocol.test_stride or chip_size
     test_ds = chips_for(
@@ -1363,6 +1627,8 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         chip=chip_size,
         stride=test_stride if test_stride < chip_size else None,
         label_lut=label_lut,
+        embedding_source=embed_source,
+        embedding_dims=embed_dims,
     )
     # The whole test split, every scene covered by its full chip grid, each chip scored once.
     test_ds.set_chips(test_ds.full_grid())
@@ -1391,6 +1657,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             aef_year,
             splits=("train", "validation"),
             aef_size=aef_size,
+            source=embed_source,
         )
         after_test = aef_extraction_fingerprint(
             Path(request.manifest_path),
@@ -1398,6 +1665,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             aef_year,
             splits=("test",),
             aef_size=aef_size,
+            source=embed_source,
         )
         if after != aef_fingerprint or after_test != aef_test_fingerprint:
             raise RuntimeError("the R1 extraction changed during evaluation; results are invalid")
@@ -1426,7 +1694,11 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             "label_scheme": scheme,
             "test_stride": str(test_stride),
             "aef_year": str(protocol.aef_year or 2017) if arm == "R" else "",
-            "aef_root": str(aef_root) if aef_root is not None else "",
+            "aef_root": str(aef_root) if aef_root is not None and embed_source == "aef" else "",
+            "embedding_root": str(aef_root) if aef_root is not None else "",
+            "embedding_source": embed_source if arm == "R" else "",
+            "embedding_dims": str(embed_dims) if arm == "R" else "",
+            "embedding_pool": embed_pool if arm == "R" else "",
             "aef_size": str(aef_size) if arm == "R" else "",
             "aef_levels": ",".join(str(level) for level in aef_levels) if arm == "R" else "",
             "aef_fingerprint": aef_fingerprint,
