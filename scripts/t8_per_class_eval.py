@@ -170,6 +170,25 @@ def main() -> int:
     scheme = protocol.get("label_scheme") or "fbp24"
     num_classes = 25 if scheme == "fbp24" else 6
     min_class = 1 if scheme == "gid5" else 0
+    embedding_source = protocol.get("embedding_source") or tags.get("embedding_source") or "aef"
+    if embedding_source not in ("aef", "olmoearth"):
+        raise RuntimeError(f"unknown embedding source {embedding_source!r}")
+    embedding_dims = protocol.get("embedding_dims")
+    if embedding_dims is None:
+        embedding_dims = int(
+            tags.get("embedding_dims") or (64 if embedding_source == "aef" else 128)
+        )
+    embedding_pool = protocol.get("embedding_pool") or tags.get("embedding_pool") or "spatial"
+    aef_size = int(protocol.get("aef_size") or tags.get("aef_size") or 16)
+    raw_levels = protocol.get("aef_levels")
+    if raw_levels is None:
+        stored_levels = tags.get("aef_levels")
+        raw_levels = (
+            [int(part) for part in str(stored_levels).split(",") if part.strip()]
+            if stored_levels
+            else None
+        )
+    aef_levels = tuple(int(level) for level in raw_levels) if raw_levels else (2, 3)
 
     chip_size = int(protocol.get("chip_size") or tags.get("chip_size") or 224)
     test_stride = int(protocol.get("test_stride") or chip_size)
@@ -178,10 +197,25 @@ def main() -> int:
     aef_root = None
     aef_year = None
     if arm == "R":
-        aef_root = Path(
-            tags.get("aef_root") or "/home/yzhong/rs-eval-cache/t8-aef2017-v2/extract"
-        ).resolve()
+        if embedding_source == "aef":
+            default_root = "/home/yzhong/rs-eval-cache/t8-aef2017-v2/extract"
+            root_value = (
+                tags.get("aef_root")
+                or tags.get("embedding_root")
+                or os.environ.get("RS_EVAL_T8_AEF_ROOT")
+                or default_root
+            )
+        else:
+            default_root = "/home/yzhong/rs-eval-cache/t8-olmoearth2017-v1/extract"
+            root_value = (
+                tags.get("embedding_root")
+                or os.environ.get("RS_EVAL_T8_OLMOEARTH_ROOT")
+                or default_root
+            )
+        aef_root = Path(root_value).resolve()
         aef_year = protocol.get("aef_year") or 2017
+    elif arm == "Residual":
+        raise RuntimeError("per-class diagnostics do not yet support T8 residual runs")
 
     manifest_path = args.manifest.expanduser()
     if not manifest_path.is_file():
@@ -201,7 +235,12 @@ def main() -> int:
         if not expected_train:
             raise RuntimeError(f"{args.run_id} has no recorded AEF training fingerprint")
         current_train = aef_extraction_fingerprint(
-            manifest_path, aef_root, aef_year or 2017, splits=("train", "validation")
+            manifest_path,
+            aef_root,
+            aef_year or 2017,
+            splits=("train", "validation"),
+            aef_size=aef_size,
+            source=embedding_source,
         )
         if current_train != expected_train:
             raise RuntimeError(
@@ -239,7 +278,12 @@ def main() -> int:
             if not aef_test_recorded:
                 raise RuntimeError(f"evaluate record {aef_eval_run} has no AEF test fingerprint")
             aef_test_fingerprint = aef_extraction_fingerprint(
-                manifest_path, aef_root, aef_year or 2017, splits=("test",)
+                manifest_path,
+                aef_root,
+                aef_year or 2017,
+                splits=("test",),
+                aef_size=aef_size,
+                source=embedding_source,
             )
             if aef_test_fingerprint != aef_test_recorded:
                 raise RuntimeError(
@@ -262,7 +306,15 @@ def main() -> int:
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     encoder = mit_huge(in_chans=4)
     encoder.load_state_dict(state["encoder"], strict=True)
-    model = ArmModel(arm, CHANNELS, num_classes, inject_mode=inject)
+    model = ArmModel(
+        arm,
+        CHANNELS,
+        num_classes,
+        inject_mode=inject,
+        deep_levels=aef_levels,
+        embedding_dims=embedding_dims,
+        embedding_pool=embedding_pool,
+    )
     model.head.load_state_dict(state["head"], strict=True)
     if arm == "R":
         model.injectors.load_state_dict(state["injectors"], strict=True)
@@ -278,9 +330,12 @@ def main() -> int:
         aef_root=aef_root,
         aef_mode=aef_mode,
         aef_year=aef_year,
+        aef_size=aef_size,
         chip=chip_size,
         stride=stride,
         label_lut=GID5_LABEL_LUT if scheme == "gid5" else None,
+        embedding_source=embedding_source,
+        embedding_dims=embedding_dims,
     )
     dataset.set_chips(dataset.full_grid())
     loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers)
@@ -324,6 +379,11 @@ def main() -> int:
         "split": args.split,
         "chip_size": chip_size,
         "stride": stride,
+        "aef_size": aef_size,
+        "aef_levels": list(aef_levels) if arm == "R" else None,
+        "embedding_source": embedding_source if arm == "R" else None,
+        "embedding_dims": embedding_dims if arm == "R" else None,
+        "embedding_pool": embedding_pool if arm == "R" else None,
         "chips_scored": chips_scored,
         "checkpoint_sha256": digest,
         "manifest_sha256": manifest_digest,

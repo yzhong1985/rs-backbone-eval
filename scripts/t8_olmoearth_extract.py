@@ -149,9 +149,17 @@ def _cache_is_current(
     cache_path = scene_dir / "olmoearth_chips.npy"
     sidecar_path = scene_dir / "olmoearth_chips.json"
     summary_path = scene_dir / "summary.json"
-    if not (cache_path.is_file() and sidecar_path.is_file() and summary_path.is_file()):
+    chips_path = scene_dir / "chips.npz"
+    if not (
+        cache_path.is_file()
+        and sidecar_path.is_file()
+        and summary_path.is_file()
+        and chips_path.is_file()
+    ):
         return False
     try:
+        if _sha256(chips_path) != source_chips_sha:
+            return False
         sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -176,18 +184,29 @@ def _cache_is_current(
     if (
         int(summary.get("aef_year", -1)) != year
         or summary.get("extract_version") != EXTRACT_VERSION
+        or summary.get("source_chips_sha256") != source_chips_sha
+        or summary.get("zarr_uri") != source["zarr_uri"]
     ):
         return False
+    # Size and mtime alone can be preserved across a corrupting rewrite; pin
+    # the actual cache bytes (review 2026-12-16 P2).
     if sidecar.get("cache_bytes") != cache_path.stat().st_size:
         return False
     if sidecar.get("cache_mtime_ns") != cache_path.stat().st_mtime_ns:
+        return False
+    if not sidecar.get("cache_sha256") or _sha256(cache_path) != sidecar.get("cache_sha256"):
         return False
     try:
         arr = np.load(cache_path, mmap_mode="r")
     except (OSError, ValueError):
         return False
     shape = sidecar.get("shape")
-    return bool(shape and arr.shape == tuple(shape) and arr.shape[1:] == (DIMS, size, size))
+    return bool(
+        shape
+        and arr.dtype == np.int8
+        and arr.shape == tuple(shape)
+        and arr.shape[1:] == (DIMS, size, size)
+    )
 
 
 def extract_scene(

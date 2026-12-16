@@ -138,7 +138,36 @@ def _groups(channels: int, preferred: int = 8) -> int:
     return 1
 
 
-def _load_base(base_run: str, runs_root: Path, model_id: str) -> tuple[dict, str, dict]:
+BASE_PROTOCOL_ID = "lim_t8_finetune_cos"
+
+
+def _audit_base_record(record: dict) -> None:
+    from rs_backbone_eval import audit as audit_module
+
+    repo = Path(audit_module.__file__).resolve().parents[2]
+    fixes = audit_module.required_fixes(
+        record["task_id"],
+        record["model_id"],
+        (record.get("training") or {}).get("regime", ""),
+        record.get("protocol_id"),
+    )
+    verdict = audit_module.Ancestry(repo).verdict(record.get("git_commit"), fixes)
+    if verdict != audit_module.OK:
+        raise RuntimeError(f"base run fails audit ancestry: {verdict}")
+
+
+def _load_base(
+    base_run: str,
+    runs_root: Path,
+    model_id: str,
+    *,
+    seed: int,
+    manifest_path: Path,
+    config_root: Path,
+) -> tuple[dict, str, dict]:
+    from rs_backbone_eval.data.manifest import manifest_sha256
+    from rs_backbone_eval.registry import ProtocolSpec, load_yaml_spec
+
     record_path = runs_root / base_run / "run.json"
     if not record_path.is_file():
         raise FileNotFoundError(f"base FT-B0 run missing: {record_path}")
@@ -147,12 +176,61 @@ def _load_base(base_run: str, runs_root: Path, model_id: str) -> tuple[dict, str
         raise RuntimeError(f"base run {base_run} is {record.get('status')}, not completed")
     if record.get("task_id") != "T8" or record.get("model_id") != model_id:
         raise RuntimeError(f"base run {base_run} is not a T8/{model_id} run")
+    tags = record.get("tags") or {}
+    if tags.get("superseded"):
+        raise RuntimeError(f"base run {base_run} is superseded")
+    if tags.get("smoke", "no") != "no":
+        raise RuntimeError(f"base run {base_run} is a smoke run")
+    if record.get("protocol_id") != BASE_PROTOCOL_ID:
+        raise RuntimeError(
+            f"base run {base_run} protocol {record.get('protocol_id')!r} is not {BASE_PROTOCOL_ID}"
+        )
+    if tags.get("arm", "B0") != "B0":
+        raise RuntimeError(f"base run {base_run} is not an image-only B0 run")
+    if tags.get("aef_mode", "none") != "none" or tags.get("inject_mode", "none") != "none":
+        raise RuntimeError(f"base run {base_run} has embedding injection")
+    if tags.get("embedding_source", "") not in ("", None):
+        raise RuntimeError(f"base run {base_run} used an external embedding source")
+    if int(tags.get("chip_size") or 224) != 224:
+        raise RuntimeError(f"base run {base_run} is not a 224-chip run")
+    if (tags.get("label_scheme") or "fbp24") != "fbp24":
+        raise RuntimeError(f"base run {base_run} is not a 24-class FBP run")
+    if (tags.get("train_label_filter") or "no") != "no":
+        raise RuntimeError(f"base run {base_run} used the 512 label filter")
+    if int(record.get("seed", -1)) != int(seed):
+        raise RuntimeError(
+            f"base run {base_run} seed {record.get('seed')!r} != requested seed {seed}"
+        )
+    recorded_manifest = (record.get("dataset") or {}).get("manifest_sha256")
+    if recorded_manifest != manifest_sha256(manifest_path):
+        raise RuntimeError(
+            f"base run {base_run} used a different manifest "
+            f"({str(recorded_manifest)[:12]} != {manifest_sha256(manifest_path)[:12]})"
+        )
+    base_protocol_path = Path(config_root) / "protocols" / f"{BASE_PROTOCOL_ID}.yaml"
+    if not base_protocol_path.is_file():
+        raise FileNotFoundError(f"base protocol config missing: {base_protocol_path}")
+    base_protocol = load_yaml_spec(base_protocol_path, ProtocolSpec)
+    if base_protocol.epochs is None:
+        raise RuntimeError(f"{BASE_PROTOCOL_ID} declares no epochs")
+    completed_epochs = (record.get("training") or {}).get("epochs_completed")
+    if completed_epochs is None or int(completed_epochs) != int(base_protocol.epochs):
+        raise RuntimeError(
+            f"base run {base_run} completed {completed_epochs!r} epochs, "
+            f"expected {base_protocol.epochs}"
+        )
+    if (record.get("training") or {}).get("regime") != base_protocol.regime:
+        raise RuntimeError(
+            f"base run {base_run} regime {(record.get('training') or {}).get('regime')!r} "
+            f"!= {base_protocol.regime!r}"
+        )
+    _audit_base_record(record)
     checkpoint = runs_root / base_run / "t8" / "best.pt"
     if not checkpoint.is_file():
         raise FileNotFoundError(f"base checkpoint missing: {checkpoint}")
     digest = _sha256_file(checkpoint)
     recorded = record.get("model_checkpoint_sha256")
-    if recorded and recorded != digest:
+    if not recorded or recorded != digest:
         raise RuntimeError(f"base checkpoint hash mismatch for {base_run}: {digest} != {recorded}")
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     return state, digest, record
@@ -216,7 +294,8 @@ def _evaluate_residual(
             aef_valid = None
             if use_embedding:
                 aef, aef_valid = decode_aef(batch["aef"].cuda())
-            logits = _forward_residual(encoder, base_head, residual_head, image, aef, aef_valid)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                logits = _forward_residual(encoder, base_head, residual_head, image, aef, aef_valid)
             if not torch.isfinite(logits).all():
                 raise RuntimeError("non-finite residual logits; no checkpoint is selected")
             pred = logits.argmax(dim=1).cpu()
@@ -259,7 +338,14 @@ def train_t8_residual_run(request, writer, emit, *, protocol, task_spec, model_i
     if not base_run:
         raise ValueError("set RS_EVAL_T8_BASE_RUN to the completed FT-B0 training run")
     runs_root = Path(request.runs_root)
-    state, base_sha, base_record = _load_base(base_run, runs_root, model_id)
+    state, base_sha, base_record = _load_base(
+        base_run,
+        runs_root,
+        model_id,
+        seed=request.seed,
+        manifest_path=Path(request.manifest_path),
+        config_root=Path(request.task_config_path).parents[1],
+    )
     epochs = _int_env("LIM_WORKER_EPOCHS", protocol.epochs or 0)
     micro = _int_env("LIM_WORKER_MICRO_BATCH", 2)
     workers = _int_env("LIM_WORKER_NUM_WORKERS", 6)
@@ -377,7 +463,8 @@ def train_t8_residual_run(request, writer, emit, *, protocol, task_spec, model_i
             aef_valid = None
             if use_embedding:
                 aef, aef_valid = decode_aef(batch["aef"].cuda())
-            logits = _forward_residual(encoder, base_head, residual_head, image, aef, aef_valid)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                logits = _forward_residual(encoder, base_head, residual_head, image, aef, aef_valid)
             loss = F.cross_entropy(logits.float(), target, ignore_index=IGNORE_INDEX)
             if not torch.isfinite(loss):
                 raise RuntimeError("non-finite residual training loss")
@@ -537,6 +624,10 @@ def evaluate_t8_residual_run(request, writer, emit, *, protocol, task_spec, mode
     state = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
     del blob
     tags = record.get("tags") or {}
+    if state.get("base_run") != tags.get("residual_base_run"):
+        raise RuntimeError(f"{train_run} base run state/tag mismatch")
+    if state.get("base_checkpoint_sha256") != tags.get("residual_base_checkpoint_sha256"):
+        raise RuntimeError(f"{train_run} base checkpoint hash state/tag mismatch")
     mode, use_embedding, dims, pool = _residual_mode(protocol)
     source = embedding_source(protocol)
     if tags.get("embedding_source", "") != (source if use_embedding else ""):

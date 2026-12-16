@@ -753,3 +753,86 @@ def test_residual_fusion_head_starts_as_exact_zero_correction():
         assert out.shape == (1, 25, 56, 56)
         assert torch.allclose(out, torch.zeros_like(out), atol=1e-6)
         assert any(p.requires_grad for p in head.parameters())
+
+
+def test_residual_base_loader_rejects_wrong_protocol_seed_manifest_and_status(tmp_path):
+    """Review 2026-12-16 P1: only the same-seed, same-manifest, audited FT-B0 is a valid base."""
+    import hashlib
+    import json
+    from pathlib import Path
+
+    from lim_worker import t8_residual
+
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text("", encoding="utf-8")
+    manifest_sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    run_id = "base-run"
+    run_dir = tmp_path / run_id
+    (run_dir / "t8").mkdir(parents=True)
+    checkpoint = run_dir / "t8" / "best.pt"
+    torch.save({"encoder": {}, "head": {}, "mean": [0] * 4, "std": [1] * 4}, checkpoint)
+    checkpoint_sha = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+    record = {
+        "status": "completed",
+        "task_id": "T8",
+        "model_id": "lim_mit_huge",
+        "protocol_id": "lim_t8_finetune_cos",
+        "seed": 17,
+        "git_commit": "0" * 40,
+        "model_checkpoint_sha256": checkpoint_sha,
+        "dataset": {"manifest_sha256": manifest_sha},
+        "training": {"regime": "full_finetune", "epochs_completed": 50},
+        "tags": {
+            "arm": "B0",
+            "aef_mode": "none",
+            "inject_mode": "none",
+            "smoke": "no",
+            "chip_size": "224",
+            "label_scheme": "fbp24",
+            "train_label_filter": "no",
+        },
+    }
+
+    def write(payload: dict) -> None:
+        (run_dir / "run.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    def load() -> None:
+        t8_residual._load_base(
+            run_id,
+            tmp_path,
+            "lim_mit_huge",
+            seed=17,
+            manifest_path=manifest,
+            config_root=Path("configs"),
+        )
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(t8_residual, "_audit_base_record", lambda _record: None)
+    try:
+        write(record)
+        load()  # valid base passes
+        for key, value in (
+            ("seed", 42),
+            ("protocol_id", "lim_t8_finetune_adaln"),
+            ("dataset", {"manifest_sha256": "f" * 64}),
+            ("training", {"regime": "full_finetune", "epochs_completed": 49}),
+        ):
+            bad = json.loads(json.dumps(record))
+            bad[key] = value
+            write(bad)
+            with pytest.raises(RuntimeError):
+                load()
+        for tag, value in (
+            ("smoke", "yes"),
+            ("superseded", "review"),
+            ("arm", "R"),
+            ("aef_mode", "real"),
+            ("embedding_source", "aef"),
+        ):
+            bad = json.loads(json.dumps(record))
+            bad["tags"][tag] = value
+            write(bad)
+            with pytest.raises(RuntimeError):
+                load()
+    finally:
+        monkeypatch.undo()
