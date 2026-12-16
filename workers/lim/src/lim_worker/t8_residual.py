@@ -604,8 +604,15 @@ def evaluate_t8_residual_run(request, writer, emit, *, protocol, task_spec, mode
         raise RuntimeError(
             f"{train_run} trained {record.get('protocol_id')}, not {protocol.protocol_id}"
         )
-    if (record.get("tags") or {}).get("smoke") != "no":
+    tags = record.get("tags") or {}
+    if tags.get("smoke") != "no":
         raise RuntimeError(f"{train_run} is not a formal training run")
+    if tags.get("superseded"):
+        raise RuntimeError(f"{train_run} is superseded")
+    base_run = tags.get("residual_base_run")
+    if not base_run or not (runs_root / str(base_run) / "run.json").is_file():
+        raise RuntimeError(f"{train_run} references missing base run {base_run!r}")
+    _audit_base_record(record)
     if record.get("seed") != request.seed:
         raise RuntimeError(f"{train_run} was trained with seed {record.get('seed')}")
     if (record.get("training") or {}).get("epochs_completed") != protocol.epochs:
@@ -623,7 +630,6 @@ def evaluate_t8_residual_run(request, writer, emit, *, protocol, task_spec, mode
         raise RuntimeError(f"best.pt of {train_run} does not match its recorded hash")
     state = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
     del blob
-    tags = record.get("tags") or {}
     if state.get("base_run") != tags.get("residual_base_run"):
         raise RuntimeError(f"{train_run} base run state/tag mismatch")
     if state.get("base_checkpoint_sha256") != tags.get("residual_base_checkpoint_sha256"):

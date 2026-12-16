@@ -854,3 +854,73 @@ def test_t8_embedding_probe_accepts_64_and_128_channel_codes():
         codes = torch.zeros(2, dims, 16, 16, dtype=torch.int8)
         logits = model(codes, (224, 224))
         assert logits.shape == (2, 25, 224, 224)
+
+
+def test_residual_evaluate_rejects_superseded_stale_and_missing_base(tmp_path, monkeypatch):
+    """Review 2026-12-16 P1: locked evaluate must gate on the training record too."""
+    import json
+    from types import SimpleNamespace
+
+    from lim_worker import t8_residual
+
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text("", encoding="utf-8")
+    train_run = "residual-run"
+    train_dir = tmp_path / train_run
+    train_dir.mkdir()
+    record = {
+        "status": "completed",
+        "protocol_id": "lim_t8_residual_aef64",
+        "seed": 17,
+        "git_commit": "0" * 40,
+        "dataset": {"manifest_sha256": ""},
+        "training": {"regime": "frozen_probe", "epochs_completed": 20},
+        "tags": {
+            "smoke": "no",
+            "residual_base_run": "base-run",
+            "residual_base_checkpoint_sha256": "x",
+        },
+    }
+    from rs_backbone_eval.data.manifest import manifest_sha256
+
+    record["dataset"]["manifest_sha256"] = manifest_sha256(manifest)
+    base_dir = tmp_path / "base-run"
+    base_dir.mkdir()
+    (base_dir / "run.json").write_text("{}", encoding="utf-8")
+
+    def write(payload: dict) -> None:
+        (train_dir / "run.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    request = SimpleNamespace(runs_root=tmp_path, seed=17, manifest_path=manifest, run_id="eval")
+    protocol = SimpleNamespace(protocol_id="lim_t8_residual_aef64", epochs=20)
+    monkeypatch.setenv("LIM_WORKER_TRAIN_RUN", train_run)
+    monkeypatch.setattr(t8_residual, "_audit_base_record", lambda _record: None)
+
+    write(record)
+    # Without a checkpoint the valid-looking record reaches the checkpoint check;
+    # proving the new gates run before model construction is enough for these cases.
+    stale = json.loads(json.dumps(record))
+    stale["tags"]["superseded"] = "review"
+    write(stale)
+    with pytest.raises(RuntimeError, match="superseded"):
+        t8_residual.evaluate_t8_residual_run(
+            request, None, None, protocol=protocol, task_spec=None, model_id="lim_mit_huge"
+        )
+
+    missing_base = json.loads(json.dumps(record))
+    missing_base["tags"]["residual_base_run"] = "does-not-exist"
+    write(missing_base)
+    with pytest.raises(RuntimeError, match="missing base run"):
+        t8_residual.evaluate_t8_residual_run(
+            request, None, None, protocol=protocol, task_spec=None, model_id="lim_mit_huge"
+        )
+
+    def stale_audit(_record):
+        raise RuntimeError("audit-called")
+
+    monkeypatch.setattr(t8_residual, "_audit_base_record", stale_audit)
+    write(record)
+    with pytest.raises(RuntimeError, match="audit-called"):
+        t8_residual.evaluate_t8_residual_run(
+            request, None, None, protocol=protocol, task_spec=None, model_id="lim_mit_huge"
+        )

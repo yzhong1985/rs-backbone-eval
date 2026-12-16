@@ -104,6 +104,31 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def predict_logits(
+    encoder: torch.nn.Module,
+    model: torch.nn.Module,
+    image: torch.Tensor,
+    aef_codes: torch.Tensor | None,
+    *,
+    arm: str,
+    device: str,
+) -> torch.Tensor:
+    """Run the T8 forward path while preserving the embedding validity mask.
+
+    ``decode_aef`` zeroes NoData cells and returns the mask. Global-pooled
+    OlmoEarth arms need that mask for a masked mean; dropping it divides by the
+    full 16x16 window and changes the pooled channels (review 2026-12-16 P2).
+    """
+    aef = None
+    aef_valid = None
+    if arm == "R":
+        if aef_codes is None:
+            raise RuntimeError(f"{arm} arm requires embedding codes")
+        aef, aef_valid = decode_aef(aef_codes.to(device))
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        return forward(encoder, model, image, aef, aef_valid=aef_valid)
+
+
 def needs_locked_test_record(split: str) -> bool:
     """Only the locked test split needs an evaluate record + test fingerprint.
 
@@ -344,11 +369,8 @@ def main() -> int:
     with torch.no_grad():
         for batch in loader:
             image = normalise(batch["image"].to(device).float(), mean, std)
-            aef = None
-            if arm == "R":
-                aef, _ = decode_aef(batch["aef"].to(device))
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                logits = forward(encoder, model, image, aef)
+            aef_codes = batch["aef"].to(device) if arm == "R" else None
+            logits = predict_logits(encoder, model, image, aef_codes, arm=arm, device=device)
             pred = logits.argmax(dim=1).cpu().numpy()
             target = batch["label"].numpy()
             if "score_box" in batch:

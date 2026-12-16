@@ -25,3 +25,34 @@ def test_validation_does_not_require_the_locked_test_record() -> None:
     module = load_module()
     assert module.needs_locked_test_record("test") is True
     assert module.needs_locked_test_record("validation") is False
+
+
+def test_per_class_forward_receives_the_embedding_valid_mask(monkeypatch) -> None:
+    """Review 2026-12-16 P2: global OlmoEarth pooling needs decode_aef's mask."""
+    import contextlib
+
+    import torch
+
+    module = load_module()
+    image = torch.zeros(1, 4, 224, 224)
+    codes = torch.zeros(1, 128, 16, 16, dtype=torch.int8)
+    aef = torch.full((1, 128, 16, 16), 0.5)
+    valid = torch.zeros(1, 1, 16, 16)
+    valid[:, :, :8, :] = 1.0
+    captured = {}
+
+    def fake_decode(raw):
+        assert raw.shape == codes.shape
+        return aef, valid
+
+    def fake_forward(encoder, model, image, aef_in, aef_valid=None):
+        captured["aef"] = aef_in
+        captured["valid"] = aef_valid
+        return image
+
+    monkeypatch.setattr(module, "decode_aef", fake_decode)
+    monkeypatch.setattr(module, "forward", fake_forward)
+    monkeypatch.setattr(module.torch, "autocast", lambda *a, **k: contextlib.nullcontext())
+    module.predict_logits(None, None, image, codes, arm="R", device="cpu")
+    assert captured["aef"] is aef
+    assert captured["valid"] is valid
