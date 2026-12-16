@@ -186,6 +186,10 @@ def test_locked_evaluate_covers_the_t8_aef_arms():
         "lim_t8_finetune_r_512",
         "lim_t8_ab224_ft",
         "lim_t8_ab512_ft",
+        "lim_t8_finetune_olmo128_adaln",
+        "lim_t8_residual_aef64",
+        "lim_t8_residual_aef64_zero",
+        "lim_t8_residual_aef64_global",
     ):
         assert supports_locked_evaluate("T8", protocol_id), protocol_id
     assert not supports_locked_evaluate("T8", "lim_t8_sweep_bb1e5_e20")
@@ -234,6 +238,10 @@ def test_runner_t8_allowlist_is_single_sourced():
         "lim_t8_finetune_r",
         "lim_t8_finetune_zero",
         "lim_t8_r_e100",
+        "lim_t8_finetune_olmo64_adaln",
+        "lim_t8_finetune_olmo128_adaln",
+        "lim_t8_residual_aef64",
+        "lim_t8_residual_image",
     ):
         assert protocol_id in runner.TASK_PROTOCOLS["T8"], protocol_id
 
