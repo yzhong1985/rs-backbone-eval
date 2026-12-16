@@ -282,7 +282,7 @@ def extract_scene(
             good = in_bounds[index][None, :, :]
             out[index] = np.where(good, block, AEF_FILL)
 
-    tmp = out_dir / f"olmoearth_chips.npy.tmp-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+    tmp = out_dir / f"olmoearth_chips.tmp-{os.getpid()}-{uuid.uuid4().hex[:6]}.npy"
     np.save(tmp, out, allow_pickle=False)
     os.replace(tmp, out_dir / "olmoearth_chips.npy")
     cache_path = out_dir / "olmoearth_chips.npy"
