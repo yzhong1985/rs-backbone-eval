@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class RegistryModel(BaseModel):
@@ -154,6 +154,12 @@ class ProtocolSpec(RegistryModel):
     # than 50% annotated and contain >=2 classes. The per-chip statistics come
     # from the 512 re-chip tree; old 224 protocols leave this off.
     train_label_filter: bool = False
+    # P1-B fixed label-budget experiments: fraction of the training candidate
+    # chip pool and the SHA-256 of the fixed whitelist file (read from
+    # RS_EVAL_T8_LABEL_LIST by the worker).  Both fields must be declared
+    # together; old protocols leave both unset.
+    train_label_fraction: float | None = Field(default=None, gt=0, le=1)
+    train_label_list_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     # T8 label space. None/"fbp24" is the release's 24 classes; "gid5" merges
     # them into the five GID parent classes (built-up, farmland, forest, meadow,
     # water) and maps the FBP-only snow/bareland annotations to ignore. A
@@ -175,6 +181,14 @@ class ProtocolSpec(RegistryModel):
     # but build_matrix excludes them so they never replace or sit beside a
     # formal cell in the matrix, scorecard or Portal (review 2026-11-07, P2).
     panel: Literal["primary", "diagnostic"] = "primary"
+
+    @model_validator(mode="after")
+    def _label_budget_pair(self) -> ProtocolSpec:
+        if (self.train_label_fraction is None) != (self.train_label_list_sha256 is None):
+            raise ValueError(
+                "train_label_fraction and train_label_list_sha256 must be declared together"
+            )
+        return self
 
 
 class Registry:

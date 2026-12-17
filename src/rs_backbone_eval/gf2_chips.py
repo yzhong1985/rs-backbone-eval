@@ -209,6 +209,10 @@ class Gf2Chips:
         # The T8 label filter (paper: >50% annotated and >=2 classes) sets this
         # for training; validation and test never use it.
         self.valid_origins: dict[int, set[tuple[int, int]]] | None = None
+        # Optional fixed label-budget whitelist (P1-B).  When set, ``draw`` only
+        # samples these origins and any attempt to read a chip outside the list
+        # is refused before opening its label or image.
+        self.label_budget_origins: dict[int, set[tuple[int, int]]] | None = None
 
     def _size(self, row: dict) -> tuple[int, int]:
         import rasterio
@@ -232,6 +236,9 @@ class Gf2Chips:
             if self.valid_origins is not None:
                 allowed = self.valid_origins.get(scene, set())
                 corners = [corner for corner in corners if corner in allowed]
+            if self.label_budget_origins is not None:
+                allowed = self.label_budget_origins.get(scene, set())
+                corners = [corner for corner in corners if corner in allowed]
             take = min(per_scene, len(corners))
             if take == 0:
                 continue
@@ -243,6 +250,25 @@ class Gf2Chips:
     def set_valid_origins(self, valid: dict[int, set[tuple[int, int]]] | None) -> Gf2Chips:
         self.valid_origins = valid
         return self
+
+    def set_label_budget(self, allowed: dict[int, set[tuple[int, int]]] | None) -> Gf2Chips:
+        if allowed is None:
+            self.label_budget_origins = None
+        else:
+            self.label_budget_origins = {
+                int(scene): {(int(col), int(row)) for col, row in origins}
+                for scene, origins in allowed.items()
+            }
+        return self
+
+    def _check_label_budget(self, chip: Chip) -> None:
+        if self.label_budget_origins is None:
+            return
+        allowed = self.label_budget_origins.get(int(chip.scene), set())
+        if (int(chip.col), int(chip.row)) not in allowed:
+            raise PermissionError(
+                f"chip {(chip.scene, chip.col, chip.row)} is outside the fixed label budget"
+            )
 
     def set_chips(self, chips: list[Chip]) -> Gf2Chips:
         self.chips = list(chips)
@@ -256,20 +282,22 @@ class Gf2Chips:
 
     def image_at(self, index: int) -> np.ndarray:
         """Read only the image chip (no label/AEF); used by channel statistics."""
+        chip = self.chips[index]
+        self._check_label_budget(chip)
         import rasterio
         from rasterio.windows import Window
 
-        chip = self.chips[index]
         row = self.rows[chip.scene]
         window = Window(chip.col, chip.row, self.chip, self.chip)
         with rasterio.open(self.root / row["image_paths"][0]) as source:
             return source.read(window=window).astype(np.float32)[: self.bands]
 
     def __getitem__(self, index: int) -> dict:
+        chip = self.chips[index]
+        self._check_label_budget(chip)
         import rasterio
         from rasterio.windows import Window
 
-        chip = self.chips[index]
         row = self.rows[chip.scene]
         image = self.image_at(index)
         window = Window(chip.col, chip.row, self.chip, self.chip)

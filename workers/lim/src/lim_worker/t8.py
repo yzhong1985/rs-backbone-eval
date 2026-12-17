@@ -159,6 +159,12 @@ T8_ARM_SPECS = {
         "inject": "residual",
     },
     "lim_t8_residual_image": {"arm": "Residual", "aef": "none", "inject": "residual"},
+    # P1-B fixed 10% labelled-chip budget pair (2026-12-17 follow-up plan).
+    # Both protocols declare the same train_label_fraction/sha256; the worker
+    # reads the pinned whitelist via RS_EVAL_T8_LABEL_LIST and refuses any chip
+    # outside it. L0 is image-only FT-B0; L1 is the existing OE128 Decoder Concat.
+    "lim_t8_l010_b0": {"arm": "B0", "aef": "real"},
+    "lim_t8_l010_decoder_olmo128": {"arm": "Decoder", "aef": "real", "inject": "concat"},
 }
 T8_RESIDUAL_PROTOCOLS = frozenset(
     protocol_id for protocol_id, spec in T8_ARM_SPECS.items() if spec.get("arm") == "Residual"
@@ -293,6 +299,76 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+LABEL_LIST_ENV = "RS_EVAL_T8_LABEL_LIST"
+
+
+def load_label_budget_list(
+    path: Path,
+    expected_sha256: str,
+    manifest_path: Path,
+) -> tuple[dict[int, set[tuple[int, int]]], dict]:
+    """Load and verify the fixed P1-B training-chip whitelist.
+
+    Each JSONL row has ``sample_id``, ``col``, ``row`` (and optionally
+    ``split="train"``); origins are mapped to the train-split scene indices the
+    dataset uses.  The file SHA-256 must equal the protocol's declared value.
+    """
+    path = Path(path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"T8 label list not found: {path}")
+    if not expected_sha256:
+        raise RuntimeError("protocol declares no train_label_list_sha256")
+    actual = _sha256_file(path)
+    if actual != expected_sha256:
+        raise RuntimeError(f"T8 label list sha256 {actual[:12]} != protocol {expected_sha256[:12]}")
+    train_rows = load_split(manifest_path, "train")
+    scene_index = {row["sample_id"]: i for i, row in enumerate(train_rows)}
+    if len(scene_index) != len(train_rows):
+        raise RuntimeError("duplicate sample_id in train manifest")
+    allowed: dict[int, set[tuple[int, int]]] = {}
+    seen: set[tuple[int, int, int]] = set()
+    total = 0
+    for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError as exc:
+            raise ValueError(f"{path}:{line_no}: invalid JSON") from exc
+        if not isinstance(item, dict):
+            raise ValueError(f"{path}:{line_no}: expected a JSON object")
+        sample_id = item.get("sample_id")
+        if sample_id not in scene_index:
+            raise ValueError(f"{path}:{line_no}: unknown train sample_id {sample_id!r}")
+        if item.get("split", "train") != "train":
+            raise ValueError(f"{path}:{line_no}: label list must only contain train chips")
+        col, row = item.get("col"), item.get("row")
+        if (
+            not isinstance(col, int)
+            or isinstance(col, bool)
+            or not isinstance(row, int)
+            or isinstance(row, bool)
+            or col < 0
+            or row < 0
+        ):
+            raise ValueError(f"{path}:{line_no}: col/row must be non-negative integers")
+        scene = scene_index[sample_id]
+        key = (scene, col, row)
+        if key in seen:
+            raise ValueError(f"{path}:{line_no}: duplicate chip {key}")
+        seen.add(key)
+        allowed.setdefault(scene, set()).add((col, row))
+        total += 1
+    if total == 0:
+        raise ValueError(f"{path}: empty label list")
+    return allowed, {
+        "selected_chips": total,
+        "scenes": len(allowed),
+        "sha256": actual,
+        "path": str(path),
+    }
 
 
 def _cache_sidecar_name(source: str, source_dim: int, aef_size: int) -> tuple[str, str]:
@@ -874,6 +950,7 @@ def chips_for(
     label_lut: np.ndarray | None = None,
     embedding_source: str = "aef",
     embedding_dims: int = AEF_DIM,
+    label_budget_origins: dict[int, set[tuple[int, int]]] | None = None,
 ) -> Gf2Chips:
     """Chip dataset for one split. ``limit`` caps the scene count for smoke runs.
 
@@ -881,7 +958,8 @@ def chips_for(
     ``filter_root`` applies the paper's annotated/class filter to training
     draws; validation and test pass None. ``label_lut`` remaps release label
     codes to another label space (for example the five GID classes); None keeps
-    the 24-class release labels.
+    the 24-class release labels. ``label_budget_origins`` pins a fixed training
+    whitelist (P1-B); validation and test pass None.
     """
     rows = load_split(manifest, split)
     if limit:
@@ -907,6 +985,8 @@ def chips_for(
         )
     if filter_root is not None:
         dataset.set_valid_origins(label_chip_filter(filter_root, rows, chip, sizes=dataset.sizes))
+    if label_budget_origins is not None:
+        dataset.set_label_budget(label_budget_origins)
     return dataset
 
 
@@ -1111,6 +1191,7 @@ def train_t8(
     embedding_pool: str = "spatial",
     chip_size: int = 224,
     chip_filter_root: Path | None = None,
+    label_budget_origins: dict[int, set[tuple[int, int]]] | None = None,
     num_classes: int = NUM_CLASSES,
     label_lut: np.ndarray | None = None,
     min_class: int = 0,
@@ -1163,6 +1244,7 @@ def train_t8(
         label_lut=label_lut,
         embedding_source=embedding_source,
         embedding_dims=embedding_dims,
+        label_budget_origins=label_budget_origins,
     )
     val_ds = chips_for(
         manifest,
@@ -1179,6 +1261,18 @@ def train_t8(
         embedding_dims=embedding_dims,
     )
     val_ds.set_chips(val_ds.draw(VALIDATION_CHIPS_PER_SCENE, VALIDATION_DRAW_SEED))
+    if label_budget_origins is not None:
+        for scene, (width, height) in enumerate(train_ds.sizes):
+            allowed = label_budget_origins.get(scene, set())
+            if not allowed:
+                raise RuntimeError(f"train scene {scene} has no chips in the fixed label list")
+            full = set(grid(width, height, chip_size))
+            unknown = allowed - full
+            if unknown:
+                raise RuntimeError(
+                    f"train scene {scene} label list has {len(unknown)} chips outside its "
+                    f"{chip_size}-chip grid"
+                )
     # Statistics from one fixed draw of training chips, in release band order.
     first_draw = train_ds.draw(TRAIN_CHIPS_PER_SCENE, seed)
     mean_np, std_np = channel_statistics(train_ds, first_draw)
@@ -1387,6 +1481,17 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         ).resolve()
         if not chip_filter_root.is_dir():
             raise FileNotFoundError(f"T8 AEF extraction root not found: {chip_filter_root}")
+    label_budget_origins = None
+    label_budget_stats = None
+    if protocol.train_label_fraction is not None:
+        label_list_value = os.environ.get(LABEL_LIST_ENV, "")
+        if not label_list_value:
+            raise ValueError(f"protocol {protocol.protocol_id} needs {LABEL_LIST_ENV}")
+        label_budget_origins, label_budget_stats = load_label_budget_list(
+            Path(label_list_value),
+            str(protocol.train_label_list_sha256 or ""),
+            Path(request.manifest_path),
+        )
     started = time.time()
     summary = train_t8(
         Path(request.manifest_path),
@@ -1416,6 +1521,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         embedding_pool=embed_pool,
         chip_size=chip_size,
         chip_filter_root=chip_filter_root,
+        label_budget_origins=label_budget_origins,
         num_classes=num_classes,
         label_lut=label_lut,
         min_class=min_class,
@@ -1445,6 +1551,13 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
             "chip_size": str(protocol.chip_size or 224),
             "label_scheme": scheme,
             "train_label_filter": "yes" if protocol.train_label_filter else "no",
+            "train_label_fraction": str(protocol.train_label_fraction)
+            if protocol.train_label_fraction is not None
+            else "",
+            "train_label_list_sha256": str(protocol.train_label_list_sha256 or ""),
+            "train_label_list_chips": str(label_budget_stats["selected_chips"])
+            if label_budget_stats is not None
+            else "",
             "aef_year": str(protocol.aef_year or 2017) if use_embedding else "",
             "aef_root": str(aef_root) if aef_root is not None and embed_source == "aef" else "",
             "embedding_root": str(aef_root) if aef_root is not None else "",
@@ -1590,6 +1703,19 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             f"{tags.get('train_label_filter', 'no')!r}, protocol declares "
             f"{'yes' if protocol.train_label_filter else 'no'!r}"
         )
+    if protocol.train_label_fraction is not None:
+        if tags.get("train_label_fraction") != str(protocol.train_label_fraction):
+            raise RuntimeError(
+                f"{train_run} trained with train_label_fraction="
+                f"{tags.get('train_label_fraction')!r}, protocol declares "
+                f"{str(protocol.train_label_fraction)!r}"
+            )
+        if tags.get("train_label_list_sha256") != str(protocol.train_label_list_sha256 or ""):
+            raise RuntimeError(
+                f"{train_run} trained with train_label_list_sha256="
+                f"{tags.get('train_label_list_sha256')!r}, protocol declares "
+                f"{protocol.train_label_list_sha256!r}"
+            )
     aef_size = protocol.aef_size or AEF_SIZE
     aef_levels = tuple(protocol.aef_levels or (2, 3))
     recorded_aef_size = int(tags.get("aef_size") or AEF_SIZE)

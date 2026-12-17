@@ -1,0 +1,18 @@
+protocol_id: lim_t8_l010_b0
+# P1-B L0: fixed 10% labelled-chip budget, image-only LIM full fine-tune.
+# Same optimizer/schedule/validation selection as lim_t8_finetune_cos; all
+# training reads are restricted to the pinned whitelist declared below.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+seeds: [17]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 50
+lr_schedule: warmup1-cosine
+train_label_fraction: 0.1
+train_label_list_sha256: bc9317525a40d1a474c34ff449961903af43987c87e3189e820408ea6e6f85c1
+workers: [lim]
+tasks: [T8]
