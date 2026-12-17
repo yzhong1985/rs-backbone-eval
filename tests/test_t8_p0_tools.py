@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import namedtuple
+from pathlib import Path
 
 import pytest
 
@@ -91,3 +92,26 @@ def test_load_t8_run_rejects_superseded_smoke_and_manifest_mismatch(tmp_path):
     (directory / "run.json").write_text(json.dumps(base), encoding="utf-8")
     with pytest.raises(RuntimeError, match="manifest mismatch"):
         load_t8_run("run-bad-manifest", runs, manifest, tmp_path / "configs", device="cpu")
+
+
+def test_oe128_decode_audit_matches_reference_formula():
+    """P0.2: quadratic dequantization, NoData mask and one-decode guard."""
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "t8_oe128_audit.py"
+    spec = importlib.util.spec_from_file_location("t8_oe128_audit_test", script)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    report = module.numerical_audit()
+    assert all(entry["matches_reference"] for entry in report["per_code"].values())
+    assert report["per_code"]["-128"]["worker_valid_fraction"] == 0.0
+    assert report["per_code"]["-128"]["worker_zero_where_invalid"] is True
+    expected = (127 / 127.5) ** 2
+    assert report["per_code"]["127"]["worker_value"] == pytest.approx(expected)
+    assert report["per_code"]["-127"]["worker_value"] == pytest.approx(-expected)
+    assert report["float_input_rejected_to_prevent_double_decode"] is True
+    mixed = report["random_mixed"]
+    assert mixed["worker_valid_cells"] == mixed["all_valid_cells"]
+    assert mixed["full_valid_values_match_reference"] is True
+    assert mixed["invalid_cells_zero"] is True
