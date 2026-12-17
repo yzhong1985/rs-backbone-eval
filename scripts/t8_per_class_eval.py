@@ -129,6 +129,46 @@ def predict_logits(
         return forward(encoder, model, image, aef, aef_valid=aef_valid)
 
 
+def is_usable_eval_record(payload: dict) -> bool:
+    """A completed, non-smoke, non-superseded locked evaluate record."""
+    tags = payload.get("tags") or {}
+    return (
+        payload.get("status") == "completed"
+        and tags.get("smoke", "no") == "no"
+        and not tags.get("superseded")
+    )
+
+
+def validate_eval_record(payload: dict, train_run: str, eval_run: str) -> dict:
+    """Reject smoke/superseded/mismatched evaluate records (review 2026-12-17 P2)."""
+    tags = payload.get("tags") or {}
+    if payload.get("status") != "completed":
+        raise RuntimeError(f"evaluate record {eval_run} is not completed")
+    if tags.get("smoke", "no") != "no":
+        raise RuntimeError(f"evaluate record {eval_run} is a smoke run")
+    if tags.get("superseded"):
+        raise RuntimeError(f"evaluate record {eval_run} is superseded")
+    if tags.get("train_run") != train_run:
+        raise RuntimeError(f"evaluate record {eval_run} is not for {train_run}")
+    return tags
+
+
+def find_eval_runs(runs_root: Path, train_run: str) -> list[str]:
+    """Completed, formal evaluate records for ``train_run`` only."""
+    candidates = []
+    for candidate in runs_root.glob("*/run.json"):
+        try:
+            payload = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            is_usable_eval_record(payload)
+            and (payload.get("tags") or {}).get("train_run") == train_run
+        ):
+            candidates.append(candidate.parent.name)
+    return sorted(candidates)
+
+
 def needs_locked_test_record(split: str) -> bool:
     """Only the locked test split needs an evaluate record + test fingerprint.
 
@@ -275,32 +315,18 @@ def main() -> int:
             )
         if needs_locked_test_record(args.split):
             if aef_eval_run is None:
-                candidates = []
-                for candidate in args.runs_root.glob("*/run.json"):
-                    try:
-                        payload = json.loads(candidate.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        continue
-                    tags_candidate = payload.get("tags") or {}
-                    if (
-                        payload.get("status") == "completed"
-                        and tags_candidate.get("train_run") == args.run_id
-                    ):
-                        candidates.append(candidate.parent.name)
+                candidates = find_eval_runs(args.runs_root, args.run_id)
                 if len(candidates) != 1:
                     raise RuntimeError(
-                        f"{args.run_id} needs --eval-run: found {len(candidates)} completed "
-                        "evaluate records"
+                        f"{args.run_id} needs --eval-run: found {len(candidates)} usable "
+                        "completed evaluate records"
                     )
                 aef_eval_run = candidates[0]
             eval_record = json.loads(
                 (args.runs_root / aef_eval_run / "run.json").read_text(encoding="utf-8")
             )
-            if eval_record.get("status") != "completed":
-                raise RuntimeError(f"evaluate record {aef_eval_run} is not completed")
-            if (eval_record.get("tags") or {}).get("train_run") != args.run_id:
-                raise RuntimeError(f"evaluate record {aef_eval_run} is not for {args.run_id}")
-            aef_test_recorded = (eval_record.get("tags") or {}).get("aef_test_fingerprint", "")
+            eval_tags = validate_eval_record(eval_record, args.run_id, aef_eval_run)
+            aef_test_recorded = eval_tags.get("aef_test_fingerprint", "")
             if not aef_test_recorded:
                 raise RuntimeError(f"evaluate record {aef_eval_run} has no AEF test fingerprint")
             aef_test_fingerprint = aef_extraction_fingerprint(

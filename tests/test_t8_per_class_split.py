@@ -57,3 +57,28 @@ def test_per_class_forward_receives_the_embedding_valid_mask(monkeypatch) -> Non
         module.predict_logits(None, None, image, codes, arm=arm, device="cpu")
         assert captured["aef"] is aef
         assert captured["valid"] is valid
+
+
+def test_eval_record_credentials_reject_smoke_and_superseded(tmp_path) -> None:
+    """Review 2026-12-17 P2: locked-test diagnostics need a formal, active evaluate record."""
+    import json
+
+    module = load_module()
+    train_run = "train-run"
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    for name, tags in (
+        ("eval-smoke", {"train_run": train_run, "smoke": "yes"}),
+        ("eval-superseded", {"train_run": train_run, "superseded": "review"}),
+        ("eval-good", {"train_run": train_run, "smoke": "no"}),
+    ):
+        directory = runs / name
+        directory.mkdir()
+        (directory / "run.json").write_text(
+            json.dumps({"status": "completed", "tags": tags}), encoding="utf-8"
+        )
+    assert module.find_eval_runs(runs, train_run) == ["eval-good"]
+    for name, needle in (("eval-smoke", "smoke"), ("eval-superseded", "superseded")):
+        payload = json.loads((runs / name / "run.json").read_text(encoding="utf-8"))
+        with pytest.raises(RuntimeError, match=needle):
+            module.validate_eval_record(payload, train_run, name)
