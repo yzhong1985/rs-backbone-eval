@@ -129,41 +129,103 @@ def predict_logits(
         return forward(encoder, model, image, aef, aef_valid=aef_valid)
 
 
-def is_usable_eval_record(payload: dict) -> bool:
-    """A completed, non-smoke, non-superseded locked evaluate record."""
+def _eval_record_reason(
+    payload: dict,
+    train_run: str,
+    *,
+    checkpoint_sha256: str,
+    manifest_sha256: str,
+) -> str | None:
+    """Why ``payload`` is not a usable locked-test record, or ``None``.
+
+    Automatic candidate discovery and explicit ``--eval-run`` both go through
+    this check so an evaluate record must bind to the exact current scoring
+    checkpoint and manifest (review 2026-12-17 P2).
+    """
     tags = payload.get("tags") or {}
+    if payload.get("status") != "completed":
+        return "is not completed"
+    if tags.get("smoke", "no") != "no":
+        return "is a smoke run"
+    if tags.get("superseded"):
+        return "is superseded"
+    if tags.get("train_run") != train_run:
+        return f"is not for {train_run}"
+    if tags.get("test_evaluated") != "yes":
+        return f"has test_evaluated={tags.get('test_evaluated')!r}, expected 'yes'"
+    recorded_checkpoint = payload.get("model_checkpoint_sha256")
+    if recorded_checkpoint != checkpoint_sha256:
+        return (
+            f"checkpoint hash {str(recorded_checkpoint)[:12]} does not match "
+            f"current checkpoint {checkpoint_sha256[:12]}"
+        )
+    recorded_manifest = (payload.get("dataset") or {}).get("manifest_sha256")
+    if recorded_manifest != manifest_sha256:
+        return (
+            f"manifest hash {str(recorded_manifest)[:12]} does not match "
+            f"current manifest {manifest_sha256[:12]}"
+        )
+    return None
+
+
+def is_usable_eval_record(
+    payload: dict,
+    *,
+    train_run: str,
+    checkpoint_sha256: str,
+    manifest_sha256: str,
+) -> bool:
+    """Whether ``payload`` is a usable locked evaluate record for current scoring."""
     return (
-        payload.get("status") == "completed"
-        and tags.get("smoke", "no") == "no"
-        and not tags.get("superseded")
+        _eval_record_reason(
+            payload,
+            train_run,
+            checkpoint_sha256=checkpoint_sha256,
+            manifest_sha256=manifest_sha256,
+        )
+        is None
     )
 
 
-def validate_eval_record(payload: dict, train_run: str, eval_run: str) -> dict:
-    """Reject smoke/superseded/mismatched evaluate records (review 2026-12-17 P2)."""
-    tags = payload.get("tags") or {}
-    if payload.get("status") != "completed":
-        raise RuntimeError(f"evaluate record {eval_run} is not completed")
-    if tags.get("smoke", "no") != "no":
-        raise RuntimeError(f"evaluate record {eval_run} is a smoke run")
-    if tags.get("superseded"):
-        raise RuntimeError(f"evaluate record {eval_run} is superseded")
-    if tags.get("train_run") != train_run:
-        raise RuntimeError(f"evaluate record {eval_run} is not for {train_run}")
-    return tags
+def validate_eval_record(
+    payload: dict,
+    train_run: str,
+    eval_run: str,
+    *,
+    checkpoint_sha256: str,
+    manifest_sha256: str,
+) -> dict:
+    """Reject records that are not bound to the current scoring artifacts."""
+    reason = _eval_record_reason(
+        payload,
+        train_run,
+        checkpoint_sha256=checkpoint_sha256,
+        manifest_sha256=manifest_sha256,
+    )
+    if reason is not None:
+        raise RuntimeError(f"evaluate record {eval_run} {reason}")
+    return payload.get("tags") or {}
 
 
-def find_eval_runs(runs_root: Path, train_run: str) -> list[str]:
-    """Completed, formal evaluate records for ``train_run`` only."""
+def find_eval_runs(
+    runs_root: Path,
+    train_run: str,
+    *,
+    checkpoint_sha256: str,
+    manifest_sha256: str,
+) -> list[str]:
+    """Usable formal evaluate records bound to ``train_run`` and current artifacts."""
     candidates = []
     for candidate in runs_root.glob("*/run.json"):
         try:
             payload = json.loads(candidate.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if (
-            is_usable_eval_record(payload)
-            and (payload.get("tags") or {}).get("train_run") == train_run
+        if is_usable_eval_record(
+            payload,
+            train_run=train_run,
+            checkpoint_sha256=checkpoint_sha256,
+            manifest_sha256=manifest_sha256,
         ):
             candidates.append(candidate.parent.name)
     return sorted(candidates)
@@ -293,6 +355,15 @@ def main() -> int:
             f"manifest {manifest_digest[:12]} != training record {recorded_manifest[:12]}"
         )
 
+    checkpoint = run_dir / "t8" / "best.pt"
+    if not checkpoint.is_file():
+        raise FileNotFoundError(checkpoint)
+    digest = sha256(checkpoint)
+    if digest != record.get("model_checkpoint_sha256"):
+        raise RuntimeError(
+            f"best.pt hash {digest[:12]} != recorded {record['model_checkpoint_sha256'][:12]}"
+        )
+
     aef_test_fingerprint = ""
     aef_eval_run = args.eval_run
     aef_test_recorded = ""
@@ -313,19 +384,33 @@ def main() -> int:
                 "AEF train/validation fingerprint does not match the training record "
                 f"({expected_train[:12]} != {current_train[:12]})"
             )
-        if needs_locked_test_record(args.split):
-            if aef_eval_run is None:
-                candidates = find_eval_runs(args.runs_root, args.run_id)
-                if len(candidates) != 1:
-                    raise RuntimeError(
-                        f"{args.run_id} needs --eval-run: found {len(candidates)} usable "
-                        "completed evaluate records"
-                    )
-                aef_eval_run = candidates[0]
-            eval_record = json.loads(
-                (args.runs_root / aef_eval_run / "run.json").read_text(encoding="utf-8")
+
+    if needs_locked_test_record(args.split):
+        # Same validation runs for automatic selection and explicit --eval-run.
+        if aef_eval_run is None:
+            candidates = find_eval_runs(
+                args.runs_root,
+                args.run_id,
+                checkpoint_sha256=digest,
+                manifest_sha256=manifest_digest,
             )
-            eval_tags = validate_eval_record(eval_record, args.run_id, aef_eval_run)
+            if len(candidates) != 1:
+                raise RuntimeError(
+                    f"{args.run_id} needs --eval-run: found {len(candidates)} usable "
+                    "completed evaluate records"
+                )
+            aef_eval_run = candidates[0]
+        eval_record = json.loads(
+            (args.runs_root / aef_eval_run / "run.json").read_text(encoding="utf-8")
+        )
+        eval_tags = validate_eval_record(
+            eval_record,
+            args.run_id,
+            aef_eval_run,
+            checkpoint_sha256=digest,
+            manifest_sha256=manifest_digest,
+        )
+        if use_embedding and requires_aef_fingerprint(arm, aef_mode):
             aef_test_recorded = eval_tags.get("aef_test_fingerprint", "")
             if not aef_test_recorded:
                 raise RuntimeError(f"evaluate record {aef_eval_run} has no AEF test fingerprint")
@@ -345,15 +430,6 @@ def main() -> int:
         # Validation scoring only needs the training ledger's train/validation
         # fingerprint; there is no locked test evaluate record for it (review
         # 2026-12-15 P2).
-
-    checkpoint = run_dir / "t8" / "best.pt"
-    if not checkpoint.is_file():
-        raise FileNotFoundError(checkpoint)
-    digest = sha256(checkpoint)
-    if digest != record.get("model_checkpoint_sha256"):
-        raise RuntimeError(
-            f"best.pt hash {digest[:12]} != recorded {record['model_checkpoint_sha256'][:12]}"
-        )
 
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     encoder = mit_huge(in_chans=4)
