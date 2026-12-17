@@ -92,6 +92,21 @@ FBP_CLASSES = {
 }
 
 
+def alpha_grid(step: float) -> list[float]:
+    """Return a convex [0, 1] alpha grid whose step never leaves the simplex."""
+    step = float(step)
+    if not (0.0 < step <= 1.0):
+        raise ValueError(f"alpha step must be in (0, 1], got {step}")
+    count = int(math.floor(1.0 / step + 1e-9))
+    values = [round(i * step, 6) for i in range(count + 1)]
+    values = [min(max(value, 0.0), 1.0) for value in values if value <= 1.0 + 1e-9]
+    if not values or values[0] != 0.0:
+        values.insert(0, 0.0)
+    if values[-1] != 1.0:
+        values.append(1.0)
+    return sorted(set(values))
+
+
 class EmbeddingMLPHead(nn.Module):
     """1x1 conv MLP over the native 16x16 embedding grid -> 25 class logits."""
 
@@ -468,11 +483,10 @@ def main() -> int:
     head.load_state_dict(best_state)
     head.eval()
 
-    alphas = [round(i * args.alpha_step, 4) for i in range(int(round(1 / args.alpha_step)) + 1)]
-    if 0.0 not in alphas:
-        alphas.insert(0, 0.0)
-    if 1.0 not in alphas:
-        alphas.append(1.0)
+    try:
+        alphas = alpha_grid(args.alpha_step)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     def make_loader(split: str) -> tuple[DataLoader, int]:
         dataset = chips_for(

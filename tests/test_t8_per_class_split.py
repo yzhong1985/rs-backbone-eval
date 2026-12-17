@@ -28,7 +28,7 @@ def test_validation_does_not_require_the_locked_test_record() -> None:
 
 
 def test_per_class_forward_receives_the_embedding_valid_mask(monkeypatch) -> None:
-    """Review 2026-12-16 P2: global OlmoEarth pooling needs decode_aef's mask."""
+    """Review 2026-12-16/17: R and Decoder both need decode_aef's valid mask."""
     import contextlib
 
     import torch
@@ -39,20 +39,21 @@ def test_per_class_forward_receives_the_embedding_valid_mask(monkeypatch) -> Non
     aef = torch.full((1, 128, 16, 16), 0.5)
     valid = torch.zeros(1, 1, 16, 16)
     valid[:, :, :8, :] = 1.0
-    captured = {}
+    for arm in ("R", "Decoder"):
+        captured: dict = {}
 
-    def fake_decode(raw):
-        assert raw.shape == codes.shape
-        return aef, valid
+        def fake_decode(raw):
+            assert raw.shape == codes.shape
+            return aef, valid
 
-    def fake_forward(encoder, model, image, aef_in, aef_valid=None):
-        captured["aef"] = aef_in
-        captured["valid"] = aef_valid
-        return image
+        def fake_forward(encoder, model, image, aef_in, aef_valid=None, cap=captured):
+            cap["aef"] = aef_in
+            cap["valid"] = aef_valid
+            return image
 
-    monkeypatch.setattr(module, "decode_aef", fake_decode)
-    monkeypatch.setattr(module, "forward", fake_forward)
-    monkeypatch.setattr(module.torch, "autocast", lambda *a, **k: contextlib.nullcontext())
-    module.predict_logits(None, None, image, codes, arm="R", device="cpu")
-    assert captured["aef"] is aef
-    assert captured["valid"] is valid
+        monkeypatch.setattr(module, "decode_aef", fake_decode)
+        monkeypatch.setattr(module, "forward", fake_forward)
+        monkeypatch.setattr(module.torch, "autocast", lambda *a, **k: contextlib.nullcontext())
+        module.predict_logits(None, None, image, codes, arm=arm, device="cpu")
+        assert captured["aef"] is aef
+        assert captured["valid"] is valid

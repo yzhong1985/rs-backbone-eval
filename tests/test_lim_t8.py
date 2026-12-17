@@ -998,3 +998,133 @@ def test_t8_result_fusion_head_training_keeps_gradients():
     loss = logits.square().mean()
     loss.backward()
     assert head.net[0].weight.grad is not None
+
+
+def test_t8_alpha_grid_stays_convex_when_step_does_not_divide_one():
+    """Review 2026-12-17 P2: --alpha-step 0.6 must not emit 1.2."""
+    import importlib.util
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "t8_result_fusion.py"
+    spec = importlib.util.spec_from_file_location("t8_result_fusion_grid_test", script)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    assert module.alpha_grid(0.6) == [0.0, 0.6, 1.0]
+    assert all(0.0 <= alpha <= 1.0 for alpha in module.alpha_grid(0.05))
+    assert module.alpha_grid(0.05)[0] == 0.0
+    assert module.alpha_grid(0.05)[-1] == 1.0
+    for bad in (0.0, -0.1, 1.01):
+        with pytest.raises(ValueError):
+            module.alpha_grid(bad)
+
+
+def test_t8_residual_protocols_have_an_audit_boundary():
+    """Review 2026-12-17 P1: old residual runs trained before strict base checks are stale."""
+    from rs_backbone_eval import audit
+
+    fixes = audit.required_fixes("T8", "lim_mit_huge", "frozen_probe", "lim_t8_residual_aef64")
+    assert audit.T8_RESIDUAL_BASE in fixes
+    other = audit.required_fixes("T8", "lim_mit_huge", "full_finetune", "lim_t8_decoder_olmo128")
+    assert audit.T8_RESIDUAL_BASE not in other
+
+
+def test_residual_evaluate_refuses_invalid_base_records(tmp_path, monkeypatch):
+    """Review 2026-12-17 P1: evaluate validates the base record, not just existence."""
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    from lim_worker import t8_residual
+
+    from rs_backbone_eval.data.manifest import manifest_sha256
+
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text("", encoding="utf-8")
+    train_run = "residual-run"
+    train_dir = tmp_path / train_run
+    train_dir.mkdir()
+    base_dir = tmp_path / "base-run"
+    (base_dir / "t8").mkdir(parents=True)
+    base_ckpt = base_dir / "t8" / "best.pt"
+    base_ckpt.write_bytes(b"base-checkpoint")
+    base_sha = hashlib.sha256(base_ckpt.read_bytes()).hexdigest()
+    (train_dir / "run.json").write_text(
+        json.dumps(
+            {
+                "status": "completed",
+                "protocol_id": "lim_t8_residual_aef64",
+                "seed": 17,
+                "git_commit": "0" * 40,
+                "dataset": {"manifest_sha256": manifest_sha256(manifest)},
+                "training": {"regime": "frozen_probe", "epochs_completed": 20},
+                "tags": {
+                    "smoke": "no",
+                    "residual_base_run": "base-run",
+                    "residual_base_checkpoint_sha256": base_sha,
+                    "embedding_source": "aef",
+                    "embedding_dims": "64",
+                    "embedding_pool": "spatial",
+                    "aef_mode": "real",
+                    "chip_size": "224",
+                    "label_scheme": "fbp24",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    base_record = {
+        "status": "completed",
+        "task_id": "T8",
+        "model_id": "lim_mit_huge",
+        "protocol_id": "lim_t8_finetune_cos",
+        "seed": 17,
+        "git_commit": "0" * 40,
+        "model_checkpoint_sha256": base_sha,
+        "dataset": {"manifest_sha256": manifest_sha256(manifest)},
+        "training": {"regime": "full_finetune", "epochs_completed": 50},
+        "tags": {
+            "arm": "B0",
+            "aef_mode": "none",
+            "inject_mode": "none",
+            "smoke": "no",
+            "chip_size": "224",
+            "label_scheme": "fbp24",
+            "train_label_filter": "no",
+        },
+    }
+
+    def write_base(payload: dict) -> None:
+        (base_dir / "run.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    request = SimpleNamespace(runs_root=tmp_path, seed=17, manifest_path=manifest, run_id="eval")
+    protocol = SimpleNamespace(protocol_id="lim_t8_residual_aef64", epochs=20)
+    monkeypatch.setenv("LIM_WORKER_TRAIN_RUN", train_run)
+    monkeypatch.setattr(t8_residual, "_audit_base_record", lambda _record: None)
+
+    write_base(base_record)
+    # The train checkpoint is missing, so a fully valid base must reach that error.
+    with pytest.raises(FileNotFoundError, match="best.pt"):
+        t8_residual.evaluate_t8_residual_run(
+            request, None, None, protocol=protocol, task_spec=None, model_id="lim_mit_huge"
+        )
+    for key, value in (
+        ("status", "failed"),
+        ("protocol_id", "lim_t8_finetune_adaln"),
+        ("seed", 42),
+        ("model_checkpoint_sha256", "0" * 64),
+    ):
+        bad = json.loads(json.dumps(base_record))
+        bad[key] = value
+        write_base(bad)
+        with pytest.raises((RuntimeError, FileNotFoundError)):
+            t8_residual.evaluate_t8_residual_run(
+                request, None, None, protocol=protocol, task_spec=None, model_id="lim_mit_huge"
+            )
+    bad = json.loads(json.dumps(base_record))
+    bad["tags"]["superseded"] = "review"
+    write_base(bad)
+    with pytest.raises(RuntimeError, match="superseded"):
+        t8_residual.evaluate_t8_residual_run(
+            request, None, None, protocol=protocol, task_spec=None, model_id="lim_mit_huge"
+        )

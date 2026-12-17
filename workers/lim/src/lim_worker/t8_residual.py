@@ -156,7 +156,7 @@ def _audit_base_record(record: dict) -> None:
         raise RuntimeError(f"base run fails audit ancestry: {verdict}")
 
 
-def _load_base(
+def _validate_base_record(
     base_run: str,
     runs_root: Path,
     model_id: str,
@@ -164,7 +164,13 @@ def _load_base(
     seed: int,
     manifest_path: Path,
     config_root: Path,
-) -> tuple[dict, str, dict]:
+) -> tuple[dict, Path, str]:
+    """Validate the FT-B0 provenance and return ``(record, checkpoint, sha256)``.
+
+    Used both when a residual head is trained and when it is evaluated: an old
+    or superseded image baseline must never be re-interpreted as the legitimate
+    base of a residual run (review 2026-12-17 P1).
+    """
     from rs_backbone_eval.data.manifest import manifest_sha256
     from rs_backbone_eval.registry import ProtocolSpec, load_yaml_spec
 
@@ -232,6 +238,26 @@ def _load_base(
     recorded = record.get("model_checkpoint_sha256")
     if not recorded or recorded != digest:
         raise RuntimeError(f"base checkpoint hash mismatch for {base_run}: {digest} != {recorded}")
+    return record, checkpoint, digest
+
+
+def _load_base(
+    base_run: str,
+    runs_root: Path,
+    model_id: str,
+    *,
+    seed: int,
+    manifest_path: Path,
+    config_root: Path,
+) -> tuple[dict, str, dict]:
+    record, checkpoint, digest = _validate_base_record(
+        base_run,
+        runs_root,
+        model_id,
+        seed=seed,
+        manifest_path=manifest_path,
+        config_root=config_root,
+    )
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     return state, digest, record
 
@@ -609,10 +635,6 @@ def evaluate_t8_residual_run(request, writer, emit, *, protocol, task_spec, mode
         raise RuntimeError(f"{train_run} is not a formal training run")
     if tags.get("superseded"):
         raise RuntimeError(f"{train_run} is superseded")
-    base_run = tags.get("residual_base_run")
-    if not base_run or not (runs_root / str(base_run) / "run.json").is_file():
-        raise RuntimeError(f"{train_run} references missing base run {base_run!r}")
-    _audit_base_record(record)
     if record.get("seed") != request.seed:
         raise RuntimeError(f"{train_run} was trained with seed {record.get('seed')}")
     if (record.get("training") or {}).get("epochs_completed") != protocol.epochs:
@@ -621,6 +643,28 @@ def evaluate_t8_residual_run(request, writer, emit, *, protocol, task_spec, mode
         Path(request.manifest_path)
     ):
         raise RuntimeError(f"{train_run} was trained on a different manifest")
+    _audit_base_record(record)
+    base_run = tags.get("residual_base_run")
+    if not base_run or not (runs_root / str(base_run) / "run.json").is_file():
+        raise RuntimeError(f"{train_run} references missing base run {base_run!r}")
+    task_config = getattr(request, "task_config_path", None)
+    config_root = (
+        Path(task_config).parents[1]
+        if task_config
+        else Path(__file__).resolve().parents[4] / "configs"
+    )
+    _, base_checkpoint, base_sha = _validate_base_record(
+        str(base_run),
+        runs_root,
+        model_id,
+        seed=request.seed,
+        manifest_path=Path(request.manifest_path),
+        config_root=config_root,
+    )
+    if base_sha != tags.get("residual_base_checkpoint_sha256"):
+        raise RuntimeError(f"{train_run} base checkpoint hash does not match tags")
+    if not base_checkpoint.is_file():
+        raise RuntimeError(f"{train_run} base checkpoint missing")
     checkpoint = runs_root / train_run / "t8" / "best.pt"
     if not checkpoint.is_file():
         raise FileNotFoundError(f"no best.pt for {train_run}")

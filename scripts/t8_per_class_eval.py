@@ -121,11 +121,11 @@ def predict_logits(
     """
     aef = None
     aef_valid = None
-    if arm == "R":
+    if arm in ("R", "Decoder"):
         if aef_codes is None:
             raise RuntimeError(f"{arm} arm requires embedding codes")
         aef, aef_valid = decode_aef(aef_codes.to(device))
-    with torch.autocast("cuda", dtype=torch.bfloat16):
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=str(device).startswith("cuda")):
         return forward(encoder, model, image, aef, aef_valid=aef_valid)
 
 
@@ -190,6 +190,9 @@ def main() -> int:
     protocol = load_yaml(args.repo / "configs/protocols" / f"{protocol_id}.yaml")
     spec = T8_ARM_SPECS.get(protocol_id, {"arm": "B0", "aef": "real"})
     arm = spec["arm"]
+    if arm not in ("B0", "R", "Decoder"):
+        raise RuntimeError(f"per-class diagnostics do not support {arm} arm")
+    use_embedding = arm in ("R", "Decoder")
     aef_mode = spec.get("aef", "real")
     inject = spec.get("inject", "mlp")
     scheme = protocol.get("label_scheme") or "fbp24"
@@ -221,7 +224,7 @@ def main() -> int:
     scene_root = Path(os.environ.get("RS_EVAL_FBP_ROOT", "/geodata/Five-Billion-Pixels")).resolve()
     aef_root = None
     aef_year = None
-    if arm == "R":
+    if use_embedding:
         if embedding_source == "aef":
             default_root = "/home/yzhong/rs-eval-cache/t8-aef2017-v2/extract"
             root_value = (
@@ -239,8 +242,6 @@ def main() -> int:
             )
         aef_root = Path(root_value).resolve()
         aef_year = protocol.get("aef_year") or 2017
-    elif arm == "Residual":
-        raise RuntimeError("per-class diagnostics do not yet support T8 residual runs")
 
     manifest_path = args.manifest.expanduser()
     if not manifest_path.is_file():
@@ -255,7 +256,7 @@ def main() -> int:
     aef_test_fingerprint = ""
     aef_eval_run = args.eval_run
     aef_test_recorded = ""
-    if arm == "R" and requires_aef_fingerprint(arm, aef_mode):
+    if use_embedding and requires_aef_fingerprint(arm, aef_mode):
         expected_train = tags.get("aef_fingerprint") or ""
         if not expected_train:
             raise RuntimeError(f"{args.run_id} has no recorded AEF training fingerprint")
@@ -343,6 +344,10 @@ def main() -> int:
     model.head.load_state_dict(state["head"], strict=True)
     if arm == "R":
         model.injectors.load_state_dict(state["injectors"], strict=True)
+    elif arm == "Decoder":
+        if state.get("fusion") is None:
+            raise RuntimeError(f"{args.run_id} has no decoder fusion state")
+        model.fusion.load_state_dict(state["fusion"], strict=True)
     device = args.device
     encoder, model = encoder.to(device).eval(), model.to(device).eval()
     mean = torch.tensor(state["mean"], device=device).view(1, 4, 1, 1)
@@ -353,7 +358,7 @@ def main() -> int:
         args.split,
         scene_root,
         aef_root=aef_root,
-        aef_mode=aef_mode,
+        aef_mode=aef_mode if use_embedding else "none",
         aef_year=aef_year,
         aef_size=aef_size,
         chip=chip_size,
@@ -369,7 +374,7 @@ def main() -> int:
     with torch.no_grad():
         for batch in loader:
             image = normalise(batch["image"].to(device).float(), mean, std)
-            aef_codes = batch["aef"].to(device) if arm == "R" else None
+            aef_codes = batch["aef"] if use_embedding else None
             logits = predict_logits(encoder, model, image, aef_codes, arm=arm, device=device)
             pred = logits.argmax(dim=1).cpu().numpy()
             target = batch["label"].numpy()
@@ -403,9 +408,10 @@ def main() -> int:
         "stride": stride,
         "aef_size": aef_size,
         "aef_levels": list(aef_levels) if arm == "R" else None,
-        "embedding_source": embedding_source if arm == "R" else None,
-        "embedding_dims": embedding_dims if arm == "R" else None,
-        "embedding_pool": embedding_pool if arm == "R" else None,
+        "embedding_source": embedding_source if use_embedding else None,
+        "embedding_dims": embedding_dims if use_embedding else None,
+        "embedding_pool": embedding_pool if use_embedding else None,
+        "embedding_root": str(aef_root) if use_embedding else None,
         "chips_scored": chips_scored,
         "checkpoint_sha256": digest,
         "manifest_sha256": manifest_digest,

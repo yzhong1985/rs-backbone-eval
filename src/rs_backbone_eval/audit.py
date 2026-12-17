@@ -33,6 +33,9 @@ T8_AEF_WINDOW = "69c5922"  # T8 R: AEF corner windows were read as x/y/w/h
 T8_AEF_ORIENT = "27971b3"  # T8 R: AEF was resized from the bbox, losing chip orientation
 T8_512_FILTER = "bf4d9e7"  # T8 512: filter statistics switched to the raw label window
 T8_TRAIN_ORDER = "b14b06e"  # T8: arm-independent training shuffle (sample order)
+T8_RESIDUAL_BASE = (
+    "c8435fea1fe2d605de1d90cf1f3a04e9041f9266"  # T8 residual: strict FT-B0 base provenance
+)
 T8_GID5_SCORE = "f8b603c"  # T8 GID-5: five-class macro without the ignore bucket
 NORM_DECISION = "a808302"  # T9/T10: declared (LIM: ImageNet) normalization, seed-independent
 T11_TIME = "a948b6c"  # T11: day-offset time positions, AnySat UPerNet decoder, step counts
@@ -199,6 +202,12 @@ def required_fixes(task: str, model: str, regime: str, protocol: str | None = No
         # with the pre-fix seeds (review 2026-12-09 round 6). New protocol ids
         # (variants, FT pair, e100) have no pre-fix runs and stay out of scope.
         fixes.append(T8_TRAIN_ORDER)
+    if task == "T8" and protocol and str(protocol).startswith("lim_t8_residual"):
+        # Residual protocols load a frozen FT-B0 checkpoint. c8435fe added the
+        # base protocol/seed/manifest/audit/hash validation, so residual training
+        # records from before it (including the dirty AEF64 pilot) are stale and
+        # may not be presented as comparable residual results (review 2026-12-17 P1).
+        fixes.append(T8_RESIDUAL_BASE)
     if task in {"T9", "T10"}:
         # Before a808302 the T9/T10 workers normalised with statistics sampled
         # per run seed (so the seeds of one cell saw different inputs) and LIM

@@ -196,7 +196,7 @@ def main() -> int:
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     steps = args.epochs * max(1, len(codes) // args.batch_size)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=steps)
-    best, best_epoch = -1.0, 0
+    best, best_epoch, best_state = -1.0, 0, None
     for epoch in range(args.epochs):
         model.train()
         order = torch.randperm(len(codes))
@@ -222,6 +222,14 @@ def main() -> int:
             print(f"epoch {epoch + 1}: val mIoU {miou:.4f}")
             if miou > best:
                 best, best_epoch = miou, epoch + 1
+                best_state = {
+                    key: value.detach().cpu().clone() for key, value in model.state_dict().items()
+                }
+    if best_state is None:
+        raise RuntimeError("the probe never selected a validation checkpoint")
+    # Score the validation-selected weights, not the final epoch's weights
+    # (review 2026-12-17 P2).
+    model.load_state_dict(best_state)
     print(f"best val {best:.4f} at epoch {best_epoch}")
 
     model.eval()
