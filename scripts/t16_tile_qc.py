@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Per-tile QC for T16 (Hebei forestry): fill / white / black / label fractions.
+
+Run with the LIM worker environment (needs Pillow + rasterio, like the T8/T15
+diagnostic scripts):
+
+    workers/lim/.venv/bin/python scripts/t16_tile_qc.py
+
+Writes ``data_root/derived/hebei-forestry/tile_qc.json``. The control-plane
+manifest builder reads this file to drop tiles that sit outside the source
+mosaic footprint (large pure-black / pure-white fill areas).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+RAW_DIR = "hebei-forestry"
+REGIONS = ("neiqiu", "zhangbei")
+WHITE_THRESHOLD = 235
+BLACK_THRESHOLD = 5
+
+
+def tile_qc(args: tuple[str, int, str]) -> tuple[str, dict]:
+    data_root, tid, region = args
+    root = Path(data_root) / "raw" / RAW_DIR / region
+    imgp = root / "Images" / f"{tid:08d}.tif"
+    mskp = root / "Masks" / f"{tid:08d}.png"
+    img = np.asarray(Image.open(imgp).convert("RGB"))
+    mask = np.asarray(Image.open(mskp))
+    white = float((img.min(axis=2) >= WHITE_THRESHOLD).mean())
+    black = float((img.max(axis=2) <= BLACK_THRESHOLD).mean())
+    total = float(mask.size)
+    c0 = float((mask == 0).sum())
+    c1 = float((mask == 1).sum())
+    c2 = float((mask == 2).sum())
+    return f"{region}/{tid:08d}", {
+        "white_fraction": round(white, 6),
+        "black_fraction": round(black, 6),
+        "fill_fraction": round(max(white, black), 6),
+        "c0_fraction": round(c0 / total, 6),
+        "c1_fraction": round(c1 / total, 6),
+        "c2_fraction": round(c2 / total, 6),
+        "fg_fraction": round((c1 + c2) / total, 6),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data-root", type=Path, default=Path("/geodata/rs-eval/data"))
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--workers", type=int, default=8)
+    args = parser.parse_args()
+    raw = args.data_root / "raw" / RAW_DIR
+    jobs = []
+    for region in REGIONS:
+        for p in sorted((raw / region / "Images").glob("*.tif")):
+            jobs.append((str(args.data_root), int(p.stem), region))
+    if not jobs:
+        raise SystemExit(f"no tiles under {raw}")
+    out_path = args.out or args.data_root / "derived" / RAW_DIR / "tile_qc.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tiles: dict[str, dict] = {}
+    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+        for key, value in pool.map(tile_qc, jobs, chunksize=64):
+            tiles[key] = value
+    payload = {
+        "generated_by": "scripts/t16_tile_qc.py",
+        "tile_size": [1024, 1024],
+        "white_threshold": WHITE_THRESHOLD,
+        "black_threshold": BLACK_THRESHOLD,
+        "tiles": dict(sorted(tiles.items())),
+    }
+    out_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    print(f"wrote {out_path} ({len(tiles)} tiles)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

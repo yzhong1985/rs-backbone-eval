@@ -1,0 +1,35 @@
+task_id: T16
+application: Forestry classification (乔木 / 灌木 / background, Hebei; high-resolution RGB)
+dataset_id: Hebei-Forestry
+family: segmentation
+sensor: optical-rgb
+time_steps: 1
+bands: [RED, GREEN, BLUE]
+# 0 = background / non-forest, 1 = 乔木 (tree), 2 = 灌木 (shrub)
+num_outputs: 3
+ignore_index: null
+background_class: 0
+primary_metric:
+  name: mean_iou
+  direction: maximize
+official_config_url: internal://hebei_forestry/林地多分类
+allowed_splits: [train, validation, test]
+required_splits: [train, validation, test]
+notes:
+  updated: 2026-12-22
+  summary: "河北林草林地多分类：内丘 3585 + 张北 5780 个 1024×1024 RGB 瓦片，3 类（背景/乔木/灌木）；无官方 split，按 6×6 瓦片空间块 70/15/15 划分。"
+  findings:
+    - "内丘：3585 块，约 0.45 m（南北 0.50 m × 东西 0.40 m），EPSG:4326；背景 55.2% / 乔木 10.9% / 灌木 33.9%。"
+    - "张北：5780 块，约 0.81 m（南北 0.93 m × 东西 0.70 m），EPSG:4326；背景 76.1% / 乔木 11.5% / 灌木 12.4%。"
+    - "全部 9365 块均为 1024×1024、3 波段 uint8、EPSG:4326；图像与掩膜文件名一一对应，无损坏文件、无全空掩膜。"
+    - "瓦片是规则无重叠网格：内丘占 150×61 格中的 3585 格（约 60.7×30.7 km），张北占 148×72 格中的 5780 格（约 105.5×67.8 km）；相邻瓦片共享边界，随机按瓦片切分会有空间泄漏。"
+    - "张北有 426 块 >10% 近白像元（225 块 >50%），内丘有 292 块 >10% 近黑像元（150 块 >50%）；这些是影像镶嵌范围外的空白填充，集中在网格边缘。"
+    - "构建 manifest 时按 derived/hebei-forestry/tile_qc.json 剔除 fill>10% 的 771 块，保留 8594 块（内丘 3293 + 张北 5301），并记录 valid_fraction = 1 - fill。"
+    - "保留块中背景 67.4% / 乔木 11.3% / 灌木 21.3%；无空掩膜，但有 460 块前景（1+2）占比 <1%。"
+  caveats:
+    - "无官方 train/validation/test split；当前按 6×6 瓦片空间块（group_id=region_b{row}_{col}）用 seed 17 做 70/15/15 划分，块间仍相邻，属于块级隔离而非空间独立。"
+    - "两区分辨率、类别比例和影像来源差异明显（内丘约 0.45 m、灌木多；张北约 0.81 m、背景多），合并评估时需按 region 分层看结果。"
+    - "数据方未提供传感器/拍摄时间；sensor 暂记为 optical-rgb，影像只有 RGB、无 NIR，与 10–30 m 卫星预训练主干存在尺度和波段差异。"
+    - "内丘 PNG 调色板把 1/2 的颜色对调（1=绿、2=红），张北与 .sda 是 1=乔木红、2=灌木绿；当前按像素索引 1=乔木、2=灌木 解释，建议向数据方确认。"
+    - ".sda 元数据只描述了张北（image_count 5780），其中 1/2 类的 pixel_count 与实际掩膜统计不一致（背景数完全一致），影像均值/方差也与实际不符，不能直接引用 .sda 统计。"
+    - "原始 .sda/压缩包保存在 raw/hebei-forestry/archives/，解压后的数据在 raw/hebei-forestry/{neiqiu,zhangbei}/；manifest 构建需要先运行 scripts/t16_tile_qc.py 生成 QC 文件。"

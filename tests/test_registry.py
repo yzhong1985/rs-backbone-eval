@@ -23,6 +23,7 @@ def test_registry_contains_expected_matrix() -> None:
         "T13",
         "T14",
         "T15",
+        "T16",
         "T1",
         "T1S",
         "T2",
@@ -265,7 +266,7 @@ def test_registry_contains_expected_matrix() -> None:
 # the allow-list explicitly rather than by accident.
 # T14 (SpaceNet 7) uses Planet monthly basemaps, which are visual RGB only, so
 # it is RGB-only by its source data, not by omission.
-RGB_ONLY_TASKS = {"T9", "T10", "T14", "T15"}
+RGB_ONLY_TASKS = {"T9", "T10", "T14", "T15", "T16"}
 
 
 def test_all_other_tasks_use_non_rgb_bands() -> None:
