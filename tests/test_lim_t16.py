@@ -50,7 +50,7 @@ def _write_tile(root: Path, sample_id: str = "neiqiu_00000001") -> dict:
     label[0:512, 0:512] = 1
     label[512:1024, 0:1024] = 2
     Image.fromarray(label, mode="L").save(label_path)
-    aef_dir = root / "derived" / "t16-aef2017"
+    aef_dir = root / "derived" / "t16-aef2024"
     aef_dir.mkdir(parents=True, exist_ok=True)
     codes = np.zeros((64, 64, 64), dtype=np.int8)
     for row in range(64):
@@ -62,7 +62,7 @@ def _write_tile(root: Path, sample_id: str = "neiqiu_00000001") -> dict:
         aef_dir / f"{sample_id}.npz",
         codes=codes,
         valid_share=np.float32(1.0),
-        year=np.int16(2017),
+        year=np.int16(2024),
         aef_size=np.int16(64),
     )
     return {
@@ -86,6 +86,11 @@ def test_protocols_registered_and_mapped() -> None:
         "lim_t16_frozen_aef",
         "lim_t16_finetune",
         "lim_t16_finetune_aef",
+        "lim_t16_frozen_lr1e4",
+        "lim_t16_frozen_lr3e3",
+        "lim_t16_finetune_lr1e5",
+        "lim_t16_finetune_lr1e4",
+        "lim_t16_finetune_lr2e4",
     }
     for name in t16.PROTOCOLS:
         assert name in protocols
@@ -94,8 +99,21 @@ def test_protocols_registered_and_mapped() -> None:
         assert protocols[name].panel == "diagnostic"
         assert protocols[name].seeds == [17, 42, 73]
     assert "T16" in TASK_IDS and TASK_PROTOCOLS["T16"] == set(t16.PROTOCOLS)
-    assert protocols["lim_t16_frozen_aef"].aef_year == 2017
+    assert protocols["lim_t16_frozen_aef"].aef_year == 2024
+    assert protocols["lim_t16_finetune_aef"].aef_year == 2024
     assert protocols["lim_t16_finetune_aef"].train_backbone is True
+    # Seed-17 LR sweep arms keep the base recipe, changing one LR axis only.
+    assert protocols["lim_t16_frozen_lr1e4"].learning_rate == pytest.approx(0.0001)
+    assert protocols["lim_t16_frozen_lr3e3"].learning_rate == pytest.approx(0.003)
+    assert protocols["lim_t16_frozen_lr1e4"].train_backbone is False
+    for name, backbone_lr in (
+        ("lim_t16_finetune_lr1e5", 0.00001),
+        ("lim_t16_finetune_lr1e4", 0.0001),
+        ("lim_t16_finetune_lr2e4", 0.0002),
+    ):
+        assert protocols[name].train_backbone is True
+        assert protocols[name].learning_rate == pytest.approx(0.001)
+        assert protocols[name].backbone_learning_rate == pytest.approx(backbone_lr)
 
 
 def test_dataset_reads_crop_and_aligned_aef(tmp_path: Path) -> None:
@@ -172,7 +190,7 @@ def test_score_tiles_reports_three_class_and_region_metrics(tmp_path: Path) -> N
         return logits
 
     metrics, groups = t16.score_tiles(
-        [row], tmp_path, predict, with_aef=False, batch=2, aef_year=2017
+        [row], tmp_path, predict, with_aef=False, batch=2, aef_year=2024
     )
     # label: top-left 512x512 = class 1, bottom half = class 2, top-right = class 0;
     # predicting background everywhere gives IoU 0.25 (class 0) + 0 + 0.

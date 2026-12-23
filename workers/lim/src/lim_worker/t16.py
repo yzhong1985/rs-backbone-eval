@@ -7,13 +7,13 @@ Four protocols share the T13 recipe (512 px windows, effective batch 8,
 protocol               arm    note
 =====================  =====  ===========================================
 lim_t16_frozen         B0     frozen LIM + UPerNet head, image only
-lim_t16_frozen_aef     R      same, + AEF 2017 AdaLN-Zero deep injection
+lim_t16_frozen_aef     R      same, + AEF 2024 AdaLN-Zero deep injection
 lim_t16_finetune       B0     full fine-tune of LIM + head, image only
-lim_t16_finetune_aef   R      full fine-tune + AEF 2017 AdaLN-Zero
+lim_t16_finetune_aef   R      full fine-tune + AEF 2024 AdaLN-Zero
 =====================  =====  ===========================================
 
 AEF is extracted per 1024 px tile as a 64x64 grid of int8 codes
-(``data_root/derived/t16-aef2017/<sample_id>.npz``); a 512 px training/eval
+(``data_root/derived/t16-aef2024/<sample_id>.npz``); a 512 px training/eval
 window reads the exact 32x32 sub-grid, which matches the stride-16 feature
 level.  Each 1024 tile is evaluated with four non-overlapping 512 windows and
 the logits are stitched before scoring; the primary metric is 3-class mIoU
@@ -74,7 +74,7 @@ TILE = 1024
 CROP = 512
 AEF_SIZE = 64
 AEF_CROP = 32
-AEF_YEAR = 2017
+AEF_YEAR = 2024
 AEF_FILL = -128
 
 PROTOCOLS: dict[str, dict] = {
@@ -87,6 +87,12 @@ PROTOCOLS: dict[str, dict] = {
         "inject": "adaln",
         "finetune": True,
     },
+    # Seed-17 LR sweep arms (diagnostic; see docs/design/T16_河北林草_LR扫描预声明_2026-12-23.md).
+    "lim_t16_frozen_lr1e4": {"arm": "B0"},
+    "lim_t16_frozen_lr3e3": {"arm": "B0"},
+    "lim_t16_finetune_lr1e5": {"arm": "B0", "finetune": True},
+    "lim_t16_finetune_lr1e4": {"arm": "B0", "finetune": True},
+    "lim_t16_finetune_lr2e4": {"arm": "B0", "finetune": True},
 }
 T16_PROTOCOLS = PROTOCOLS
 FINETUNE_ARMS = ("B0", "R")

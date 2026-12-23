@@ -9,11 +9,17 @@ diagnostic scripts):
 Writes ``data_root/derived/hebei-forestry/tile_qc.json``. The control-plane
 manifest builder reads this file to drop tiles that sit outside the source
 mosaic footprint (large pure-black / pure-white fill areas).
+
+Every tile entry also records ``mask_sha256`` / ``image_sha256``: the builder
+refuses to trust QC numbers (fill, label classes) whose recorded hash no
+longer matches the file on disk (review P2 2026-12-23: a swapped mask must
+not sail through on stale QC).
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -25,6 +31,14 @@ RAW_DIR = "hebei-forestry"
 REGIONS = ("neiqiu", "zhangbei")
 WHITE_THRESHOLD = 235
 BLACK_THRESHOLD = 5
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def tile_qc(args: tuple[str, int, str]) -> tuple[str, dict]:
@@ -53,6 +67,8 @@ def tile_qc(args: tuple[str, int, str]) -> tuple[str, dict]:
         "c1_fraction": round(c1 / total, 6),
         "c2_fraction": round(c2 / total, 6),
         "fg_fraction": round((c1 + c2) / total, 6),
+        "mask_sha256": _file_sha256(mskp),
+        "image_sha256": _file_sha256(imgp),
     }
 
 

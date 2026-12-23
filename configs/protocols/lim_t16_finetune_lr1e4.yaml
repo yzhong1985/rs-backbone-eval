@@ -1,0 +1,17 @@
+protocol_id: lim_t16_finetune_lr1e4
+# T16 FT-B0 full fine-tune learning-rate sweep (seed 17 only; see
+# docs/design/T16_河北林草_LR扫描预声明_2026-12-23.md). Backbone LR 1e-4 vs
+# the baseline 5e-5; head LR stays 1e-3; recipe otherwise identical to
+# lim_t16_finetune. Diagnostic sweep track HFL, never a headline cell.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+seeds: [17, 42, 73]
+learning_rate: 0.001
+backbone_learning_rate: 0.0001
+epochs: 20
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T16]

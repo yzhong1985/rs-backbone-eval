@@ -1,14 +1,15 @@
 protocol_id: lim_t16_frozen_aef
-# T16 frozen + AEF 2017 AdaLN-Zero injection at the two deep LIM levels
+# T16 frozen + AEF 2024 AdaLN-Zero injection at the two deep LIM levels
 # (stride 16/32). Same frozen encoder/head recipe and budget as lim_t16_frozen;
-# only the AEF branch is added. AEF 2017 is a temporal-mismatch teacher (T16 has
-# no acquisition dates); panel: diagnostic.
+# only the AEF branch is added. T16 imagery is from 2024 (confirmed by the
+# data provider), so AEF 2024 is the temporally matched teacher; panel:
+# diagnostic.
 regime: frozen_probe
 train_backbone: false
 train_head: true
 train_input_adapter: false
 panel: diagnostic
-aef_year: 2017
+aef_year: 2024
 seeds: [17, 42, 73]
 learning_rate: 0.001
 epochs: 20

@@ -1,0 +1,132 @@
+"""Synthetic checks for the T16 AEF 2024 extractor (review P2 fixes 2026-12-23).
+
+Skipped where rasterio is absent (root env); raster IO lives in worker envs.
+Covers:
+
+* cache identity: an existing ``.npz`` is reused only while the source COG
+  identity (path/size/mtime), year, grid and tile transform match; replacing
+  the COG content forces a re-extract instead of returning stale codes;
+* NoData join: a cell read as NoData from an earlier overlapping COG does not
+  claim the cell, so a later COG can still fill it.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("rasterio")
+import rasterio  # noqa: E402
+from rasterio.transform import from_origin  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "t16_aef_extract.py"
+WEST, NORTH = 114.0, 37.0
+COG_RES = 1e-4  # degrees; one COG pixel per 16 px of the 1024 tile
+TILE_PX = 6.25e-6  # 1024 px * 6.25e-6 = 64 cells * 1e-4 deg
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("t16_aef_extract", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def write_cog(path: Path, value: int) -> None:
+    data = np.full((64, 64, 64), value, dtype=np.int8)
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=64,
+        height=64,
+        count=64,
+        dtype="int8",
+        crs="EPSG:4326",
+        transform=from_origin(WEST, NORTH, COG_RES, COG_RES),
+    ) as dst:
+        dst.write(data)
+
+
+def tile_row(sample_id: str = "neiqiu_00000001") -> dict:
+    return {
+        "task_id": "T16",
+        "sample_id": sample_id,
+        "transform": [TILE_PX, 0.0, WEST, 0.0, -TILE_PX, NORTH],
+        "window": [0, 0, 1024, 1024],
+    }
+
+
+def extract(module, cogs: list[Path], out_dir: Path, row: dict, *, force: bool = False) -> dict:
+    module._DS.clear()
+    infos = [module._cog_info(path) for path in cogs]
+    module._init_worker(infos, str(out_dir), 2024, 64, force)
+    return module._extract_one(row)
+
+
+def test_cache_is_bound_to_source_cog_identity(tmp_path: Path) -> None:
+    module = load_module()
+    cog = tmp_path / "zone.tiff"
+    write_cog(cog, 19)
+    out = tmp_path / "out"
+    out.mkdir()
+    row = tile_row()
+
+    first = extract(module, [cog], out, row)
+    assert not first.get("skipped")
+    with np.load(out / f"{row['sample_id']}.npz") as payload:
+        assert payload["year"] == 2024
+        assert int(np.unique(payload["codes"])[0]) == 19
+        assert payload["transform"].tolist() == row["transform"]
+
+    second = extract(module, [cog], out, row)
+    assert second.get("skipped") is True
+
+    # Replace the COG bytes in place (same filename): the cached grid must be
+    # treated as stale and re-extracted, not returned as the old value 19.
+    write_cog(cog, 44)
+    stat = cog.stat()
+    os.utime(cog, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    third = extract(module, [cog], out, row)
+    assert not third.get("skipped")
+    with np.load(out / f"{row['sample_id']}.npz") as payload:
+        assert int(np.unique(payload["codes"])[0]) == 44
+
+    # Changing the tile transform invalidates the grid as well.
+    row2 = dict(row, transform=[TILE_PX, 0.0, WEST + 0.01, 0.0, -TILE_PX, NORTH])
+    infos = [module._cog_info(cog)]
+    module._init_worker(infos, str(out), 2024, 64, False)
+    current, _ = module._npz_is_current(out / f"{row['sample_id']}.npz", row2, infos, 2024, 64)
+    assert current is False
+
+
+def test_nodata_from_earlier_cog_does_not_block_later_valid_cog(tmp_path: Path) -> None:
+    module = load_module()
+    empty = tmp_path / "empty.tiff"
+    valid = tmp_path / "valid.tiff"
+    write_cog(empty, -128)
+    write_cog(valid, 44)
+    row = tile_row()
+
+    out = tmp_path / "out_a"
+    out.mkdir()
+    result = extract(module, [empty, valid], out, row)
+    assert not result.get("skipped")
+    assert result["valid_share"] == pytest.approx(1.0)
+    with np.load(out / f"{row['sample_id']}.npz") as payload:
+        assert payload["valid_share"] == pytest.approx(1.0)
+        assert int(np.unique(payload["codes"])[0]) == 44
+
+    # When the valid COG comes first, later NoData must not overwrite it.
+    out_b = tmp_path / "out_b"
+    out_b.mkdir()
+    result_b = extract(module, [valid, empty], out_b, row)
+    assert result_b["valid_share"] == pytest.approx(1.0)
+    with np.load(out_b / f"{row['sample_id']}.npz") as payload:
+        assert int(np.unique(payload["codes"])[0]) == 44

@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 
 from rs_backbone_eval.data.datasets import builder_for
-from rs_backbone_eval.data.datasets.hebei_forestry import MAX_FILL_FRACTION
-from rs_backbone_eval.data.datasets.sen1floods11 import ManifestBuildError
+from rs_backbone_eval.data.datasets.hebei_forestry import MAX_FILL_FRACTION, _png_unique_values
+from rs_backbone_eval.data.datasets.sen1floods11 import ManifestBuildError, file_sha256
 from rs_backbone_eval.data.sequence import validate_sample
 from rs_backbone_eval.registry import Registry
 
@@ -82,6 +82,34 @@ def write_png_gray(
         b"\x89PNG\r\n\x1a\n"
         + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
         + _png_chunk(b"IDAT", zlib.compress(bytes(rows)))
+        + _png_chunk(b"IEND", b"")
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+
+
+def write_png_gray16_sub(path: Path, width: int = 64, height: int = 8) -> None:
+    """16-bit grayscale PNG (filter type 1 / Sub) with values 1 (top) and 2 (bottom).
+
+    With ``bpp = 2`` the Sub filter reconstructs the 16-bit samples; decoding
+    with the RGB/8-bit ``bpp = 1`` would read 0x0101 = 257 instead (review P3
+    2026-12-23).
+    """
+    row_bytes = width * 2
+    raw = bytearray()
+    for y in range(height):
+        value = 1 if y < height // 2 else 2
+        row = bytearray(struct.pack(">H", value)) * width
+        filtered = bytearray(row_bytes)
+        for i in range(row_bytes):
+            left = row[i - 2] if i >= 2 else 0
+            filtered[i] = (row[i] - left) & 0xFF
+        raw.append(1)  # filter type Sub
+        raw.extend(filtered)
+    payload = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 16, 0, 0, 0, 0))
+        + _png_chunk(b"IDAT", zlib.compress(bytes(raw)))
         + _png_chunk(b"IEND", b"")
     )
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -189,7 +217,10 @@ def test_builder_rejects_illegal_mask_class_from_qc_and_png(tmp_path: Path) -> N
     root = fake_dataset(tmp_path)
     qc_path = root / "derived" / "hebei-forestry" / "tile_qc.json"
     payload = json.loads(qc_path.read_text(encoding="utf-8"))
-    payload["tiles"]["neiqiu/00000000"]["label_classes"] = [0, 1, 2, 3]
+    mask = root / "raw" / "hebei-forestry" / "neiqiu" / "Masks" / "00000000.png"
+    payload["tiles"]["neiqiu/00000000"].update(
+        {"label_classes": [0, 1, 2, 3], "mask_sha256": file_sha256(mask)}
+    )
     qc_path.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ManifestBuildError, match="illegal mask class"):
         builder_for("Hebei-Forestry")(root, _task())
@@ -224,3 +255,53 @@ def test_builder_rejects_inconsistent_fill_and_filters_both_fills(tmp_path: Path
     samples = builder_for("Hebei-Forestry")(root, _task())
     assert "neiqiu_00000000" not in {sample.sample_id for sample in samples}
     assert len(samples) == 24 - 1
+
+
+def test_builder_binds_qc_stats_to_current_mask_and_image(tmp_path: Path) -> None:
+    root = fake_dataset(tmp_path)
+    mask = root / "raw" / "hebei-forestry" / "neiqiu" / "Masks" / "00000000.png"
+    image = root / "raw" / "hebei-forestry" / "neiqiu" / "Images" / "00000000.tif"
+    write_png_gray(mask)
+    qc_path = root / "derived" / "hebei-forestry" / "tile_qc.json"
+    payload = json.loads(qc_path.read_text(encoding="utf-8"))
+    entry = payload["tiles"]["neiqiu/00000000"]
+    entry.update({"mask_sha256": file_sha256(mask), "image_sha256": file_sha256(image)})
+    qc_path.write_text(json.dumps(payload), encoding="utf-8")
+    # Bound QC matching the files on disk builds fine.
+    assert len(builder_for("Hebei-Forestry")(root, _task())) == 24
+
+    # Swap the mask for an illegal-class PNG; the stale QC must not pass it.
+    write_png_gray(mask, bad_value=3)
+    with pytest.raises(ManifestBuildError, match="mask no longer matches tile QC"):
+        builder_for("Hebei-Forestry")(root, _task())
+
+    # Restore a valid mask and hash, then replace the image bytes: stale fill
+    # stats must be rejected as well.
+    write_png_gray(mask)
+    entry["mask_sha256"] = file_sha256(mask)
+    qc_path.write_text(json.dumps(payload), encoding="utf-8")
+    image.write_bytes(image.read_bytes() + b"\0")
+    with pytest.raises(ManifestBuildError, match="image no longer matches tile QC"):
+        builder_for("Hebei-Forestry")(root, _task())
+
+
+def test_builder_ignores_unbound_legacy_label_classes_and_decodes_png(tmp_path: Path) -> None:
+    root = fake_dataset(tmp_path)
+    qc_path = root / "derived" / "hebei-forestry" / "tile_qc.json"
+    payload = json.loads(qc_path.read_text(encoding="utf-8"))
+    entry = payload["tiles"]["neiqiu/00000000"]
+    entry["label_classes"] = [0, 1, 2]  # stale QC class list, no mask_sha256 binding
+    entry.pop("mask_sha256", None)
+    qc_path.write_text(json.dumps(payload), encoding="utf-8")
+    write_png_gray(
+        root / "raw" / "hebei-forestry" / "neiqiu" / "Masks" / "00000000.png",
+        bad_value=3,
+    )
+    with pytest.raises(ManifestBuildError, match="illegal mask class"):
+        builder_for("Hebei-Forestry")(root, _task())
+
+
+def test_png16_sub_filter_decodes_with_two_byte_pixels(tmp_path: Path) -> None:
+    png = tmp_path / "mask16.png"
+    write_png_gray16_sub(png)
+    assert _png_unique_values(png) == {1, 2}

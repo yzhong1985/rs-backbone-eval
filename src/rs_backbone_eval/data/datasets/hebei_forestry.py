@@ -119,6 +119,11 @@ def _png_unique_values(path: Path) -> set[int] | None:
         raise ManifestBuildError(
             f"{path}: PNG payload size {len(raw)} != {height * (1 + row_bytes)}"
         )
+    # PNG byte-filters reference the left neighbour at ``bpp`` bytes per pixel,
+    # not at 1 byte: for 16-bit grayscale ``bpp`` is 2, and using 1 mixes the
+    # high/low bytes of every pixel (a legal class 1 is reconstructed as 257;
+    # review P3 2026-12-23).
+    bpp = 2 if (color_type == 0 and bit_depth == 16) else 1
     values: set[int] = set()
     previous = bytearray(row_bytes)
     for row in range(height):
@@ -128,18 +133,18 @@ def _png_unique_values(path: Path) -> set[int] | None:
         if filter_type == 0:
             pass
         elif filter_type == 1:
-            for i in range(1, row_bytes):
-                line[i] = (line[i] + line[i - 1]) & 0xFF
+            for i in range(bpp, row_bytes):
+                line[i] = (line[i] + line[i - bpp]) & 0xFF
         elif filter_type == 2:
             for i in range(row_bytes):
                 line[i] = (line[i] + previous[i]) & 0xFF
         elif filter_type == 3:
             for i in range(row_bytes):
-                left = line[i - 1] if i else 0
+                left = line[i - bpp] if i >= bpp else 0
                 line[i] = (line[i] + ((left + previous[i]) >> 1)) & 0xFF
         elif filter_type == 4:
             for i in range(row_bytes):
-                left = line[i - 1] if i else 0
+                left = line[i - bpp] if i >= bpp else 0
                 up = previous[i]
                 upper_left = previous[i - 1] if i else 0
                 estimate = left + up - upper_left
@@ -165,11 +170,35 @@ def _png_unique_values(path: Path) -> set[int] | None:
 
 
 def _validate_label_classes(key: str, mask: Path, tile_qc: dict) -> None:
+    """Reject masks with values outside 0/1/2.
+
+    ``label_classes`` from tile QC is only trusted when the QC entry also
+    records ``mask_sha256`` and it matches the mask on disk: a swapped mask
+    must not sail through on stale QC (review P2 2026-12-23). QC entries
+    without the hash fall back to decoding the PNG here.
+    """
+    recorded = tile_qc.get("mask_sha256")
     classes = tile_qc.get("label_classes")
+    if recorded is not None:
+        if not isinstance(recorded, str):
+            raise ManifestBuildError(f"{key}: tile QC mask_sha256 must be a hex string")
+        if file_sha256(mask) != recorded:
+            raise ManifestBuildError(
+                f"{key}: mask no longer matches tile QC (sha256 {recorded[:12]}...); "
+                "rerun scripts/t16_tile_qc.py before building the manifest"
+            )
     if classes is not None:
-        if not isinstance(classes, list) or not all(isinstance(v, int) for v in classes):
-            raise ManifestBuildError(f"{key}: tile QC label_classes must be a list of integers")
-        illegal = sorted(set(classes) - ALLOWED_LABEL_VALUES)
+        if recorded is None:
+            # Legacy QC with label_classes but no binding hash: the field may
+            # describe a different mask file, so decode the actual PNG instead.
+            values = _png_unique_values(mask)
+            if values is None:
+                return
+            illegal = sorted(values - ALLOWED_LABEL_VALUES)
+        else:
+            if not isinstance(classes, list) or not all(isinstance(v, int) for v in classes):
+                raise ManifestBuildError(f"{key}: tile QC label_classes must be a list of integers")
+            illegal = sorted(set(classes) - ALLOWED_LABEL_VALUES)
     else:
         values = _png_unique_values(mask)
         if values is None:
@@ -279,6 +308,18 @@ def build_hebei_forestry_manifest(data_root: Path, task_spec: TaskSpec) -> list[
             fill = float(tile_qc.get("fill_fraction", float("nan")))
             if not (0.0 <= fill <= 1.0):
                 raise ManifestBuildError(f"{key}: invalid tile QC fill_fraction {fill!r}")
+            # Bind fill/class stats to the current image bytes as well: a
+            # replaced image invalidates the fill measurements (review P2).
+            recorded_image = tile_qc.get("image_sha256")
+            if recorded_image is not None:
+                if not isinstance(recorded_image, str):
+                    raise ManifestBuildError(f"{key}: tile QC image_sha256 must be a hex string")
+                if file_sha256(image) != recorded_image:
+                    raise ManifestBuildError(
+                        f"{key}: image no longer matches tile QC (sha256 "
+                        f"{recorded_image[:12]}...); rerun scripts/t16_tile_qc.py "
+                        "before building the manifest"
+                    )
             white = tile_qc.get("white_fraction")
             black = tile_qc.get("black_fraction")
             if white is not None and black is not None:

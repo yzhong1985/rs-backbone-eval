@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract AEF 2017 embeddings onto the T16 (Hebei forestry) tile grids.
+"""Extract AEF annual embeddings onto the T16 (Hebei forestry) tile grids.
 
 Every T16 tile is 1024x1024 in EPSG:4326; we sample the 64 AEF channels on a
 fixed ``64 x 64`` grid of cell centres covering the tile and write one compact
@@ -9,16 +9,25 @@ fixed ``64 x 64`` grid of cell centres covering the tile and write one compact
     valid_share  float32             share of cells with all 64 bands valid
     year         int16
     aef_size     int16
+    cog_ids      str                  source COG path:size:mtime identities
+    transform    float64[6]           tile affine the grid was sampled on
+    window       int64[4]             tile pixel window the grid covers
 
-AEF is stored in 10 m UTM zone 50N COGs (south-up); the local COGs are read
-with nearest sampling at the projected cell centres.  AEF 2017 is the T8
-teacher year; T16 has no acquisition dates, so the temporal mismatch caveat is
-the same as T8/T15.
+AEF is stored in 10 m UTM COGs (south-up, per-zone CRS in the path, e.g.
+``49N`` / ``50N``); the local COGs are read with nearest sampling at the
+projected cell centres, each COG in its own CRS.  NoData read from one COG
+does not claim a cell: a later overlapping COG can still fill it (review P2
+2026-12-23).  An existing ``.npz`` is only reused when its recorded source
+COG set, year, size and tile transform match the current request (review P2
+2026-12-23: stale caches must not shadow a changed source).
+
+T16 imagery is from 2024 (confirmed by the data provider), so the default
+teacher year here is 2024 — temporally matched, not a mismatch diagnostic.
 
 Run in a worker environment with rasterio (the LIM or Prithvi venv)::
 
     workers/prithvi/.venv/bin/python scripts/t16_aef_extract.py \\
-        --tiles /home/yzhong/rs-eval-cache/t16-aef2017/tiles
+        --tiles /home/yzhong/rs-eval-cache/t16-aef2024/tiles
 """
 
 from __future__ import annotations
@@ -36,13 +45,14 @@ from rasterio.windows import Window
 
 AEF_DIM = 64
 AEF_SIZE = 64
-AEF_CRS = "EPSG:32650"
 NODATA = -128
 DEFAULT_DATA_ROOT = Path("/geodata/rs-eval/data")
 DEFAULT_MANIFEST = Path(
     "/geodata/rs-eval/data/manifests/T16/"
     "4f57240654542020051eb4254a6fe4e426e9e45f6f15b55c2fe69bda46fc51ed.jsonl"
 )
+DEFAULT_TILES = Path("/home/yzhong/rs-eval-cache/t16-aef2024/tiles")
+DEFAULT_YEAR = 2024
 
 _WORKER: dict = {}
 _DS: dict[str, rasterio.DatasetReader] = {}
@@ -63,9 +73,10 @@ def _init_worker(cogs: list[dict], out_dir: str, year: int, aef_size: int, force
 
 
 def _cog_info(path: Path) -> dict:
+    stat = path.stat()
     with rasterio.open(path) as ds:
-        if str(ds.crs) != AEF_CRS:
-            raise ValueError(f"{path}: expected {AEF_CRS}, got {ds.crs}")
+        if ds.crs is None:
+            raise ValueError(f"{path}: COG has no CRS; UTM zone must be in the path")
         if ds.count != AEF_DIM:
             raise ValueError(f"{path}: expected {AEF_DIM} bands, got {ds.count}")
         t = ds.transform
@@ -73,6 +84,11 @@ def _cog_info(path: Path) -> dict:
         ys = [t.f, t.f + t.e * ds.height]
         return {
             "path": str(path),
+            "name": path.name,
+            # A replaced/re-written COG invalidates cached features even when
+            # it keeps the same filename (review P2 2026-12-23).
+            "id": f"{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}",
+            "crs": str(ds.crs),
             "width": ds.width,
             "height": ds.height,
             "x0": t.c,
@@ -86,6 +102,31 @@ def _cog_info(path: Path) -> dict:
         }
 
 
+def _npz_is_current(
+    out_path: Path, row: dict, cogs: list[dict], year: int, aef_size: int
+) -> tuple[bool, float]:
+    """True when an existing ``.npz`` was extracted from this exact setup.
+
+    Review P2 2026-12-23: a same-name cache file must not shadow a changed
+    source.  Identity = source COG set + year + grid size + tile affine/window.
+    """
+    try:
+        with np.load(out_path) as payload:
+            if int(payload["year"]) != year:
+                return False, 0.0
+            if int(payload["aef_size"]) != aef_size:
+                return False, 0.0
+            if list(payload["transform"]) != [float(v) for v in row["transform"]]:
+                return False, 0.0
+            if list(payload["window"]) != [int(v) for v in row["window"]]:
+                return False, 0.0
+            if sorted(payload["cog_ids"].tolist()) != sorted(c["id"] for c in cogs):
+                return False, 0.0
+            return True, float(payload["valid_share"])
+    except (OSError, ValueError, KeyError):
+        return False, 0.0
+
+
 def _extract_one(row: dict) -> dict:
     cogs = _WORKER["cogs"]
     out_dir = Path(_WORKER["out_dir"])
@@ -94,7 +135,10 @@ def _extract_one(row: dict) -> dict:
     sample_id = row["sample_id"]
     out_path = out_dir / f"{sample_id}.npz"
     if out_path.is_file() and not _WORKER.get("force"):
-        return {"sample_id": sample_id, "skipped": True, "bytes": out_path.stat().st_size}
+        current, valid_share = _npz_is_current(out_path, row, cogs, year, aef_size)
+        if current:
+            return {"sample_id": sample_id, "skipped": True, "bytes": out_path.stat().st_size}
+        # Stale identity (changed COG set, year or grid): re-extract in place.
 
     a, b, c, d, e, f = (float(v) for v in row["transform"])
     width = int(row["window"][2])
@@ -104,13 +148,17 @@ def _extract_one(row: dict) -> dict:
     col_grid, row_grid = np.meshgrid(cols, rows)
     lon = c + a * col_grid + b * row_grid
     lat = f + d * col_grid + e * row_grid
-    east, north = warp_transform("EPSG:4326", AEF_CRS, lon.ravel().tolist(), lat.ravel().tolist())
-    east = np.asarray(east, dtype=np.float64)
-    north = np.asarray(north, dtype=np.float64)
+    lon_flat = lon.ravel().tolist()
+    lat_flat = lat.ravel().tolist()
 
     codes = np.full((AEF_DIM, aef_size * aef_size), NODATA, dtype=np.int8)
-    assigned = np.zeros(east.size, dtype=bool)
+    assigned = np.zeros(aef_size * aef_size, dtype=bool)
     for cog in cogs:
+        # Each COG lives in its own UTM zone CRS (49N/50N): warp the cell
+        # centres per COG instead of assuming one zone for the whole region.
+        east, north = warp_transform("EPSG:4326", cog["crs"], lon_flat, lat_flat)
+        east = np.asarray(east, dtype=np.float64)
+        north = np.asarray(north, dtype=np.float64)
         inside = (
             (~assigned)
             & (east >= cog["left"])
@@ -134,8 +182,13 @@ def _extract_one(row: dict) -> dict:
         block = ds.read(window=Window(c0, r0, c1 - c0, r1 - r0))
         if block.shape[0] != AEF_DIM:
             raise ValueError(f"{cog['path']}: expected {AEF_DIM} bands, got {block.shape}")
-        codes[:, idx] = block[:, row_px - r0, col - c0]
-        assigned[idx] = True
+        values = block[:, row_px - r0, col - c0]
+        # NoData does not claim a cell: only cells whose all 64 bands are
+        # valid are marked assigned, so a later overlapping COG can still
+        # fill cells that this one could not (review P2 2026-12-23).
+        filled = (values != NODATA).all(axis=0)
+        codes[:, idx] = values
+        assigned[idx[filled]] = True
 
     codes = codes.reshape(AEF_DIM, aef_size, aef_size)
     valid_share = float((codes != NODATA).all(axis=0).mean())
@@ -145,6 +198,9 @@ def _extract_one(row: dict) -> dict:
         valid_share=np.float32(valid_share),
         year=np.int16(year),
         aef_size=np.int16(aef_size),
+        cog_ids=np.asarray(sorted(cog["id"] for cog in cogs)),
+        transform=np.asarray([float(v) for v in row["transform"]], dtype=np.float64),
+        window=np.asarray([int(v) for v in row["window"]], dtype=np.int64),
     )
     return {"sample_id": sample_id, "valid_share": valid_share, "bytes": out_path.stat().st_size}
 
@@ -167,10 +223,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
-    parser.add_argument(
-        "--tiles", type=Path, default=Path("/home/yzhong/rs-eval-cache/t16-aef2017/tiles")
-    )
-    parser.add_argument("--year", type=int, default=2017)
+    parser.add_argument("--tiles", type=Path, default=DEFAULT_TILES)
+    parser.add_argument("--year", type=int, default=DEFAULT_YEAR)
     parser.add_argument("--aef-size", type=int, default=AEF_SIZE)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--limit", type=int, default=0)
@@ -204,7 +258,7 @@ def main() -> int:
         "task_id": "T16",
         "year": args.year,
         "aef_size": args.aef_size,
-        "aef_crs": AEF_CRS,
+        "aef_crs": sorted({c["crs"] for c in cogs}),
         "manifest": str(args.manifest),
         "tiles": len(results),
         "new_tiles": sum(1 for r in results if not r.get("skipped")),

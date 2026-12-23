@@ -106,7 +106,7 @@ TASK_PROTOCOLS = {
     # T14 SpaceNet 7 change baseline; the recipe lives in lim_worker.t14. t14_b0 is
     # superseded (unweighted CE) and no longer trainable.
     "T14": {"t14_b0_wce"},
-    # T16 Hebei forestry (3-class RGB, 1024 tiles): frozen/FT B0 and AEF 2017
+    # T16 Hebei forestry (3-class RGB, 1024 tiles): frozen/FT B0 and AEF 2024
     # AdaLN arms live in lim_worker.t16.
     "T16": set(T16_PROTOCOLS),
 }

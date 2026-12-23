@@ -201,6 +201,12 @@ PROTOCOL_TRACKS = {
     "lim_t16_frozen_aef": "HR",
     "lim_t16_finetune": "HF0",
     "lim_t16_finetune_aef": "HFR",
+    # Seed-17 T16 LR sweeps (diagnostic; never headline/D1).
+    "lim_t16_frozen_lr1e4": "H0L",
+    "lim_t16_frozen_lr3e3": "H0L",
+    "lim_t16_finetune_lr1e5": "HFL",
+    "lim_t16_finetune_lr1e4": "HFL",
+    "lim_t16_finetune_lr2e4": "HFL",
 }
 # Declared input budget of every T11 protocol. Two protocols with different
 # budgets must never share a cell; ``build_matrix`` enforces this instead of
@@ -318,9 +324,11 @@ TRACK_NAMES = {
     "WFR": "WHU 全量微调 LIM + UPerNet 头 + AEF 注入器（T13 FT-R，部署需 AEF，诊断）",
     "change": "SpaceNet 7 建成区变化（T14 B0，诊断，单独一轨，不并入 Prithvi-suite D1）",
     "H0": "河北林草 冻结 LIM + UPerNet 头，RGB（T16 B0，诊断）",
-    "HR": "河北林草 冻结 LIM + AEF 2017 AdaLN 深层注入（T16 R，部署需 AEF，诊断）",
+    "HR": "河北林草 冻结 LIM + AEF 2024 AdaLN 深层注入（T16 R，部署需 AEF，诊断）",
     "HF0": "河北林草 全量微调 LIM + UPerNet 头，RGB（T16 FT-B0，诊断）",
-    "HFR": "河北林草 全量微调 LIM + AEF 2017 AdaLN 注入器（T16 FT-R，部署需 AEF，诊断）",
+    "HFR": "河北林草 全量微调 LIM + AEF 2024 AdaLN 注入器（T16 FT-R，部署需 AEF，诊断）",
+    "H0L": "河北林草 冻结 LIM 头学习率扫描（T16 B0，诊断）",
+    "HFL": "河北林草 全量微调 LIM 学习率扫描（T16 FT，诊断）",
 }
 # T11 的 BA 仅跑 aef_annual_2019 单模型单轨（T11 不并入 Prithvi-suite D1：
 # 全部输入是年度合成 64 维特征，交付时另列一枚）。排序在所有常规轨道之后，
@@ -426,6 +434,8 @@ TRACK_ORDER = [
     "HR",
     "HF0",
     "HFR",
+    "H0L",
+    "HFL",
 ]
 # Authoritative admission budgets. Worker-declared limits are audit metadata,
 # never the standard for admitting that worker's own run. T9 is step-based;
@@ -555,6 +565,8 @@ DIAGNOSTIC_TRACKS = {
     "HR",
     "HF0",
     "HFR",
+    "H0L",
+    "HFL",
 }
 TASK_NAMES = {
     "T1": "洪水水体（Sen1Floods11）",

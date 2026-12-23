@@ -1,0 +1,17 @@
+protocol_id: lim_t16_frozen_lr1e4
+# T16 B0 frozen-head learning-rate sweep (seed 17 only; see
+# docs/design/T16_河北林草_LR扫描预声明_2026-12-23.md). Head LR 1e-4 vs the
+# baseline 1e-3; recipe otherwise identical to lim_t16_frozen
+# (frozen LIM encoder, UPerNet head, 20 epochs, warmup1-cosine, effective
+# batch 8, 512 px crops). Diagnostic sweep track H0L, never a headline cell.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+seeds: [17, 42, 73]
+learning_rate: 0.0001
+epochs: 20
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T16]
