@@ -29,11 +29,12 @@ from __future__ import annotations
 import argparse
 import json
 import random
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 import rasterio
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 AEF_DIM = 64
 AEF_SIZE = 64
@@ -42,8 +43,23 @@ CELL = TILE // AEF_SIZE
 NUM_CLASSES = 3
 NODATA = -128
 LABEL_COLORS = np.array([[22, 24, 28], [46, 160, 70], [232, 150, 40]], dtype=np.uint8)
-PANEL = 256
+PANEL = 384
 HEADER = 18
+
+FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+)
+
+
+@lru_cache(maxsize=8)
+def _font(size: int = 14) -> ImageFont.ImageFont:
+    for path in FONT_CANDIDATES:
+        if Path(path).is_file():
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
+
 
 DEFAULT_DATA_ROOT = Path("/geodata/rs-eval/data")
 DEFAULT_MANIFEST = Path(
@@ -357,24 +373,56 @@ def colorize_label(label: np.ndarray) -> np.ndarray:
     return LABEL_COLORS[np.clip(label, 0, NUM_CLASSES - 1)]
 
 
+def pca_rgb_codes(codes: np.ndarray) -> np.ndarray:
+    """Per-tile raw-code PCA visual, same recipe as ``scripts/t8_aef_visual_qc.py``.
+
+    Raw int8 codes are centred per band, the top-3 spatial components are
+    stretched with 2/98 percentiles.  This is a visualisation only; the
+    quantitative checks use the decoded float features.
+    """
+    bands, h, w = codes.shape
+    x = codes.reshape(bands, -1).astype(np.float32)
+    x -= x.mean(axis=1, keepdims=True)
+    u, _, _ = np.linalg.svd(x, full_matrices=False)
+    comps = (u[:, :3].T @ x).reshape(3, h, w)
+    rgb = np.zeros((h, w, 3), dtype=np.float32)
+    for k in range(3):
+        lo, hi = np.percentile(comps[k], [2, 98])
+        rgb[..., k] = np.clip((comps[k] - lo) / max(hi - lo, 1e-6), 0, 1)
+    return (rgb * 255).astype(np.uint8)
+
+
 def to_panel(array: np.ndarray, size: int = PANEL, resample=Image.BILINEAR) -> Image.Image:
     return Image.fromarray(array).resize((size, size), resample)
 
 
+COLUMN_TITLES = (
+    "1. RGB 影像",
+    "2. 标签：黑=背景 绿=乔木 橙=灌木",
+    "3. AEF 2024 PCA（单瓦片，同 T8 法）",
+    "4. RGB + AEF PCA 50/50 叠加",
+)
+
+
 def contact_sheet(
     entries: list[dict],
-    mean: np.ndarray,
-    components: np.ndarray,
-    lo: np.ndarray,
-    hi: np.ndarray,
     title: str,
+    *,
+    panel_size: int = PANEL,
 ) -> Image.Image:
     cols = 4
-    sheet = Image.new("RGB", (PANEL * cols, (PANEL + HEADER) * len(entries) + HEADER), (12, 12, 14))
+    title_h, col_h, cap_h = 24, 22, 18
+    row_h = cap_h + panel_size
+    width = panel_size * cols
+    top = title_h + col_h
+    sheet = Image.new("RGB", (width, top + row_h * len(entries)), (12, 12, 14))
     draw = ImageDraw.Draw(sheet)
-    draw.text((4, 3), title + "   [RGB | label | AEF2024 PCA | 50/50 blend]", fill=(230, 230, 230))
+    draw.text((6, 4), title, fill=(255, 255, 255), font=_font(16))
+    for col, label in enumerate(COLUMN_TITLES):
+        draw.text((col * panel_size + 6, title_h + 4), label, fill=(255, 235, 150), font=_font(13))
     for i, entry in enumerate(entries):
-        y = HEADER + i * (PANEL + HEADER)
+        y = top + i * row_h
+        draw.text((6, y + 2), entry["caption"], fill=(220, 220, 220), font=_font(12))
         panels = [
             entry["rgb_panel"],
             entry["label_panel"],
@@ -382,8 +430,9 @@ def contact_sheet(
             entry["blend_panel"],
         ]
         for j, panel in enumerate(panels):
-            sheet.paste(panel, (j * PANEL, y + HEADER))
-        draw.text((4, y + 3), entry["caption"], fill=(220, 220, 220))
+            if panel.size != (panel_size, panel_size):
+                panel = panel.resize((panel_size, panel_size), Image.BILINEAR)
+            sheet.paste(panel, (j * panel_size, y + cap_h))
     return sheet
 
 
@@ -393,6 +442,7 @@ def tile_panels(
     aef_rgb64: np.ndarray,
     *,
     zoom: bool = False,
+    panel_size: int = PANEL,
 ) -> dict:
     rgb = np.ascontiguousarray(np.transpose(image[:3], (1, 2, 0)))
     label_rgb = colorize_label(label)
@@ -401,22 +451,32 @@ def tile_panels(
     )
     blend = ((rgb.astype(np.uint16) + aef_up.astype(np.uint16)) // 2).astype(np.uint8)
     out = {
-        "rgb_panel": to_panel(rgb),
-        "label_panel": to_panel(label_rgb),
-        "aef_panel": to_panel(aef_up, resample=Image.NEAREST),
-        "blend_panel": to_panel(blend),
+        "rgb_panel": to_panel(rgb, panel_size),
+        "label_panel": to_panel(label_rgb, panel_size),
+        "aef_panel": to_panel(aef_up, panel_size, resample=Image.NEAREST),
+        "blend_panel": to_panel(blend, panel_size),
     }
     if zoom:
-        # 16 px cell grid over the raw RGB and the AEF PCA view, 256 px crop at 2x.
+        # Side-by-side zoom: 256 px (16 cells) crop at 2x with 16 px AEF cell grid.
         cy, cx = TILE // 2 - 128, TILE // 2 - 128
-        crop = rgb[cy : cy + 256, cx : cx + 256]
-        zoom_img = Image.fromarray(crop).resize((512, 512), Image.NEAREST)
-        draw = ImageDraw.Draw(zoom_img)
-        for g in range(-(cx % CELL), 512, CELL * 2):
-            draw.line([(g, 0), (g, 512)], fill=(255, 255, 0), width=1)
-        for g in range(-(cy % CELL), 512, CELL * 2):
-            draw.line([(0, g), (512, g)], fill=(255, 255, 0), width=1)
-        out["zoom_grid"] = zoom_img
+        grid = CELL * 2  # 32 px in the 2x zoom
+        z_rgb = Image.fromarray(rgb[cy : cy + 256, cx : cx + 256]).resize((512, 512), Image.NEAREST)
+        aef_crop = aef_rgb64[cy // CELL : cy // CELL + 16, cx // CELL : cx // CELL + 16]
+        z_aef = Image.fromarray(aef_crop).resize((512, 512), Image.NEAREST)
+        for img in (z_rgb, z_aef):
+            d = ImageDraw.Draw(img)
+            for g in range(0, 512, grid):
+                d.line([(g, 0), (g, 511)], fill=(255, 255, 0), width=1)
+                d.line([(0, g), (511, g)], fill=(255, 255, 0), width=1)
+        zoom = Image.new("RGB", (1024, 512 + 24), (12, 12, 14))
+        zd = ImageDraw.Draw(zoom)
+        zd.text(
+            (6, 4), "左：RGB 影像 + 16 px AEF 网格（黄线）", fill=(255, 235, 150), font=_font(14)
+        )
+        zd.text((518, 4), "右：AEF 2024 PCA（同格网）", fill=(255, 235, 150), font=_font(14))
+        zoom.paste(z_rgb, (0, 24))
+        zoom.paste(z_aef, (512, 24))
+        out["zoom_grid"] = zoom
     return out
 
 
@@ -441,19 +501,11 @@ def mosaic_panel(
     pair: tuple[dict, dict],
     data_root: Path,
     year: int,
-    mean: np.ndarray,
-    components: np.ndarray,
-    lo: np.ndarray,
-    hi: np.ndarray,
 ) -> tuple[Image.Image, dict]:
     left, right = pair
     imgs = [read_image(data_root, left), read_image(data_root, right)]
     labels = [read_label(data_root, left), read_label(data_root, right)]
-    aefs = []
-    for row in pair:
-        codes = read_aef(data_root, row, year)
-        feats, _ = decode_aef(codes)
-        aefs.append(pca_rgb(feats, mean, components, lo, hi))
+    aefs = [pca_rgb_codes(read_aef(data_root, row, year)) for row in pair]
     rgb = np.concatenate([imgs[0][:3], imgs[1][:3]], axis=2)
     label = np.concatenate(labels, axis=1)
     aef_rgb = np.concatenate(aefs, axis=1)  # [64, 128, 3]
@@ -461,21 +513,29 @@ def mosaic_panel(
     aef_up = np.asarray(Image.fromarray(aef_rgb).resize((TILE * 2, TILE), Image.NEAREST))
     blend = ((rgb_m.astype(np.uint16) + aef_up.astype(np.uint16)) // 2).astype(np.uint8)
     label_rgb = colorize_label(label)
+    pw, ph = 512, 256  # 2:1 aspect, four panels in ONE horizontal row
     panels = []
     for arr in (rgb_m, label_rgb, aef_up, blend):
-        panel = Image.fromarray(arr).resize((PANEL * 2, PANEL), Image.BILINEAR)
-        panels.append(panel)
-    sheet = Image.new("RGB", (PANEL * 4, PANEL * 2 + HEADER), (12, 12, 14))
+        panels.append(Image.fromarray(arr).resize((pw, ph), Image.BILINEAR))
+    title_h, col_h = 32, 20
+    sheet = Image.new("RGB", (pw * 4, title_h + col_h + ph), (12, 12, 14))
     draw = ImageDraw.Draw(sheet)
-    caption = (
-        f"seam mosaic {left['sample_id']} | {right['sample_id']}  "
-        f"(boundary at the middle of each panel; RGB|label|AEF PCA|blend)"
+    draw.text(
+        (6, 4),
+        f"水平拼接缝检查：左 {left['sample_id']} | 右 {right['sample_id']}（每格正中是两块接缝）",
+        fill=(255, 255, 255),
+        font=_font(15),
     )
-    draw.text((4, 3), caption, fill=(230, 230, 230))
-    # two-by-two layout: top RGB/label, bottom AEF/blend for readable aspect
+    titles = (
+        "1. RGB 影像",
+        "2. 标签",
+        "3. AEF 2024 PCA（单瓦片原始码）",
+        "4. RGB + AEF PCA 50/50 叠加",
+    )
+    for col, label_text in enumerate(titles):
+        draw.text((col * pw + 6, title_h + 3), label_text, fill=(255, 235, 150), font=_font(14))
     for i, panel in enumerate(panels):
-        row_i, col_i = divmod(i, 2)
-        sheet.paste(panel, (col_i * PANEL * 2, HEADER + row_i * PANEL))
+        sheet.paste(panel, (i * pw, title_h + col_h))
     info = {
         "left": left["sample_id"],
         "right": right["sample_id"],
@@ -539,7 +599,13 @@ def main() -> int:
             )
         image = read_image(args.data_root, row)
         label = read_label(args.data_root, row)
-        loaded[row["sample_id"]] = {"row": row, "image": image, "label": label, "features": feats}
+        loaded[row["sample_id"]] = {
+            "row": row,
+            "image": image,
+            "label": label,
+            "features": feats,
+            "codes": codes,
+        }
         all_features.append(feats)
     mean, components, lo, hi = fit_pca(all_features)
     print("PCA explained ranges ready; sample tiles:", len(all_rows), flush=True)
@@ -554,6 +620,8 @@ def main() -> int:
         "manifest": str(args.manifest),
         "per_region": args.per_region,
         "shifts_cells": args.shifts,
+        "visual_columns": list(COLUMN_TITLES),
+        "visual_pca": "per-tile raw int8 code PCA (same recipe as T8 visual QC)",
         "tiles": [],
         "regions": {},
     }
@@ -571,13 +639,12 @@ def main() -> int:
                 )
             )
             gray64 = rgb64.astype(np.float32).mean(axis=2)
-            aef_rgb64 = pca_rgb(feats, mean, components, lo, hi)
+            aef_rgb64 = pca_rgb_codes(entry["codes"])
             pc1 = (feats.reshape(AEF_DIM, -1).T - mean) @ components.T
             pc1_img = pc1[:, 0].reshape(AEF_SIZE, AEF_SIZE)
             corr0, best_shift, best_corr = edge_correlation(pc1_img[None], gray64, shifts)
-            panels = tile_panels(
-                entry["image"], label, aef_rgb64, zoom=(row is selected[region][0])
-            )
+            is_first = row is selected[region][0]
+            panels = tile_panels(entry["image"], label, aef_rgb64, zoom=is_first)
             record = {
                 "sample_id": row["sample_id"],
                 "split": row["split"],
@@ -610,8 +677,23 @@ def main() -> int:
             )
             if "zoom_grid" in panels:
                 panels["zoom_grid"].save(args.out / f"zoom_grid_{region}_{row['sample_id']}.png")
+            if is_first:
+                big_panels = tile_panels(entry["image"], label, aef_rgb64, panel_size=512)
+                big_entry = dict(
+                    entries[-1],
+                    **{
+                        k: big_panels[k]
+                        for k in ("rgb_panel", "label_panel", "aef_panel", "blend_panel")
+                    },
+                )
+                single = contact_sheet(
+                    [big_entry],
+                    f"单瓦片对齐检查（512px/格，水平排列）：{row['sample_id']}",
+                    panel_size=512,
+                )
+                single.save(args.out / f"single_{region}_{row['sample_id']}.png")
         sheet = contact_sheet(
-            entries, mean, components, lo, hi, f"T16 AEF {args.year} alignment QC - {region}"
+            entries, f"T16 AEF {args.year} 对齐检查 - {region}（每行一块瓦片；列说明见顶部）"
         )
         sheet.save(args.out / f"contact_{region}.png")
         summary["regions"][region] = {
@@ -632,7 +714,7 @@ def main() -> int:
         }
         pair = find_adjacent_pair(rows, region)
         if pair is not None:
-            mosaic, info = mosaic_panel(pair, args.data_root, args.year, mean, components, lo, hi)
+            mosaic, info = mosaic_panel(pair, args.data_root, args.year)
             mosaic.save(args.out / f"mosaic_{region}.png")
             summary["regions"][region]["mosaic"] = info
             summary["regions"][region]["mosaic_image"] = str(args.out / f"mosaic_{region}.png")
