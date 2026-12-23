@@ -36,14 +36,19 @@ def tile_qc(args: tuple[str, int, str]) -> tuple[str, dict]:
     mask = np.asarray(Image.open(mskp))
     white = float((img.min(axis=2) >= WHITE_THRESHOLD).mean())
     black = float((img.max(axis=2) <= BLACK_THRESHOLD).mean())
+    # White (>=235) and black (<=5) pixels are disjoint, so the invalid fill
+    # share is their sum; taking max() under-counts tiles that have both.
+    fill = min(1.0, white + black)
     total = float(mask.size)
     c0 = float((mask == 0).sum())
     c1 = float((mask == 1).sum())
     c2 = float((mask == 2).sum())
+    label_classes = sorted(int(value) for value in np.unique(mask))
     return f"{region}/{tid:08d}", {
         "white_fraction": round(white, 6),
         "black_fraction": round(black, 6),
-        "fill_fraction": round(max(white, black), 6),
+        "fill_fraction": round(fill, 6),
+        "label_classes": label_classes,
         "c0_fraction": round(c0 / total, 6),
         "c1_fraction": round(c1 / total, 6),
         "c2_fraction": round(c2 / total, 6),

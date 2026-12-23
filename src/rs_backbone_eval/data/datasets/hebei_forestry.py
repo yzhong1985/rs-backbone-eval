@@ -20,7 +20,10 @@ here; the remaining rows record ``valid_fraction = 1 - fill_fraction``.
 
 from __future__ import annotations
 
+import json
 import random
+import struct
+import zlib
 from pathlib import Path
 
 from ...registry import TaskSpec
@@ -37,6 +40,10 @@ SPLIT_SEED = 17
 VALIDATION_FRACTION = 0.15
 TEST_FRACTION = 0.15
 MAX_FILL_FRACTION = 0.10
+ALLOWED_LABEL_VALUES = frozenset({0, 1, 2})
+# Tile centres must sit on the region's 1024-px lattice within this fraction of
+# a tile; anything else means overlapping or misaligned tiles (review P2).
+GRID_TOLERANCE = 1e-3
 # Declared nominal ground sampling distance per region; gsd_measured_m records
 # the exact geographic-CRS conversion at each tile centre.
 GSD_M = {"neiqiu": 0.45, "zhangbei": 0.81}
@@ -49,8 +56,6 @@ def _load_qc(data_root: Path) -> dict[str, dict]:
         raise ManifestBuildError(
             f"missing tile QC {path}; run scripts/t16_tile_qc.py with the LIM worker venv"
         )
-    import json
-
     payload = json.loads(path.read_text(encoding="utf-8"))
     tiles = payload.get("tiles")
     if not isinstance(tiles, dict) or not tiles:
@@ -58,25 +63,161 @@ def _load_qc(data_root: Path) -> dict[str, dict]:
     return tiles
 
 
-def _grid_indices(
-    centers: list[tuple[float, float]], step_x: float, step_y: float
-) -> list[tuple[int, int]]:
+def _png_unique_values(path: Path) -> set[int] | None:
+    """Unique pixel values of a palette/grayscale PNG (``None`` for a header stub).
+
+    Control-plane fallback for tile QC files that predate the ``label_classes``
+    field. Real masks are validated from the QC field; this decoder only runs
+    for synthetic fixtures or older QC files and keeps the builder free of
+    Pillow/rasterio. Supports non-interlaced PNG colour types 0 (grayscale) and
+    3 (palette), bit depths 1/2/4/8/16 for grayscale and 1/2/4/8 for palette.
+    """
+    data = path.read_bytes()
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ManifestBuildError(f"{path}: not a PNG")
+    pos = 8
+    ihdr: tuple[int, ...] | None = None
+    idat: list[bytes] = []
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        kind = data[pos + 4 : pos + 8]
+        payload = data[pos + 8 : pos + 8 + length]
+        if len(payload) < length:
+            raise ManifestBuildError(f"{path}: truncated PNG chunk {kind!r}")
+        if kind == b"IHDR":
+            if len(payload) < 13:
+                raise ManifestBuildError(f"{path}: truncated IHDR")
+            ihdr = struct.unpack(">IIBBBBB", payload[:13])
+        elif kind == b"IDAT":
+            idat.append(payload)
+        elif kind == b"IEND":
+            break
+        pos += 12 + length
+    if not idat:
+        return None
+    if ihdr is None:
+        raise ManifestBuildError(f"{path}: PNG has no IHDR")
+    width, height, bit_depth, color_type, _compression, _filter, interlace = ihdr
+    if interlace != 0:
+        raise ManifestBuildError(f"{path}: interlaced PNG mask is not supported")
+    if color_type == 3:
+        if bit_depth not in (1, 2, 4, 8):
+            raise ManifestBuildError(f"{path}: unsupported palette bit depth {bit_depth}")
+    elif color_type == 0:
+        if bit_depth not in (1, 2, 4, 8, 16):
+            raise ManifestBuildError(f"{path}: unsupported grayscale bit depth {bit_depth}")
+    else:
+        raise ManifestBuildError(
+            f"{path}: T16 mask PNG must be palette or grayscale, got color type {color_type}"
+        )
+    try:
+        raw = zlib.decompress(b"".join(idat))
+    except zlib.error as exc:
+        raise ManifestBuildError(f"{path}: cannot decompress PNG mask: {exc}") from exc
+    row_bytes = (width * bit_depth + 7) // 8
+    if len(raw) != height * (1 + row_bytes):
+        raise ManifestBuildError(
+            f"{path}: PNG payload size {len(raw)} != {height * (1 + row_bytes)}"
+        )
+    values: set[int] = set()
+    previous = bytearray(row_bytes)
+    for row in range(height):
+        offset = row * (1 + row_bytes)
+        filter_type = raw[offset]
+        line = bytearray(raw[offset + 1 : offset + 1 + row_bytes])
+        if filter_type == 0:
+            pass
+        elif filter_type == 1:
+            for i in range(1, row_bytes):
+                line[i] = (line[i] + line[i - 1]) & 0xFF
+        elif filter_type == 2:
+            for i in range(row_bytes):
+                line[i] = (line[i] + previous[i]) & 0xFF
+        elif filter_type == 3:
+            for i in range(row_bytes):
+                left = line[i - 1] if i else 0
+                line[i] = (line[i] + ((left + previous[i]) >> 1)) & 0xFF
+        elif filter_type == 4:
+            for i in range(row_bytes):
+                left = line[i - 1] if i else 0
+                up = previous[i]
+                upper_left = previous[i - 1] if i else 0
+                estimate = left + up - upper_left
+                da = abs(estimate - left)
+                db = abs(estimate - up)
+                dc = abs(estimate - upper_left)
+                predictor = left if da <= db and da <= dc else (up if db <= dc else upper_left)
+                line[i] = (line[i] + predictor) & 0xFF
+        else:
+            raise ManifestBuildError(f"{path}: unknown PNG filter {filter_type}")
+        previous = line
+        if bit_depth == 8:
+            values.update(line)
+        elif bit_depth == 16:
+            for i in range(0, row_bytes, 2):
+                values.add((line[i] << 8) | line[i + 1])
+        else:
+            mask = (1 << bit_depth) - 1
+            for byte in line:
+                for shift in range(8 - bit_depth, -1, -bit_depth):
+                    values.add((byte >> shift) & mask)
+    return values
+
+
+def _validate_label_classes(key: str, mask: Path, tile_qc: dict) -> None:
+    classes = tile_qc.get("label_classes")
+    if classes is not None:
+        if not isinstance(classes, list) or not all(isinstance(v, int) for v in classes):
+            raise ManifestBuildError(f"{key}: tile QC label_classes must be a list of integers")
+        illegal = sorted(set(classes) - ALLOWED_LABEL_VALUES)
+    else:
+        values = _png_unique_values(mask)
+        if values is None:
+            return
+        illegal = sorted(values - ALLOWED_LABEL_VALUES)
+    if illegal:
+        raise ManifestBuildError(
+            f"{key}: illegal mask class values {illegal}; T16 allows only 0/1/2"
+        )
+
+
+def _grid_indices(records: list[dict], step_x: float, step_y: float) -> list[tuple[int, int]]:
     """Lattice ``(ix, iy)`` of tile centres in a regular north-up grid.
 
     ``step_x`` / ``step_y`` are the tile extents in degrees (one tile per grid
     cell; adjacent tiles share edges).  Sparse grids keep their true indices
-    instead of collapsing gaps to consecutive integers.
+    instead of collapsing gaps to consecutive integers.  Centres that do not
+    land on the lattice (overlapping/misaligned tiles) are rejected instead of
+    being rounded into an arbitrary block, because rounding could put two
+    overlapping tiles into different train/test splits (review P2).
     """
-    if not centers:
+    if not records:
         return []
     if step_x <= 0 or step_y <= 0:
         raise ManifestBuildError("cannot infer tile grid spacing from the affine")
-    lon0 = min(round(lon, 8) for lon, _ in centers)
-    lat0 = min(round(lat, 8) for _, lat in centers)
-    return [
-        (int(round((lon - lon0) / step_x)), int(round((lat - lat0) / step_y)))
-        for lon, lat in centers
-    ]
+    lon0 = min(round(record["center"][0], 8) for record in records)
+    lat0 = min(round(record["center"][1], 8) for record in records)
+    indices: list[tuple[int, int]] = []
+    seen: dict[tuple[int, int], str] = {}
+    for record in records:
+        lon, lat = record["center"]
+        fx = (lon - lon0) / step_x
+        fy = (lat - lat0) / step_y
+        ix, iy = int(round(fx)), int(round(fy))
+        if abs(fx - ix) > GRID_TOLERANCE or abs(fy - iy) > GRID_TOLERANCE:
+            raise ManifestBuildError(
+                f"{record['key']}: tile is not on the region's regular 1024-px grid "
+                f"(residual {fx - ix:+.4f}, {fy - iy:+.4f} cells); overlapping or "
+                "misaligned tiles cannot be split across spatial blocks"
+            )
+        if (ix, iy) in seen:
+            raise ManifestBuildError(
+                f"{record['key']}: duplicate/overlapping tile footprint at grid cell "
+                f"({ix}, {iy}) already occupied by {seen[(ix, iy)]}"
+            )
+        seen[(ix, iy)] = record["key"]
+        indices.append((ix, iy))
+    return indices
 
 
 def split_blocks(block_ids: list[str]) -> dict[str, str]:
@@ -120,7 +261,6 @@ def build_hebei_forestry_manifest(data_root: Path, task_spec: TaskSpec) -> list[
             raise ManifestBuildError(f"{region}: image and mask file stems do not match")
 
         records: list[dict] = []
-        centers: list[tuple[float, float]] = []
         for image in images:
             tid = int(image.stem)
             key = f"{region}/{tid:08d}"
@@ -136,10 +276,22 @@ def build_hebei_forestry_manifest(data_root: Path, task_spec: TaskSpec) -> list[
             crs, affine = tiff_geo_reference(image)
             if crs is None or affine is None:
                 raise ManifestBuildError(f"{key}: missing GeoTIFF CRS/transform")
+            fill = float(tile_qc.get("fill_fraction", float("nan")))
+            if not (0.0 <= fill <= 1.0):
+                raise ManifestBuildError(f"{key}: invalid tile QC fill_fraction {fill!r}")
+            white = tile_qc.get("white_fraction")
+            black = tile_qc.get("black_fraction")
+            if white is not None and black is not None:
+                expected_fill = min(1.0, float(white) + float(black))
+                if abs(fill - expected_fill) > 1e-5:
+                    raise ManifestBuildError(
+                        f"{key}: tile QC fill_fraction {fill:.6f} != white+black "
+                        f"{expected_fill:.6f}; rerun scripts/t16_tile_qc.py"
+                    )
+            _validate_label_classes(key, mask, tile_qc)
             width, height = size
             center_lon = affine[2] + affine[0] * (width / 2) + affine[1] * (height / 2)
             center_lat = affine[5] + affine[3] * (width / 2) + affine[4] * (height / 2)
-            centers.append((center_lon, center_lat))
             records.append(
                 {
                     "region": region,
@@ -151,14 +303,32 @@ def build_hebei_forestry_manifest(data_root: Path, task_spec: TaskSpec) -> list[
                     "affine": affine,
                     "size": size,
                     "center": (center_lon, center_lat),
-                    "fill": float(tile_qc["fill_fraction"]),
+                    "fill": fill,
                 }
             )
 
         first = records[0]
-        step_x = abs(first["affine"][0]) * first["size"][0]
-        step_y = abs(first["affine"][4]) * first["size"][1]
-        grid = _grid_indices(centers, step_x, step_y)
+        px_x = abs(first["affine"][0])
+        px_y = abs(first["affine"][4])
+        if px_x <= 0 or px_y <= 0:
+            raise ManifestBuildError(f"{region}: invalid pixel size in the first tile transform")
+        for record in records:
+            a, b, _c, d, e, _f = record["affine"]
+            if record["crs"] != first["crs"]:
+                raise ManifestBuildError(
+                    f"{record['key']}: CRS {record['crs']} != {first['crs']} in one region"
+                )
+            if abs(b) > 1e-12 or abs(d) > 1e-12:
+                raise ManifestBuildError(f"{record['key']}: rotated transforms are not supported")
+            if abs(abs(a) - px_x) > 1e-6 * px_x or abs(abs(e) - px_y) > 1e-6 * px_y:
+                raise ManifestBuildError(
+                    f"{record['key']}: pixel size ({abs(a)}, {abs(e)}) differs from "
+                    f"the region grid ({px_x}, {px_y}); mixed-resolution tiles cannot be "
+                    "block-split safely"
+                )
+        step_x = px_x * first["size"][0]
+        step_y = px_y * first["size"][1]
+        grid = _grid_indices(records, step_x, step_y)
         blocks: dict[str, list[dict]] = {}
         for record, (ix, iy) in zip(records, grid, strict=True):
             record["block"] = f"{region}_b{iy // BLOCK_TILES:02d}_{ix // BLOCK_TILES:02d}"

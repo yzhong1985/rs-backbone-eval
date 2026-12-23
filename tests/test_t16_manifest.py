@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import struct
+import zlib
 from pathlib import Path
 
 import pytest
@@ -61,6 +62,32 @@ def write_png_header(path: Path, width: int = 1024, height: int = 1024) -> None:
     )
 
 
+def _png_chunk(kind: bytes, payload: bytes) -> bytes:
+    crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)
+
+
+def write_png_gray(
+    path: Path, width: int = 1024, height: int = 1024, bad_value: int | None = None
+) -> None:
+    """Valid 8-bit grayscale PNG mask with values 0/1/2 (and optional illegal value)."""
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)  # filter type None
+        row = bytearray([1]) * width if y < height // 2 else bytearray([2]) * width
+        rows.extend(row)
+    if bad_value is not None:
+        rows[1] = bad_value
+    payload = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
+        + _png_chunk(b"IDAT", zlib.compress(bytes(rows)))
+        + _png_chunk(b"IEND", b"")
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+
+
 def make_tile(root: Path, region: str, tid: int, ix: int, iy: int, fill: float = 0.0) -> None:
     lon = LON0 + ix * RES_DEG * 1024
     lat = LAT0 + iy * RES_DEG * 1024 + RES_DEG * 1024  # north-up origin
@@ -84,6 +111,7 @@ def fake_dataset(root: Path, fill_overrides: dict[str, float] | None = None) -> 
                     "fill_fraction": fill,
                     "white_fraction": fill,
                     "black_fraction": 0.0,
+                    "label_classes": [0, 1, 2],
                     "fg_fraction": 0.5,
                 }
                 tid += 1
@@ -142,3 +170,57 @@ def test_builder_reports_missing_qc(tmp_path: Path) -> None:
     (root / "derived" / "hebei-forestry" / "tile_qc.json").unlink()
     with pytest.raises(ManifestBuildError, match="tile QC"):
         builder_for("Hebei-Forestry")(root, _task())
+
+
+def test_builder_rejects_overlapping_tiles(tmp_path: Path) -> None:
+    root = fake_dataset(tmp_path)
+    # Shift one tile by 2% of a tile: it overlaps its neighbour by ~98% and is
+    # no longer on the regular 1024-px lattice.
+    write_geo_tif(
+        root / "raw" / "hebei-forestry" / "neiqiu" / "Images" / "00000001.tif",
+        LON0 + 6 * RES_DEG * 1024 + 0.02 * RES_DEG * 1024,
+        LAT0 + RES_DEG * 1024,
+    )
+    with pytest.raises(ManifestBuildError, match="regular 1024-px grid"):
+        builder_for("Hebei-Forestry")(root, _task())
+
+
+def test_builder_rejects_illegal_mask_class_from_qc_and_png(tmp_path: Path) -> None:
+    root = fake_dataset(tmp_path)
+    qc_path = root / "derived" / "hebei-forestry" / "tile_qc.json"
+    payload = json.loads(qc_path.read_text(encoding="utf-8"))
+    payload["tiles"]["neiqiu/00000000"]["label_classes"] = [0, 1, 2, 3]
+    qc_path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ManifestBuildError, match="illegal mask class"):
+        builder_for("Hebei-Forestry")(root, _task())
+
+    # Without label_classes in QC the builder must still inspect a real PNG.
+    root2 = fake_dataset(tmp_path / "png")
+    qc_path2 = root2 / "derived" / "hebei-forestry" / "tile_qc.json"
+    payload2 = json.loads(qc_path2.read_text(encoding="utf-8"))
+    for entry in payload2["tiles"].values():
+        entry.pop("label_classes", None)
+    qc_path2.write_text(json.dumps(payload2), encoding="utf-8")
+    write_png_gray(
+        root2 / "raw" / "hebei-forestry" / "neiqiu" / "Masks" / "00000000.png",
+        bad_value=3,
+    )
+    with pytest.raises(ManifestBuildError, match="illegal mask class"):
+        builder_for("Hebei-Forestry")(root2, _task())
+
+
+def test_builder_rejects_inconsistent_fill_and_filters_both_fills(tmp_path: Path) -> None:
+    root = fake_dataset(tmp_path)
+    qc_path = root / "derived" / "hebei-forestry" / "tile_qc.json"
+    payload = json.loads(qc_path.read_text(encoding="utf-8"))
+    entry = payload["tiles"]["neiqiu/00000000"]
+    entry.update({"white_fraction": 0.0625, "black_fraction": 0.0625, "fill_fraction": 0.0625})
+    qc_path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ManifestBuildError, match="white\\+black"):
+        builder_for("Hebei-Forestry")(root, _task())
+
+    entry["fill_fraction"] = 0.125
+    qc_path.write_text(json.dumps(payload), encoding="utf-8")
+    samples = builder_for("Hebei-Forestry")(root, _task())
+    assert "neiqiu_00000000" not in {sample.sample_id for sample in samples}
+    assert len(samples) == 24 - 1
