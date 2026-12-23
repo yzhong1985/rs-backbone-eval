@@ -191,6 +191,10 @@ def audit_one(row: dict, g17: AefGeometry, g25: AefGeometry, raw: dict[str, Path
         if (valid & aef_valid).sum() < 20:
             out[tag] = {"valid": int((valid & aef_valid).sum()), "identity": None}
             continue
+
+        def as_rounded(value: float | None) -> float | None:
+            return None if value is None else round(float(value), 3)
+
         ident = score_grid(feats, image, aef_valid)
         flipud = score_grid(feats[:, ::-1, :], image, aef_valid[::-1, :])
         fliplr = score_grid(feats[:, :, ::-1], image, aef_valid[:, ::-1])
@@ -202,17 +206,21 @@ def audit_one(row: dict, g17: AefGeometry, g25: AefGeometry, raw: dict[str, Path
                 value = score_grid(feats, sub, aef_valid)
                 if value is not None:
                     shifts[(dr, dc)] = value
-        best = max(shifts, key=lambda k: shifts[k])
+        # Partial coverage can leave a flipped view (or even every shift) with
+        # <20 overlapping valid cells -> score_grid returns None; keep the
+        # audit going with JSON nulls instead of calling round(None) and
+        # aborting the whole run (review P2 2026-12-23).
+        best = max(shifts, key=lambda k: shifts[k]) if shifts else None
         grid_height, grid_width = grid.shape[1:]
         out[tag] = {
             "valid": int((valid & aef_valid).sum()),
             "nodata_cells": int((~aef_valid).sum()),
-            "identity": round(ident, 3),
-            "flipud": round(flipud, 3),
-            "fliplr": round(fliplr, 3),
-            "best_shift": best,
-            "best_r": round(shifts[best], 3),
-            "shift0_r": round(shifts.get((0, 0), float("nan")), 3),
+            "identity": as_rounded(ident),
+            "flipud": as_rounded(flipud),
+            "fliplr": as_rounded(fliplr),
+            "best_shift": list(best) if best is not None else None,
+            "best_r": round(shifts[best], 3) if best is not None else None,
+            "shift0_r": round(shifts[(0, 0)], 3) if (0, 0) in shifts else None,
             "codes_offset_cells": codes_offsets(
                 meta,
                 geom.sample_rows[sid],

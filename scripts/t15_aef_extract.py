@@ -64,10 +64,13 @@ def intersecting_entries(
 
 
 # Bump when the pixel pipeline changes (overview serving, coverage reporting,
-# mosaic/NoData rules, version 3: multi-COG mosaic + no clamping).
-# A sidecar without a matching version/cell is recomputed, so a 20 m -> 40 m
-# rerun in the same directory can never reuse the old grid silently.
-EXTRACTION_VERSION = 3
+# mosaic/NoData rules, version 3: multi-COG mosaic + no clamping; version 4:
+# 10 m samples CELL CENTRES (review P1 2026-12-23), not grid corners, so a
+# north-up COG no longer puts NoData in the south row and shifts every
+# following row by one cell).
+# A sidecar without a matching version/cell is recomputed, so an old cache can
+# never be reused silently after a sampling change.
+EXTRACTION_VERSION = 4
 
 
 def sidecar_is_reusable(meta_path: Path, year: int, cell: float) -> bool:
@@ -273,9 +276,6 @@ def main() -> int:
         n0 = float(np.floor(np.min(north) / cell) * cell)
         e1 = float(np.ceil(np.max(east) / cell) * cell)
         n1 = float(np.ceil(np.max(north) / cell) * cell)
-        xs = np.arange(e0, e1 + cell, cell, dtype=np.float64)
-        ys = np.arange(n0, n1 + cell, cell, dtype=np.float64)
-        grid_x, grid_y = np.meshgrid(xs, ys)
         zone_name = f"{zone}N"
         with lock:
             index = cache.get(zone_name)
@@ -289,8 +289,19 @@ def main() -> int:
         paths = [entry["path"] for entry in entries]
         t = time.time()
         if cell <= 10:
+            # Sample CELL CENTRES (east0+(i+0.5)*cell) and produce exactly
+            # round((e1-e0)/cell) x round((n1-n0)/cell) cells, south-up rows.
+            # The old corner grid (arange(e0, e1+cell)) sampled cell corners
+            # and added an extra row/col; with a north-up COG the south row
+            # landed one pixel outside and every later row was off by one
+            # (review P1 2026-12-23).
+            grid_w = max(1, round((e1 - e0) / cell))
+            grid_h = max(1, round((n1 - n0) / cell))
+            xs = e0 + (np.arange(grid_w, dtype=np.float64) + 0.5) * cell
+            ys = n0 + (np.arange(grid_h, dtype=np.float64) + 0.5) * cell
+            grid_x, grid_y = np.meshgrid(xs, ys)
             features, coverage = read_aef_points(paths, grid_x.ravel(), grid_y.ravel())
-            h, w = len(ys), len(xs)
+            h, w = grid_h, grid_w
             codes = features.reshape(64, h, w)
             cell_x, cell_y = cell, cell
             aef_meta = {"valid_share": coverage}

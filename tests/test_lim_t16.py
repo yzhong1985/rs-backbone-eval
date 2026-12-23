@@ -22,6 +22,8 @@ from PIL import Image  # noqa: E402
 from rs_backbone_eval.registry import Registry  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+TILE_TRANSFORM = [4.492e-6, 0.0, 114.0, 0.0, -4.492e-6, 37.0]
+TILE_WINDOW = [0, 0, 1024, 1024]
 
 
 def _task():
@@ -64,6 +66,8 @@ def _write_tile(root: Path, sample_id: str = "neiqiu_00000001") -> dict:
         valid_share=np.float32(1.0),
         year=np.int16(2024),
         aef_size=np.int16(64),
+        transform=np.asarray(TILE_TRANSFORM, dtype=np.float64),
+        window=np.asarray(TILE_WINDOW, dtype=np.int64),
     )
     return {
         "task_id": "T16",
@@ -72,8 +76,8 @@ def _write_tile(root: Path, sample_id: str = "neiqiu_00000001") -> dict:
         "split": "train",
         "image_paths": ["raw/hebei-forestry/neiqiu/Images/00000001.tif"],
         "label_path": "raw/hebei-forestry/neiqiu/Masks/00000001.png",
-        "window": [0, 0, 1024, 1024],
-        "transform": [4.492e-6, 0.0, 114.0, 0.0, -4.492e-6, 37.0],
+        "window": list(TILE_WINDOW),
+        "transform": list(TILE_TRANSFORM),
         "crs": "EPSG:4326",
     }
 
@@ -83,6 +87,7 @@ def test_protocols_registered_and_mapped() -> None:
     protocols = {p.protocol_id: p for p in registry.protocols()}
     assert set(t16.PROTOCOLS) == {
         "lim_t16_frozen",
+        "lim_t16_frozen_e40",
         "lim_t16_frozen_aef",
         "lim_t16_finetune",
         "lim_t16_finetune_aef",
@@ -97,7 +102,12 @@ def test_protocols_registered_and_mapped() -> None:
         assert protocols[name].tasks == ["T16"]
         assert protocols[name].workers == ["lim"]
         assert protocols[name].panel == "diagnostic"
-        assert protocols[name].seeds == [17, 42, 73]
+        if name == "lim_t16_frozen_e40":
+            assert protocols[name].seeds == [17]
+            assert protocols[name].epochs == 40
+            assert protocols[name].learning_rate == pytest.approx(0.001)
+        else:
+            assert protocols[name].seeds == [17, 42, 73]
     assert "T16" in TASK_IDS and TASK_PROTOCOLS["T16"] == set(t16.PROTOCOLS)
     assert protocols["lim_t16_frozen_aef"].aef_year == 2024
     assert protocols["lim_t16_finetune_aef"].aef_year == 2024
@@ -199,3 +209,30 @@ def test_score_tiles_reports_three_class_and_region_metrics(tmp_path: Path) -> N
     assert metrics["mean_iou_neiqiu"] == pytest.approx(0.25 / 3)
     assert "neiqiu_b00_00" in groups
     assert _task().task_id == "T16"
+
+
+def test_aef_read_and_preflight_reject_stale_or_legacy_cache(tmp_path: Path) -> None:
+    row = _write_tile(tmp_path)
+    assert t16.read_aef(tmp_path, row, 2024).shape == (64, 64, 64)
+    t16.preflight_aef_grids([row], tmp_path, 2024)
+
+    # Same sample_id, tile longitude origin moved by 0.05 degrees: the
+    # extractor invalidates the cache and training must reject it too.
+    shifted = dict(row)
+    shifted["transform"] = [TILE_TRANSFORM[0], 0.0, 114.05, 0.0, TILE_TRANSFORM[4], 37.0]
+    with pytest.raises(ValueError, match="affine mismatch"):
+        t16.read_aef(tmp_path, shifted, 2024)
+    with pytest.raises(ValueError, match="affine mismatch"):
+        t16.preflight_aef_grids([shifted], tmp_path, 2024)
+
+    cropped = dict(row, window=[0, 0, 512, 512])
+    with pytest.raises(ValueError, match="window"):
+        t16.read_aef(tmp_path, cropped, 2024)
+
+    # Legacy 2017-era caches without affine/window identity must fail closed.
+    path = tmp_path / "derived" / "t16-aef2024" / f"{row['sample_id']}.npz"
+    with np.load(path) as payload:
+        data = {key: payload[key] for key in payload.files if key not in ("transform", "window")}
+    np.savez_compressed(path, **data)
+    with pytest.raises(ValueError, match="identity metadata"):
+        t16.read_aef(tmp_path, row, 2024)

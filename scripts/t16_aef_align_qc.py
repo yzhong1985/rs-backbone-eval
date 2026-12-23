@@ -374,11 +374,14 @@ def colorize_label(label: np.ndarray) -> np.ndarray:
 
 
 def pca_rgb_codes(codes: np.ndarray) -> np.ndarray:
-    """Per-tile raw-code PCA visual, same recipe as ``scripts/t8_aef_visual_qc.py``.
+    """Raw-code PCA visual, same recipe as ``scripts/t8_aef_visual_qc.py``.
 
     Raw int8 codes are centred per band, the top-3 spatial components are
-    stretched with 2/98 percentiles.  This is a visualisation only; the
-    quantitative checks use the decoded float features.
+    stretched with 2/98 percentiles.  For a single tile this is the T8 visual;
+    a seam mosaic must pass the horizontally concatenated pair as one array
+    so both tiles share the PCA basis and colour stretch (review P2
+    2026-12-23).  This is a visualisation only; the quantitative checks use
+    the decoded float features.
     """
     bands, h, w = codes.shape
     x = codes.reshape(bands, -1).astype(np.float32)
@@ -505,10 +508,13 @@ def mosaic_panel(
     left, right = pair
     imgs = [read_image(data_root, left), read_image(data_root, right)]
     labels = [read_label(data_root, left), read_label(data_root, right)]
-    aefs = [pca_rgb_codes(read_aef(data_root, row, year)) for row in pair]
     rgb = np.concatenate([imgs[0][:3], imgs[1][:3]], axis=2)
     label = np.concatenate(labels, axis=1)
-    aef_rgb = np.concatenate(aefs, axis=1)  # [64, 128, 3]
+    # Fit PCA and the 2/98 stretch ONCE on the two-tile mosaic: per-tile fits
+    # paint the same 64-d boundary vector two different colours and create a
+    # fake seam (review P2 2026-12-23).
+    codes_mosaic = np.concatenate([read_aef(data_root, row, year) for row in pair], axis=2)
+    aef_rgb = pca_rgb_codes(codes_mosaic)  # [64, 128, 3]
     rgb_m = np.transpose(rgb, (1, 2, 0))
     aef_up = np.asarray(Image.fromarray(aef_rgb).resize((TILE * 2, TILE), Image.NEAREST))
     blend = ((rgb_m.astype(np.uint16) + aef_up.astype(np.uint16)) // 2).astype(np.uint8)

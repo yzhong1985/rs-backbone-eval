@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -43,9 +44,12 @@ import rasterio
 from rasterio.warp import transform as warp_transform
 from rasterio.windows import Window
 
-AEF_DIM = 64
-AEF_SIZE = 64
-NODATA = -128
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from rs_backbone_eval.t16_aef import AEF_DIM, AEF_SIZE, NODATA, grid_identity_matches  # noqa: E402
+
 DEFAULT_DATA_ROOT = Path("/geodata/rs-eval/data")
 DEFAULT_MANIFEST = Path(
     "/geodata/rs-eval/data/manifests/T16/"
@@ -112,13 +116,7 @@ def _npz_is_current(
     """
     try:
         with np.load(out_path) as payload:
-            if int(payload["year"]) != year:
-                return False, 0.0
-            if int(payload["aef_size"]) != aef_size:
-                return False, 0.0
-            if list(payload["transform"]) != [float(v) for v in row["transform"]]:
-                return False, 0.0
-            if list(payload["window"]) != [int(v) for v in row["window"]]:
+            if not grid_identity_matches(payload, row, year, aef_size):
                 return False, 0.0
             if sorted(payload["cog_ids"].tolist()) != sorted(c["id"] for c in cogs):
                 return False, 0.0

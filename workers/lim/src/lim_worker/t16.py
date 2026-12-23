@@ -50,6 +50,7 @@ from rs_backbone_eval.normalization import imagenet_rgb
 from rs_backbone_eval.registry import ProtocolSpec, TaskSpec
 from rs_backbone_eval.schedule import build_scheduler
 from rs_backbone_eval.selection import BestCheckpoint, validation_every
+from rs_backbone_eval.t16_aef import validate_t16_aef_grid
 from rs_backbone_eval.worker_runtime import RunWriter
 
 from .arms import AEF_DIM, ArmModel, decode_aef, head_hash
@@ -79,6 +80,7 @@ AEF_FILL = -128
 
 PROTOCOLS: dict[str, dict] = {
     "lim_t16_frozen": {"arm": "B0"},
+    "lim_t16_frozen_e40": {"arm": "B0"},
     "lim_t16_frozen_aef": {"arm": "R", "aef": "real", "inject": "adaln"},
     "lim_t16_finetune": {"arm": "B0", "finetune": True},
     "lim_t16_finetune_aef": {
@@ -156,20 +158,45 @@ def read_label_window(data_root: Path, row: dict, window: tuple[int, int, int, i
 
 
 def read_aef(data_root: Path, row: dict, year: int = AEF_YEAR) -> np.ndarray:
-    """``[64, 64, 64]`` int8 AEF codes for one 1024 tile."""
+    """``[64, 64, 64]`` int8 AEF codes for one 1024 tile.
+
+    The cached grid's geometric identity (tile affine and pixel window) is
+    validated against the manifest row before it can be used; a stale cache
+    under the same sample_id raises instead of silently training on moved
+    features (review P1 2026-12-23).
+    """
     path = aef_tile_path(data_root, row, year)
     if not path.is_file():
         raise FileNotFoundError(f"{row['sample_id']}: missing AEF grid {path}")
     with np.load(path) as payload:
+        validate_t16_aef_grid(payload, row, year, AEF_SIZE)
         codes = payload["codes"].astype(np.int8, copy=False)
         if codes.shape != (AEF_DIM, AEF_SIZE, AEF_SIZE):
             raise ValueError(
                 f"{row['sample_id']}: AEF shape {tuple(codes.shape)} != "
                 f"({AEF_DIM}, {AEF_SIZE}, {AEF_SIZE})"
             )
-        if "year" in payload.files and int(payload["year"]) != year:
-            raise ValueError(f"{row['sample_id']}: AEF year {int(payload['year'])} != {year}")
         return codes.astype(np.int8, copy=True)
+
+
+def preflight_aef_grids(rows: list[dict], data_root: Path, year: int = AEF_YEAR) -> None:
+    """Validate every AEF cache's affine/window/year before training starts.
+
+    Mirrors the extractor's identity check (shared ``t16_aef`` helper) over
+    train/validation/test rows so a stale cache fails before the first step.
+    """
+    missing: list[str] = []
+    for row in rows:
+        if not aef_tile_path(data_root, row, year).is_file():
+            missing.append(row["sample_id"])
+    if missing:
+        raise FileNotFoundError(
+            f"AEF grid missing for {len(missing)} tiles, e.g. {sorted(missing)[:3]}"
+        )
+    for row in rows:
+        path = aef_tile_path(data_root, row, year)
+        with np.load(path) as payload:
+            validate_t16_aef_grid(payload, row, year, AEF_SIZE)
 
 
 def flip_arrays(
@@ -425,15 +452,7 @@ def train_t16(
                 f"{summary_path}: expected AEF {aef_year} / {AEF_SIZE}x{AEF_SIZE}, "
                 f"got {summary.get('year')} / {summary.get('aef_size')}"
             )
-        missing = sorted(
-            row["sample_id"]
-            for row in train_rows + val_rows + test_rows
-            if not aef_tile_path(data_root, row, aef_year).is_file()
-        )
-        if missing:
-            raise FileNotFoundError(
-                f"AEF grid missing for {len(missing)} tiles, e.g. {missing[:3]}"
-            )
+        preflight_aef_grids(train_rows + val_rows + test_rows, data_root, aef_year)
 
     torch.manual_seed(seed)
     np.random.seed(seed)

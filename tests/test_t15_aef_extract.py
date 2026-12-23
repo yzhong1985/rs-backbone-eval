@@ -349,3 +349,158 @@ def test_codes_offsets_uses_point_projection_on_rotated_imagery() -> None:
     )
     assert offsets["east_max"] <= 0.5 + 1e-6
     assert offsets["north_max"] <= 0.5 + 1e-6
+
+
+def test_10m_extraction_samples_cell_centres_on_north_up_cog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """North-up COG: south row must be the southern cell, not NoData + shift.
+
+    Regression (review P1 2026-12-23): the extractor built a grid of cell
+    corners ``e0 + k*cell`` (with an extra boundary row/col); for a north-up
+    raster the south row landed one pixel outside the COG (NoData) and every
+    following row was shifted by one cell.  The fixed entry samples centres
+    ``e0 + (k+0.5)*cell`` and emits exactly the snapped cell grid.
+    """
+    module = load_module(EXTRACT_PATH, "t15_aef_extract_north_up_test")
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    raw.joinpath("scenes.json").write_text(
+        json.dumps([{"scene": "scene", "batch": "b3", "A": "scene.tiff"}]),
+        encoding="utf-8",
+    )
+    # EPSG:32651 raw scene whose UTM bounds (500002..500638, 5199362..5199998)
+    # snap to e0=500000, e1=500640 (64 cells), n0=5199360, n1=5200000.
+    with rasterio.open(
+        raw / "scene.tiff",
+        "w",
+        driver="GTiff",
+        width=64,
+        height=64,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:32651",
+        transform=from_origin(500002.0, 5199998.0, 9.9375, 9.9375),
+    ) as dst:
+        dst.write(np.zeros((1, 64, 64), dtype="uint8"))
+    cog = tmp_path / "north_up.tiff"
+    with rasterio.open(
+        cog,
+        "w",
+        driver="GTiff",
+        width=64,
+        height=64,
+        count=64,
+        dtype="int8",
+        nodata=-128,
+        crs="EPSG:32651",
+        transform=from_origin(500000.0, 5200000.0, 10.0, 10.0),
+    ) as dst:
+        data = np.zeros((64, 64, 64), dtype="int8")
+        # North-up raster row r (from north) gets code 64-r: south raster row
+        # 63 has code 1, so the south-up output grid row j must hold code j+1.
+        data[0] = (64 - np.arange(64, dtype=np.int16))[:, None].astype("int8")
+        dst.write(data)
+
+    def fake_slice(parquet: object, year: int, zone: str) -> dict:
+        return {
+            "entries": [
+                {
+                    "path": str(cog),
+                    "bounds": [500000.0, 5199360.0, 500640.0, 5200000.0],
+                }
+            ]
+        }
+
+    monkeypatch.setattr(module, "official_slice", fake_slice)
+    out = tmp_path / "out"
+    out.mkdir()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "t15_aef_extract.py",
+            "--scenes",
+            str(raw / "scenes.json"),
+            "--raw",
+            str(raw),
+            "--out",
+            str(out),
+            "--year",
+            "2024",
+            "--cell-size",
+            "10",
+            "--workers",
+            "1",
+        ],
+    )
+    assert module.main() == 0
+    report = json.loads((out / "rollup.json").read_text(encoding="utf-8"))[0]
+    assert report["grid"] == [64, 64]
+    assert report["version"] == module.EXTRACTION_VERSION == 4
+    with np.load(out / "scene.npz") as payload:
+        features = payload["features"]
+        assert features.shape == (64, 64, 64)
+        assert float(payload["east0"]) == 500000.0
+        assert float(payload["north0"]) == 5199360.0
+        # band 0 codes decoded from the quadratic AEF encoding; grid row j
+        # (south-up) must equal the source raster row 63-j -> code j+1.
+        codes = np.sqrt(np.maximum(features[0].astype(np.float64), 0.0)) * 127.5
+        np.testing.assert_allclose(
+            codes, np.broadcast_to(np.arange(1, 65)[:, None], (64, 64)), atol=0.02
+        )
+
+
+def test_align_audit_handles_none_flip_scores_under_partial_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flip view with no overlapping valid cells must yield null, not crash.
+
+    Regression (review P2 2026-12-23): 30 valid cells in the identity view
+    passed the >=20 gate, but the flipped mask overlapped zero image cells;
+    ``score_grid`` returned None and ``round(None)`` aborted the whole audit.
+    """
+    module = load_module(AUDIT_PATH, "t15_align_audit_none_test")
+    sid = "scene__y00000_x00000"
+    grid = np.zeros((64, 8, 10), dtype=np.float16)
+    grid[:, :3, :] = 1.0  # 30 valid cells (top three rows)
+    aef_root = Path("/tmp/nonexistent-aef-root")
+
+    class FakeGeom:
+        def __init__(self) -> None:
+            self.aef_root = aef_root
+            self.meta = {
+                "scene": {
+                    "crs": "EPSG:32651",
+                    "east0": 0.0,
+                    "north0": 0.0,
+                    "cell_x": 10.0,
+                    "cell_y": 10.0,
+                }
+            }
+            self.boxes = {sid: (0, 8, 0, 10)}
+            self.sample_rows = {sid: np.zeros((16, 16), dtype=np.int32)}
+            self.sample_cols = {sid: np.zeros((16, 16), dtype=np.int32)}
+
+    geom = FakeGeom()
+    monkeypatch.setitem(module._AEF_GRIDS, (aef_root, "scene"), grid)
+    monkeypatch.setattr(
+        module,
+        "sample_window",
+        lambda scene_path, row, col: (
+            np.zeros((512, 512), dtype=np.float32),
+            rasterio.transform.Affine.identity(),
+            "EPSG:32651",
+        ),
+    )
+    monkeypatch.setattr(
+        module,
+        "sample_cells",
+        lambda grey, transform, crs, meta, rows, cols: np.where(rows < 3, 1.0, np.nan),
+    )
+    result = module.audit_one(
+        {"sample_id": sid, "group_id": "scene"}, geom, geom, {"scene": Path("unused")}
+    )
+    assert result["2017"]["flipud"] is None
+    assert result["2017"]["identity"] is not None
+    assert result["2025"]["flipud"] is None

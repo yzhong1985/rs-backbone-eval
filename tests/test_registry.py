@@ -127,6 +127,7 @@ def test_registry_contains_expected_matrix() -> None:
         "t14_b0",
         "t14_b0_wce",
         "lim_t16_frozen",
+        "lim_t16_frozen_e40",
         "lim_t16_frozen_aef",
         "lim_t16_finetune",
         "lim_t16_finetune_aef",

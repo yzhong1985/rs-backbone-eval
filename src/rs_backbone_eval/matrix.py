@@ -198,6 +198,7 @@ PROTOCOL_TRACKS = {
     # T16 Hebei forestry (out-of-domain RGB diagnostic): frozen/FT x B0/AEF
     # arms, one track per arm. Never part of the Prithvi-suite D1.
     "lim_t16_frozen": "H0",
+    "lim_t16_frozen_e40": "H0E",
     "lim_t16_frozen_aef": "HR",
     "lim_t16_finetune": "HF0",
     "lim_t16_finetune_aef": "HFR",
@@ -324,6 +325,7 @@ TRACK_NAMES = {
     "WFR": "WHU 全量微调 LIM + UPerNet 头 + AEF 注入器（T13 FT-R，部署需 AEF，诊断）",
     "change": "SpaceNet 7 建成区变化（T14 B0，诊断，单独一轨，不并入 Prithvi-suite D1）",
     "H0": "河北林草 冻结 LIM + UPerNet 头，RGB（T16 B0，诊断）",
+    "H0E": "河北林草 冻结 LIM + UPerNet 头 40 epoch 预算探针（T16 B0，诊断）",
     "HR": "河北林草 冻结 LIM + AEF 2024 AdaLN 深层注入（T16 R，部署需 AEF，诊断）",
     "HF0": "河北林草 全量微调 LIM + UPerNet 头，RGB（T16 FT-B0，诊断）",
     "HFR": "河北林草 全量微调 LIM + AEF 2024 AdaLN 注入器（T16 FT-R，部署需 AEF，诊断）",
@@ -436,6 +438,7 @@ TRACK_ORDER = [
     "HFR",
     "H0L",
     "HFL",
+    "H0E",
 ]
 # Authoritative admission budgets. Worker-declared limits are audit metadata,
 # never the standard for admitting that worker's own run. T9 is step-based;
@@ -567,6 +570,7 @@ DIAGNOSTIC_TRACKS = {
     "HFR",
     "H0L",
     "HFL",
+    "H0E",
 }
 TASK_NAMES = {
     "T1": "洪水水体（Sen1Floods11）",
