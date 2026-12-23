@@ -1,0 +1,17 @@
+protocol_id: lim_t16_finetune_aef
+# T16 full fine-tune + AEF 2017 AdaLN-Zero injection at the two deep LIM levels.
+# Same recipe, rates and 20-epoch budget as lim_t16_finetune; only the AEF branch
+# is added. AEF 2017 is a temporal-mismatch teacher; panel: diagnostic.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+aef_year: 2017
+seeds: [17, 42, 73]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 20
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T16]

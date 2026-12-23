@@ -25,6 +25,7 @@ if __package__ in (None, ""):  # executed as a plain script
     from lim_worker.t8 import T8_TRAIN_PROTOCOLS
     from lim_worker.t9 import LimSegmentation, load_rows, tile_geometry, train_t9
     from lim_worker.t10 import train_t10
+    from lim_worker.t16 import T16_PROTOCOLS
     from rs_backbone_eval.data.isaid_io import read_rgb
 else:
     from rs_backbone_eval.data.isaid_io import read_rgb
@@ -33,8 +34,9 @@ else:
     from .t8 import T8_TRAIN_PROTOCOLS
     from .t9 import LimSegmentation, load_rows, tile_geometry, train_t9
     from .t10 import train_t10
+    from .t16 import T16_PROTOCOLS
 
-TASK_IDS = {"T8", "T9", "T10", "T11", "T13", "T14"}
+TASK_IDS = {"T8", "T9", "T10", "T11", "T13", "T14", "T16"}
 # T13 protocols routed to lim_worker.t13_fusion_train (kept literal so the runner stays light).
 FUSION_PROTOCOL_IDS = frozenset(
     {
@@ -104,6 +106,9 @@ TASK_PROTOCOLS = {
     # T14 SpaceNet 7 change baseline; the recipe lives in lim_worker.t14. t14_b0 is
     # superseded (unweighted CE) and no longer trainable.
     "T14": {"t14_b0_wce"},
+    # T16 Hebei forestry (3-class RGB, 1024 tiles): frozen/FT B0 and AEF 2017
+    # AdaLN arms live in lim_worker.t16.
+    "T16": set(T16_PROTOCOLS),
 }
 
 
@@ -440,6 +445,18 @@ def train_action(request: WorkerRequest, writer: RunWriter, event_log) -> int:
                 protocol=protocol,
                 task_spec=task_spec,
                 checkpoint=checkpoint,
+            )
+        if task_spec.task_id == "T16":
+            from lim_worker.t16 import train_t16
+
+            return train_t16(
+                request,
+                writer,
+                event_log,
+                protocol=protocol,
+                task_spec=task_spec,
+                checkpoint=checkpoint,
+                model_id=model_spec.model_id,
             )
         if task_spec.task_id == "T10":
             return train_t10(

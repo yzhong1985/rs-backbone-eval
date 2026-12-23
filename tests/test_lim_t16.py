@@ -1,0 +1,183 @@
+"""CPU tests for T16 data layer, AEF alignment and arm wiring (LIM worker env).
+
+uv run --project workers/lim --with pytest python -m pytest tests/test_lim_t16.py -q
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("torch")
+pytest.importorskip("rasterio")
+import rasterio  # noqa: E402
+import torch  # noqa: E402
+from lim_worker import t16  # noqa: E402
+from lim_worker.arms import ArmModel  # noqa: E402
+from lim_worker.runner import TASK_IDS, TASK_PROTOCOLS  # noqa: E402
+from PIL import Image  # noqa: E402
+
+from rs_backbone_eval.registry import Registry  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _task():
+    return next(t for t in Registry(ROOT / "configs").tasks() if t.task_id == "T16")
+
+
+def _write_tile(root: Path, sample_id: str = "neiqiu_00000001") -> dict:
+    image_path = root / "raw" / "hebei-forestry" / "neiqiu" / "Images" / "00000001.tif"
+    label_path = root / "raw" / "hebei-forestry" / "neiqiu" / "Masks" / "00000001.png"
+    image_path.parent.mkdir(parents=True, exist_ok=True)
+    label_path.parent.mkdir(parents=True, exist_ok=True)
+    image = np.zeros((3, 1024, 1024), dtype=np.uint8)
+    image[0] = np.arange(1024, dtype=np.uint8)[None, :]
+    image[1] = np.arange(1024, dtype=np.uint8)[:, None]
+    with rasterio.open(
+        image_path,
+        "w",
+        driver="GTiff",
+        width=1024,
+        height=1024,
+        count=3,
+        dtype="uint8",
+    ) as dst:
+        dst.write(image)
+    label = np.zeros((1024, 1024), dtype=np.uint8)
+    label[0:512, 0:512] = 1
+    label[512:1024, 0:1024] = 2
+    Image.fromarray(label, mode="L").save(label_path)
+    aef_dir = root / "derived" / "t16-aef2017"
+    aef_dir.mkdir(parents=True, exist_ok=True)
+    codes = np.zeros((64, 64, 64), dtype=np.int8)
+    for row in range(64):
+        codes[0, row, :] = row
+    for col in range(64):
+        codes[1, :, col] = col
+    codes[2] = 7
+    np.savez_compressed(
+        aef_dir / f"{sample_id}.npz",
+        codes=codes,
+        valid_share=np.float32(1.0),
+        year=np.int16(2017),
+        aef_size=np.int16(64),
+    )
+    return {
+        "task_id": "T16",
+        "sample_id": sample_id,
+        "group_id": "neiqiu_b00_00",
+        "split": "train",
+        "image_paths": ["raw/hebei-forestry/neiqiu/Images/00000001.tif"],
+        "label_path": "raw/hebei-forestry/neiqiu/Masks/00000001.png",
+        "window": [0, 0, 1024, 1024],
+        "transform": [4.492e-6, 0.0, 114.0, 0.0, -4.492e-6, 37.0],
+        "crs": "EPSG:4326",
+    }
+
+
+def test_protocols_registered_and_mapped() -> None:
+    registry = Registry(ROOT / "configs")
+    protocols = {p.protocol_id: p for p in registry.protocols()}
+    assert set(t16.PROTOCOLS) == {
+        "lim_t16_frozen",
+        "lim_t16_frozen_aef",
+        "lim_t16_finetune",
+        "lim_t16_finetune_aef",
+    }
+    for name in t16.PROTOCOLS:
+        assert name in protocols
+        assert protocols[name].tasks == ["T16"]
+        assert protocols[name].workers == ["lim"]
+        assert protocols[name].panel == "diagnostic"
+        assert protocols[name].seeds == [17, 42, 73]
+    assert "T16" in TASK_IDS and TASK_PROTOCOLS["T16"] == set(t16.PROTOCOLS)
+    assert protocols["lim_t16_frozen_aef"].aef_year == 2017
+    assert protocols["lim_t16_finetune_aef"].train_backbone is True
+
+
+def test_dataset_reads_crop_and_aligned_aef(tmp_path: Path) -> None:
+    row = _write_tile(tmp_path)
+    ds = t16.T16Tiles([row], tmp_path, with_aef=True, augment=False, seed=17)
+    item = ds[0]
+    assert item["image"].shape == (3, 512, 512)
+    assert item["label"].shape == (512, 512)
+    assert item["aef"].shape == (64, 32, 32)
+    # top-left crop: AEF rows 0..31, cols 0..31; class labels 1 in top half, 2 below
+    assert int(item["aef"][0, 5, 0]) == 5
+    assert int(item["aef"][1, 0, 7]) == 7
+    assert torch.all(item["aef"][2] == 7)
+    assert int(item["label"][0, 0]) == 1
+    assert int(item["label"][511, 0]) == 1
+    assert int(item["label"][511, 511]) == 1  # top-left 512 crop is all class 1
+
+
+def test_augmented_crop_stays_on_aef_grid(tmp_path: Path) -> None:
+    row = _write_tile(tmp_path)
+    ds = t16.T16Tiles([row], tmp_path, with_aef=True, augment=True, seed=17)
+    for epoch in range(5):
+        ds.set_epoch(epoch)
+        item = ds[0]
+        # AEF row codes are 0..63; any 32-wide crop (possibly vertically
+        # flipped) must be 32 consecutive values, monotone.
+        rows = item["aef"][0, :, 0].numpy()
+        ordered = rows if rows[0] <= rows[-1] else rows[::-1]
+        assert np.all(np.diff(ordered) == 1)
+        assert ordered[0] >= 0 and ordered[-1] < 64
+        assert item["aef"].shape == (64, 32, 32)
+
+
+def test_flips_keep_image_label_and_aef_aligned() -> None:
+    image = np.arange(3 * 4 * 4).reshape(3, 4, 4)
+    label = np.arange(16).reshape(4, 4)
+    aef = np.arange(2 * 4 * 4).reshape(2, 4, 4)
+    im2, la2, ae2 = t16.flip_arrays(image, label, aef, (True, True))
+    assert np.array_equal(im2, image[:, ::-1, ::-1])
+    assert np.array_equal(la2, label[::-1, ::-1])
+    assert np.array_equal(ae2, aef[:, ::-1, ::-1])
+
+
+def test_adaln_injector_is_identity_at_init_and_changes_logits() -> None:
+    torch.manual_seed(0)
+    b0 = ArmModel("B0", t16.CHANNELS, 3)
+    r = ArmModel("R", t16.CHANNELS, 3, inject_mode="adaln", deep_levels=(2, 3))
+    r.head.load_state_dict(b0.head.state_dict())
+    feats = [
+        torch.randn(1, 256, 16, 16),
+        torch.randn(1, 512, 8, 8),
+        torch.randn(1, 1024, 4, 4),
+        torch.randn(1, 2048, 2, 2),
+    ]
+    aef = torch.randn(1, 64, 4, 4)
+    b0.eval()
+    r.eval()
+    with torch.no_grad():
+        logits_b0 = b0(feats, torch.zeros(1, 3, 64, 64))["logits"]
+        logits_r = r(feats, torch.zeros(1, 3, 64, 64), aef)["logits"]
+    assert torch.allclose(logits_b0, logits_r, atol=1e-5)
+    with torch.no_grad():
+        r.injectors["2"].mod.weight.add_(0.1)
+        changed = r(feats, torch.zeros(1, 3, 64, 64), aef)["logits"]
+    assert not torch.allclose(logits_b0, changed)
+
+
+def test_score_tiles_reports_three_class_and_region_metrics(tmp_path: Path) -> None:
+    row = _write_tile(tmp_path)
+
+    def predict(image: torch.Tensor, aef: torch.Tensor | None) -> torch.Tensor:
+        logits = torch.zeros((image.shape[0], 3, image.shape[2], image.shape[3]))
+        logits[:, 0] = 5.0  # always predict background
+        return logits
+
+    metrics, groups = t16.score_tiles(
+        [row], tmp_path, predict, with_aef=False, batch=2, aef_year=2017
+    )
+    # label: top-left 512x512 = class 1, bottom half = class 2, top-right = class 0;
+    # predicting background everywhere gives IoU 0.25 (class 0) + 0 + 0.
+    assert metrics["mean_iou"] == pytest.approx(0.25 / 3)
+    assert metrics["mean_iou_foreground"] == pytest.approx(0.0)
+    assert metrics["mean_iou_neiqiu"] == pytest.approx(0.25 / 3)
+    assert "neiqiu_b00_00" in groups
+    assert _task().task_id == "T16"

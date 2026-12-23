@@ -195,6 +195,12 @@ PROTOCOL_TRACKS = {
     # a cell or a mean with the Prithvi tasks.
     "t14_b0": "change",
     "t14_b0_wce": "change",
+    # T16 Hebei forestry (out-of-domain RGB diagnostic): frozen/FT x B0/AEF
+    # arms, one track per arm. Never part of the Prithvi-suite D1.
+    "lim_t16_frozen": "H0",
+    "lim_t16_frozen_aef": "HR",
+    "lim_t16_finetune": "HF0",
+    "lim_t16_finetune_aef": "HFR",
 }
 # Declared input budget of every T11 protocol. Two protocols with different
 # budgets must never share a cell; ``build_matrix`` enforces this instead of
@@ -311,6 +317,10 @@ TRACK_NAMES = {
     "WF0": "WHU 全量微调 LIM + UPerNet 头，RGB，纯 CE（T13 FT-B0，诊断）",
     "WFR": "WHU 全量微调 LIM + UPerNet 头 + AEF 注入器（T13 FT-R，部署需 AEF，诊断）",
     "change": "SpaceNet 7 建成区变化（T14 B0，诊断，单独一轨，不并入 Prithvi-suite D1）",
+    "H0": "河北林草 冻结 LIM + UPerNet 头，RGB（T16 B0，诊断）",
+    "HR": "河北林草 冻结 LIM + AEF 2017 AdaLN 深层注入（T16 R，部署需 AEF，诊断）",
+    "HF0": "河北林草 全量微调 LIM + UPerNet 头，RGB（T16 FT-B0，诊断）",
+    "HFR": "河北林草 全量微调 LIM + AEF 2017 AdaLN 注入器（T16 FT-R，部署需 AEF，诊断）",
 }
 # T11 的 BA 仅跑 aef_annual_2019 单模型单轨（T11 不并入 Prithvi-suite D1：
 # 全部输入是年度合成 64 维特征，交付时另列一枚）。排序在所有常规轨道之后，
@@ -412,6 +422,10 @@ TRACK_ORDER = [
     "WF0",
     "WFR",
     "change",
+    "H0",
+    "HR",
+    "HF0",
+    "HFR",
 ]
 # Authoritative admission budgets. Worker-declared limits are audit metadata,
 # never the standard for admitting that worker's own run. T9 is step-based;
@@ -438,6 +452,8 @@ OFFICIAL_EPOCHS = {
     "T13": 20,
     # T14 change baseline (protocol t14_b0_wce declares 20 epochs, warmup1-cosine).
     "T14": 20,
+    # T16 Hebei forestry arms all declare 20 epochs, warmup1-cosine.
+    "T16": 20,
 }
 # Official test-fold sizes. Workers compare their evaluated sample count against
 # this independent anchor (review 2026-11-04 round 2-5): a manifest that shrank
@@ -533,6 +549,12 @@ DIAGNOSTIC_TRACKS = {
     # T14 change baseline: diagnostic until a gate promotes it. Its runs stay in the
     # report's detail tables but not in the matrix, scorecard, Pareto or portal.
     "change",
+    # T16 Hebei forestry: out-of-domain RGB diagnostic (single sensor, single
+    # worker). All four arms stay diagnostic and never feed headline/scorecard/D1.
+    "H0",
+    "HR",
+    "HF0",
+    "HFR",
 }
 TASK_NAMES = {
     "T1": "洪水水体（Sen1Floods11）",
@@ -543,6 +565,7 @@ TASK_NAMES = {
     "T11O128": "农作物品类（PASTIS-HD，OlmoEarth v1.3 128 维）",
     "T11D": "农作物品类（PASTIS-HD，RGB+NIR 四波段学生）",
     "T11P": "农作物品类（PASTIS-HD，六波段 Clay/Prithvi/AnySat 匹配对）",
+    "T16": "河北林草林地多分类（乔木/灌木/背景，RGB 1024 瓦片，域外诊断）",
 }
 
 

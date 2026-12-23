@@ -1,0 +1,666 @@
+"""T16 (Hebei forestry, 乔木/灌木/背景) LIM baseline and AEF injection arms.
+
+Four protocols share the T13 recipe (512 px windows, effective batch 8,
+20 epochs, warmup1-cosine, ImageNet RGB normalization, CE):
+
+=====================  =====  ===========================================
+protocol               arm    note
+=====================  =====  ===========================================
+lim_t16_frozen         B0     frozen LIM + UPerNet head, image only
+lim_t16_frozen_aef     R      same, + AEF 2017 AdaLN-Zero deep injection
+lim_t16_finetune       B0     full fine-tune of LIM + head, image only
+lim_t16_finetune_aef   R      full fine-tune + AEF 2017 AdaLN-Zero
+=====================  =====  ===========================================
+
+AEF is extracted per 1024 px tile as a 64x64 grid of int8 codes
+(``data_root/derived/t16-aef2017/<sample_id>.npz``); a 512 px training/eval
+window reads the exact 32x32 sub-grid, which matches the stride-16 feature
+level.  Each 1024 tile is evaluated with four non-overlapping 512 windows and
+the logits are stitched before scoring; the primary metric is 3-class mIoU
+(background/乔木/灌木), with foreground-only mIoU and per-region mIoU also
+recorded.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+import numpy as np
+import rasterio
+import torch
+import torch.nn.functional as F
+from PIL import Image
+from rasterio.windows import Window
+from torch import nn
+from torch.utils.data import DataLoader, Dataset
+
+from rs_backbone_eval.contracts import WorkerRequest
+from rs_backbone_eval.data.manifest import require_no_group_leakage
+from rs_backbone_eval.evaluation import to_metric_records
+from rs_backbone_eval.evaluation.confusion import ConfusionMatrix, GroupConfusion
+from rs_backbone_eval.evaluation.segmentation import multiclass_metrics
+from rs_backbone_eval.matrix import stopped_short_of_budget
+from rs_backbone_eval.normalization import imagenet_rgb
+from rs_backbone_eval.registry import ProtocolSpec, TaskSpec
+from rs_backbone_eval.schedule import build_scheduler
+from rs_backbone_eval.selection import BestCheckpoint, validation_every
+from rs_backbone_eval.worker_runtime import RunWriter
+
+from .arms import AEF_DIM, ArmModel, decode_aef, head_hash
+from .mit import load_encoder, mit_huge
+from .t13 import (
+    FULL_CHECKPOINT,
+    FullModel,
+    amp_context,
+    finetune_limit,
+    make_optimizer,
+    require_finetune_steps,
+    run_train_epoch,
+    save_full_checkpoint,
+)
+
+TASK_ID = "T16"
+NUM_CLASSES = 3
+IGNORE_INDEX = 255
+CHANNELS = (256, 512, 1024, 2048)
+EFFECTIVE_BATCH = 8
+TILE = 1024
+CROP = 512
+AEF_SIZE = 64
+AEF_CROP = 32
+AEF_YEAR = 2017
+AEF_FILL = -128
+
+PROTOCOLS: dict[str, dict] = {
+    "lim_t16_frozen": {"arm": "B0"},
+    "lim_t16_frozen_aef": {"arm": "R", "aef": "real", "inject": "adaln"},
+    "lim_t16_finetune": {"arm": "B0", "finetune": True},
+    "lim_t16_finetune_aef": {
+        "arm": "R",
+        "aef": "real",
+        "inject": "adaln",
+        "finetune": True,
+    },
+}
+T16_PROTOCOLS = PROTOCOLS
+FINETUNE_ARMS = ("B0", "R")
+
+
+def aef_dir_name(year: int) -> str:
+    return f"t16-aef{year}"
+
+
+def aef_tile_path(data_root: Path, row: dict, year: int = AEF_YEAR) -> Path:
+    return data_root / "derived" / aef_dir_name(year) / f"{row['sample_id']}.npz"
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def load_rows(manifest: Path, split: str) -> list[dict]:
+    rows = []
+    with Path(manifest).open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row.get("task_id") == TASK_ID and row.get("split") == split:
+                rows.append(row)
+    return rows
+
+
+def read_image_window(data_root: Path, row: dict, window: tuple[int, int, int, int]) -> np.ndarray:
+    """``[3, h, w]`` uint8 RGB window."""
+    x, y, w, h = window
+    with rasterio.open(data_root / row["image_paths"][0]) as src:
+        if src.count != 3:
+            raise ValueError(f"{row['sample_id']}: expected 3 RGB bands, got {src.count}")
+        return src.read(window=Window(x, y, w, h))
+
+
+def read_label_window(data_root: Path, row: dict, window: tuple[int, int, int, int]) -> np.ndarray:
+    """``[h, w]`` int64 labels in {0, 1, 2}."""
+    x, y, w, h = window
+    with Image.open(data_root / row["label_path"]) as image:
+        array = np.asarray(image.crop((x, y, x + w, y + h)))
+    if array.ndim != 2:
+        raise ValueError(f"{row['sample_id']}: expected a single-band label, got {array.shape}")
+    label = array.astype(np.int64)
+    if label.min() < 0 or label.max() >= NUM_CLASSES:
+        raise ValueError(f"{row['sample_id']}: label values outside 0..2")
+    return label
+
+
+def read_aef(data_root: Path, row: dict, year: int = AEF_YEAR) -> np.ndarray:
+    """``[64, 64, 64]`` int8 AEF codes for one 1024 tile."""
+    path = aef_tile_path(data_root, row, year)
+    if not path.is_file():
+        raise FileNotFoundError(f"{row['sample_id']}: missing AEF grid {path}")
+    with np.load(path) as payload:
+        codes = payload["codes"].astype(np.int8, copy=False)
+        if codes.shape != (AEF_DIM, AEF_SIZE, AEF_SIZE):
+            raise ValueError(
+                f"{row['sample_id']}: AEF shape {tuple(codes.shape)} != "
+                f"({AEF_DIM}, {AEF_SIZE}, {AEF_SIZE})"
+            )
+        if "year" in payload.files and int(payload["year"]) != year:
+            raise ValueError(f"{row['sample_id']}: AEF year {int(payload['year'])} != {year}")
+        return codes.astype(np.int8, copy=True)
+
+
+def flip_arrays(
+    image: np.ndarray,
+    label: np.ndarray,
+    aef: np.ndarray | None,
+    flips: tuple[bool, bool],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    horizontal, vertical = flips
+    if horizontal:
+        image = image[:, :, ::-1]
+        label = label[:, ::-1]
+        aef = None if aef is None else aef[:, :, ::-1]
+    if vertical:
+        image = image[:, ::-1, :]
+        label = label[::-1, :]
+        aef = None if aef is None else aef[:, ::-1, :]
+    return image, label, aef
+
+
+class T16Tiles(Dataset):
+    """Random 512 px crops from 1024 px T16 tiles; image/label/AEF share flips."""
+
+    def __init__(
+        self,
+        rows: list[dict],
+        data_root: Path,
+        *,
+        with_aef: bool,
+        augment: bool,
+        seed: int = 0,
+        aef_year: int = AEF_YEAR,
+    ):
+        self.rows = rows
+        self.data_root = data_root
+        self.with_aef = with_aef
+        self.augment = augment
+        self.seed = seed
+        self.aef_year = aef_year
+        self.epoch = 0
+        self.step = TILE // AEF_SIZE
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = epoch
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, index: int) -> dict:
+        row = self.rows[index]
+        rng = np.random.default_rng((self.seed, self.epoch, index))
+        if self.augment:
+            choices = (TILE - CROP) // self.step + 1
+            x = int(rng.integers(0, choices)) * self.step
+            y = int(rng.integers(0, choices)) * self.step
+            flips = (bool(rng.integers(2)), bool(rng.integers(2)))
+        else:
+            x = y = 0
+            flips = (False, False)
+        image = read_image_window(self.data_root, row, (x, y, CROP, CROP))
+        label = read_label_window(self.data_root, row, (x, y, CROP, CROP))
+        aef = None
+        if self.with_aef:
+            codes = read_aef(self.data_root, row, self.aef_year)
+            ax, ay = x // self.step, y // self.step
+            side = CROP // self.step
+            aef = codes[:, ay : ay + side, ax : ax + side]
+        if self.augment:
+            image, label, aef = flip_arrays(image, label, aef, flips)
+        item = {
+            "image": torch.from_numpy(np.ascontiguousarray(image)),
+            "label": torch.from_numpy(np.ascontiguousarray(label)),
+        }
+        if aef is not None:
+            item["aef"] = torch.from_numpy(np.ascontiguousarray(aef))
+        return item
+
+
+class T16Inputs:
+    """ImageNet RGB normalization and frozen/fine-tune encoder calls."""
+
+    def __init__(self, encoder: nn.Module, device: str, *, finetune: bool = False):
+        rgb_mean, rgb_std = imagenet_rgb()
+        self.encoder = encoder
+        self.device = device
+        self.finetune = finetune
+        self.rgb_mean = torch.tensor(rgb_mean, device=device).view(1, 3, 1, 1)
+        self.rgb_std = torch.tensor(rgb_std, device=device).view(1, 3, 1, 1)
+        self.dtype = torch.float16 if device == "cuda" else torch.float32
+
+    def autocast(self):
+        return amp_context(self.device, self.finetune)
+
+    def features(self, image: torch.Tensor, *, grad: bool = False) -> list[torch.Tensor]:
+        rgb = (image[:, :3].float() - self.rgb_mean) / self.rgb_std
+        if not self.finetune:
+            with torch.no_grad():
+                return [level.float() for level in self.encoder(rgb.to(self.dtype))]
+        with torch.set_grad_enabled(grad), self.autocast():
+            levels = self.encoder(rgb)
+        return [level.float() for level in levels]
+
+
+def aef_input(codes: torch.Tensor, mode: str = "real") -> torch.Tensor:
+    features, valid = decode_aef(codes)
+    if mode == "zero":
+        return torch.zeros_like(features)
+    if mode != "real":
+        raise ValueError(f"unknown AEF mode {mode!r}")
+    return features * valid
+
+
+def score_tiles(
+    rows: list[dict],
+    data_root: Path,
+    predict: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
+    *,
+    with_aef: bool,
+    batch: int,
+    limit: int = 0,
+    aef_year: int = AEF_YEAR,
+) -> tuple[dict, dict]:
+    """Score each 1024 tile through four non-overlapping 512 windows.
+
+    ``limit`` caps the number of tiles (smoke runs); returns overall metrics,
+    per-region metrics and the per-block confusion JSON.
+    """
+    rows = sorted(rows, key=lambda row: (row["group_id"], row["sample_id"]))
+    if limit:
+        rows = rows[:limit]
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(row["group_id"], []).append(row)
+    keys = sorted(groups)
+    collector = GroupConfusion(NUM_CLASSES)
+    regions: dict[str, ConfusionMatrix] = {}
+    windows = ((0, 0), (CROP, 0), (0, CROP), (CROP, CROP))
+    for key in keys:
+        for row in groups[key]:
+            image = torch.from_numpy(read_image_window(data_root, row, (0, 0, TILE, TILE)))
+            label = read_label_window(data_root, row, (0, 0, TILE, TILE))
+            aef = torch.from_numpy(read_aef(data_root, row, aef_year)) if with_aef else None
+            canvas = torch.zeros((NUM_CLASSES, TILE, TILE), dtype=torch.float32)
+            for start in range(0, len(windows), batch):
+                chunk = windows[start : start + batch]
+                crops = [image[:, y : y + CROP, x : x + CROP] for x, y in chunk]
+                aef_crops = None
+                if aef is not None:
+                    side = CROP // (TILE // AEF_SIZE)
+                    aef_crops = torch.stack(
+                        [
+                            aef[
+                                :,
+                                (y // (TILE // AEF_SIZE)) : (y // (TILE // AEF_SIZE)) + side,
+                                (x // (TILE // AEF_SIZE)) : (x // (TILE // AEF_SIZE)) + side,
+                            ]
+                            for x, y in chunk
+                        ]
+                    )
+                logits = predict(torch.stack(crops), aef_crops).float().cpu()
+                for (x, y), tile_logits in zip(chunk, logits, strict=True):
+                    canvas[:, y : y + CROP, x : x + CROP] = tile_logits
+            prediction = canvas.argmax(dim=0).numpy().astype(np.int64)
+            collector.update(key, label, prediction)
+            region = row["sample_id"].split("_", 1)[0]
+            matrix = regions.get(region)
+            if matrix is None:
+                matrix = ConfusionMatrix(NUM_CLASSES)
+                regions[region] = matrix
+            matrix.update(label, prediction)
+    combined = collector.combined()
+    metrics = multiclass_metrics(combined)
+    fg = [combined.iou(index) for index in (1, 2)]
+    fg = [value for value in fg if math.isfinite(value)]
+    metrics["mean_iou_foreground"] = float(np.mean(fg)) if fg else math.nan
+    for region, matrix in sorted(regions.items()):
+        region_metrics = multiclass_metrics(matrix)
+        metrics[f"mean_iou_{region}"] = region_metrics["mean_iou"]
+        fg_region = [matrix.iou(index) for index in (1, 2)]
+        fg_region = [value for value in fg_region if math.isfinite(value)]
+        metrics[f"mean_iou_foreground_{region}"] = (
+            float(np.mean(fg_region)) if fg_region else math.nan
+        )
+    return metrics, collector.to_json()
+
+
+def train_t16(
+    request: WorkerRequest,
+    writer: RunWriter,
+    emit: Callable[..., None],
+    *,
+    protocol: ProtocolSpec,
+    task_spec: TaskSpec,
+    checkpoint: Path,
+    model_id: str,
+) -> int:
+    recipe = PROTOCOLS.get(protocol.protocol_id)
+    if recipe is None:
+        raise ValueError(f"T16 does not implement protocol {protocol.protocol_id}")
+    arm = recipe["arm"]
+    run_id, seed = request.run_id, request.seed
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    data_root = Path(request.data_root)
+    manifest = Path(request.manifest_path)
+
+    epochs = int(protocol.epochs or 0)
+    lr = float(protocol.learning_rate or 0)
+    if not epochs or not lr:
+        raise ValueError(
+            f"{protocol.protocol_id}: T16 protocols must declare epochs and learning_rate"
+        )
+    ft = bool(recipe.get("finetune"))
+    if ft != (protocol.regime == "full_finetune") or ft != protocol.train_backbone:
+        raise ValueError(
+            f"{protocol.protocol_id}: recipe fine-tune={ft} disagrees with regime "
+            f"{protocol.regime} and train_backbone={protocol.train_backbone}"
+        )
+    backbone_lr = float(protocol.backbone_learning_rate or 0) if ft else None
+    if ft and not backbone_lr:
+        raise ValueError(
+            f"{protocol.protocol_id}: full fine-tune must declare backbone_learning_rate"
+        )
+    grad_checkpoint = ft and _int_env("LIM_WORKER_GRAD_CHECKPOINT", 0) == 1
+    micro = _int_env("LIM_WORKER_MICRO_BATCH", 2 if ft else EFFECTIVE_BATCH)
+    accumulation = _int_env("LIM_WORKER_GRAD_ACCUM", EFFECTIVE_BATCH // max(micro, 1))
+    if micro * accumulation != EFFECTIVE_BATCH:
+        raise ValueError(
+            f"T16 needs effective batch {EFFECTIVE_BATCH}; got {micro} x {accumulation}"
+        )
+    limit = _int_env("LIM_WORKER_LIMIT_BATCHES", 0)
+    eval_limit = _int_env("LIM_WORKER_EVAL_IMAGES", 0)
+    workers = _int_env("LIM_WORKER_NUM_WORKERS", 6)
+
+    train_rows = load_rows(manifest, "train")
+    val_rows = load_rows(manifest, "validation")
+    test_rows = load_rows(manifest, "test")
+    require_no_group_leakage(manifest, task_spec.task_id)
+    if not (train_rows and val_rows and test_rows):
+        raise ValueError("T16 manifest needs train, validation and test tiles")
+    needs_aef = arm == "R"
+    aef_year = protocol.aef_year or AEF_YEAR
+    aef_mode = recipe.get("aef", "real")
+    if needs_aef:
+        summary_path = data_root / "derived" / aef_dir_name(aef_year) / "summary.json"
+        if not summary_path.is_file():
+            raise FileNotFoundError(f"missing AEF summary {summary_path}")
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        if (
+            int(summary.get("year", -1)) != int(aef_year)
+            or int(summary.get("aef_size", -1)) != AEF_SIZE
+        ):
+            raise ValueError(
+                f"{summary_path}: expected AEF {aef_year} / {AEF_SIZE}x{AEF_SIZE}, "
+                f"got {summary.get('year')} / {summary.get('aef_size')}"
+            )
+        missing = sorted(
+            row["sample_id"]
+            for row in train_rows + val_rows + test_rows
+            if not aef_tile_path(data_root, row, aef_year).is_file()
+        )
+        if missing:
+            raise FileNotFoundError(
+                f"AEF grid missing for {len(missing)} tiles, e.g. {missing[:3]}"
+            )
+
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    encoder = mit_huge(in_chans=3)
+    load_stats = load_encoder(checkpoint, encoder)
+    if load_stats["missing"] or load_stats["unexpected"]:
+        raise RuntimeError(f"LIM encoder did not load cleanly: {load_stats}")
+    encoder = encoder.to(device)
+    if ft:
+        encoder.use_checkpoint = grad_checkpoint
+        for parameter in encoder.parameters():
+            parameter.requires_grad_(True)
+    else:
+        encoder = encoder.eval()
+        for parameter in encoder.parameters():
+            parameter.requires_grad_(False)
+        if device == "cuda":
+            encoder = encoder.half()
+    inputs = T16Inputs(encoder, device, finetune=ft)
+    backbone_id = writer.record.model_checkpoint_sha256 or _file_sha256(checkpoint)
+    model = ArmModel(
+        arm,
+        CHANNELS,
+        NUM_CLASSES,
+        inject_mode=str(recipe.get("inject", "mlp")),
+        deep_levels=(2, 3),
+    ).to(device)
+    trainable = model.configure_trainable(train_head=True)
+    backbone_params = list(encoder.parameters()) if ft else []
+    count_backbone = sum(p.numel() for p in backbone_params)
+    count_head = sum(p.numel() for p in model.head.parameters() if p.requires_grad)
+    count_injector = (
+        sum(p.numel() for p in model.injectors.parameters() if p.requires_grad)
+        if model.injectors is not None
+        else 0
+    )
+    count_trainable = count_backbone + sum(p.numel() for p in trainable)
+    tags: dict[str, str] = {
+        "arm": arm,
+        "inject_mode": str(recipe.get("inject", "mlp")) if arm == "R" else "none",
+        "encoder": (
+            "MiT-Huge fine-tuned, fp32 weights, bf16 autocast"
+            if ft
+            else "MiT-Huge frozen, fp16 live forward"
+        ),
+        "encoder_keys_loaded": str(load_stats["loaded"]),
+        "encoder_normalization": "imagenet RGB (0-255 stats)",
+        "label_mapping": "0 background, 1 乔木 tree, 2 灌木 shrub; padding 255 ignored",
+        "metric_classes": "0..2 (3-class mean_iou); foreground and per-region mIoU reported",
+        "split": "6x6 tile spatial blocks, seed 17",
+        "augmentation": "random 512 px crop (16 px grid) + h/v flips, shared by image/label/AEF",
+        "learning_rate": f"{lr:g}",
+        "lr_schedule": protocol.lr_schedule or "constant",
+        "epochs_budget": str(epochs),
+        "micro_batch": str(micro),
+        "grad_accum": str(accumulation),
+        "effective_batch": str(EFFECTIVE_BATCH),
+        "teacher_product": (
+            f"AEF {aef_year} annual (int8, 64x64 grid per tile)" if needs_aef else "none"
+        ),
+        "deploy_inputs": "image + AEF (reference)" if needs_aef else "image only",
+        "head_hash": head_hash(model.head, backbone_id),
+        "regime": protocol.regime,
+        "trainable_parameters": str(count_trainable),
+        "trainable_parameters_backbone": str(count_backbone),
+        "trainable_parameters_head": str(count_head),
+        "trainable_parameters_injector": str(count_injector),
+    }
+    if needs_aef:
+        tags["aef_mode"] = aef_mode
+    if ft:
+        tags |= {
+            "backbone_learning_rate": f"{backbone_lr:g}",
+            "amp": "bf16 autocast (CUDA only; fp32 on CPU), fp32 master weights",
+            "gradient_checkpointing": "on (per MiT block)" if grad_checkpoint else "off",
+        }
+    writer.update(tags=tags)
+    writer.update_training(
+        head_id="upernet_gn",
+        trainable_parameters=count_trainable,
+        total_parameters=sum(p.numel() for p in model.parameters())
+        + sum(p.numel() for p in encoder.parameters()),
+    )
+    writer.update_input(preprocessing_id="t16_imagenet_rgb")
+    emit(
+        run_id,
+        "train.prepare",
+        f"T16 {protocol.protocol_id} ({arm}): {len(train_rows)} train / {len(val_rows)} val / "
+        f"{len(test_rows)} test tiles, {count_trainable} trainable",
+    )
+
+    def forward(
+        image_u8: torch.Tensor,
+        codes: torch.Tensor | None,
+        *,
+        grad: bool = False,
+    ) -> torch.Tensor:
+        image = image_u8.to(device, non_blocking=True)
+        feats = inputs.features(image, grad=grad)
+        aef = aef_input(codes.to(device), aef_mode) if arm == "R" else None
+        with inputs.autocast():
+            out = model(feats, image.float(), aef)
+        return out["logits"].float()
+
+    eval_batch = 4 if not ft else 2
+
+    def evaluate(rows: list[dict]) -> tuple[dict, dict]:
+        model.eval()
+        encoder.eval()
+        with torch.inference_mode():
+            return score_tiles(
+                rows,
+                data_root,
+                lambda image, codes: forward(image, codes, grad=False),
+                with_aef=arm == "R",
+                batch=eval_batch,
+                limit=eval_limit,
+                aef_year=aef_year,
+            )
+
+    torch.multiprocessing.set_sharing_strategy("file_system")
+    dataset = T16Tiles(
+        train_rows,
+        data_root,
+        with_aef=needs_aef,
+        augment=True,
+        seed=seed,
+        aef_year=aef_year,
+    )
+    loader = DataLoader(
+        dataset,
+        batch_size=micro,
+        shuffle=True,
+        generator=torch.Generator().manual_seed(seed),
+        num_workers=workers,
+        drop_last=True,
+        persistent_workers=False,
+    )
+    optimizer = make_optimizer(trainable, backbone_params, head_lr=lr, backbone_lr=backbone_lr)
+    limit_epoch = finetune_limit(limit, accumulation) if ft else limit
+    steps_per_epoch = math.ceil((limit_epoch or len(loader)) / accumulation)
+    scheduler = (
+        build_scheduler(optimizer, epochs * steps_per_epoch, steps_per_epoch)
+        if protocol.lr_schedule == "warmup1-cosine"
+        else None
+    )
+    best = BestCheckpoint()
+    holder: nn.Module = FullModel(encoder, model) if ft else model
+    val_every = validation_every()
+    optimizer_steps = 0
+    started = time.time()
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+
+    def micro_loss(batch: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        labels = batch["label"].to(device, non_blocking=True)
+        codes = batch.get("aef")
+        logits = forward(batch["image"], codes if arm == "R" else None, grad=ft)
+        ce = F.cross_entropy(logits, labels, ignore_index=IGNORE_INDEX)
+        return ce, ce, ce * 0.0
+
+    for epoch in range(epochs):
+        dataset.set_epoch(epoch)
+        model.train()
+        encoder.train(ft)
+        totals, batches, epoch_steps = run_train_epoch(
+            loader, micro_loss, optimizer, scheduler, accumulation, limit_epoch
+        )
+        optimizer_steps += epoch_steps
+        writer.add_curve("loss", "train", epoch, totals["loss"] / max(batches, 1))
+        emit(
+            run_id,
+            "train.epoch",
+            f"epoch {epoch + 1}/{epochs} loss={totals['loss'] / max(batches, 1):.4f}",
+            progress=(epoch + 1) / epochs,
+        )
+        if (epoch + 1) % val_every == 0 or epoch + 1 == epochs:
+            validation, _ = evaluate(val_rows)
+            writer.add_curve("mean_iou", "validation", epoch, validation["mean_iou"])
+            best.offer(validation["mean_iou"], epoch + 1, holder)
+    train_seconds = time.time() - started
+    if ft:
+        require_finetune_steps(optimizer_steps, protocol.protocol_id)
+
+    best.restore(holder)
+    if ft:
+        save_full_checkpoint(best, writer.run_dir / FULL_CHECKPOINT)
+        writer.add_artifact(
+            "checkpoint",
+            FULL_CHECKPOINT,
+            "validation-selected backbone, head and injector weights (full fine-tune)",
+        )
+    else:
+        best.save(writer.run_dir / "best_checkpoint.pt")
+        writer.add_artifact("checkpoint", "best_checkpoint.pt", "validation-selected weights")
+
+    metrics, groups = evaluate(test_rows)
+    records = to_metric_records(
+        metrics, primary_name="mean_iou", direction="maximize", split="test"
+    )
+    writer.add_metrics(records)
+    writer.add_confusion(groups, NUM_CLASSES)
+    peak = torch.cuda.max_memory_allocated() / 2**20 if device == "cuda" else 0.0
+    writer.update_training(
+        epochs_completed=epochs,
+        optimizer_steps=optimizer_steps,
+        wall_time_seconds=time.time() - started,
+        peak_gpu_memory_mb=peak,
+    )
+    writer.update(tags={"peak_gpu_memory_mb": f"{peak:.1f}"})
+    writer.update(
+        tags={
+            "selection": "best_validation_mean_iou",
+            "selected_epoch": str(best.epoch),
+            "validation_selection_score": f"{best.score:.4f}",
+            "optimizer_steps": str(optimizer_steps),
+            "train_seconds": f"{train_seconds:.1f}",
+            "test_tiles": str(len(test_rows)),
+            "validation_tiles": str(len(val_rows)),
+            "train_tiles": str(len(train_rows)),
+        }
+    )
+    summary = (
+        f"mean_iou={metrics['mean_iou']:.4f} "
+        f"foreground={metrics.get('mean_iou_foreground', float('nan')):.4f} "
+        f"neiqiu={metrics.get('mean_iou_neiqiu', float('nan')):.4f} "
+        f"zhangbei={metrics.get('mean_iou_zhangbei', float('nan')):.4f} "
+        f"({arm}{' full fine-tune' if ft else ''}, {epochs} epochs, best epoch {best.epoch})"
+    )
+    if limit or eval_limit:
+        summary += " [SMOKE]"
+    elif stopped_short_of_budget(task_spec.task_id, epochs_completed=epochs):
+        summary += " [REDUCED-BUDGET]"
+    writer.complete(summary)
+    emit(run_id, "train.metrics", summary)
+    return 0

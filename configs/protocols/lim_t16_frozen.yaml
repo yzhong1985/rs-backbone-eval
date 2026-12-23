@@ -1,0 +1,15 @@
+protocol_id: lim_t16_frozen
+# T16 Hebei forestry (3-class RGB, 1024 tiles) frozen baseline: LIM MiT-Huge
+# encoder frozen, UPerNet head trained, image only. 20 epochs, warmup1-cosine,
+# effective batch 8, 512 px crops; follows the T13 frozen recipe.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+seeds: [17, 42, 73]
+learning_rate: 0.001
+epochs: 20
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T16]
