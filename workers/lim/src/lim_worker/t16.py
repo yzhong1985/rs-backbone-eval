@@ -90,11 +90,34 @@ PROTOCOLS: dict[str, dict] = {
     "lim_t16_frozen_aef_mlp": {"arm": "R", "aef": "real", "inject": "mlp"},
     "lim_t16_frozen_aef_mlp_zero": {"arm": "R", "aef": "zero", "inject": "mlp"},
     "lim_t16_frozen_aef_s3": {"arm": "R", "aef": "real", "inject": "adaln"},
+    # AEF injection mechanism variants (diagnostic smoke, 2026-12-24): gate,
+    # direct 1x1 residual and per-level channel concat, frozen + full fine-tune.
+    "lim_t16_frozen_aef_gate": {"arm": "R", "aef": "real", "inject": "gate"},
+    "lim_t16_frozen_aef_residual": {"arm": "R", "aef": "real", "inject": "residual"},
+    "lim_t16_frozen_aef_concat": {"arm": "R", "aef": "real", "inject": "concat"},
     "lim_t16_finetune": {"arm": "B0", "finetune": True},
     "lim_t16_finetune_aef": {
         "arm": "R",
         "aef": "real",
         "inject": "adaln",
+        "finetune": True,
+    },
+    "lim_t16_finetune_aef_gate": {
+        "arm": "R",
+        "aef": "real",
+        "inject": "gate",
+        "finetune": True,
+    },
+    "lim_t16_finetune_aef_residual": {
+        "arm": "R",
+        "aef": "real",
+        "inject": "residual",
+        "finetune": True,
+    },
+    "lim_t16_finetune_aef_concat": {
+        "arm": "R",
+        "aef": "real",
+        "inject": "concat",
         "finetune": True,
     },
     # Seed-17 LR sweep arms (diagnostic; see docs/design/T16_河北林草_LR扫描预声明_2026-12-23.md).

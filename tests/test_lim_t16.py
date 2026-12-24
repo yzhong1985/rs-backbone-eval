@@ -93,8 +93,14 @@ def test_protocols_registered_and_mapped() -> None:
         "lim_t16_frozen_aef_mlp",
         "lim_t16_frozen_aef_mlp_zero",
         "lim_t16_frozen_aef_s3",
+        "lim_t16_frozen_aef_gate",
+        "lim_t16_frozen_aef_residual",
+        "lim_t16_frozen_aef_concat",
         "lim_t16_finetune",
         "lim_t16_finetune_aef",
+        "lim_t16_finetune_aef_gate",
+        "lim_t16_finetune_aef_residual",
+        "lim_t16_finetune_aef_concat",
         "lim_t16_frozen_lr1e4",
         "lim_t16_frozen_lr3e3",
         "lim_t16_finetune_lr1e5",
@@ -129,6 +135,32 @@ def test_protocols_registered_and_mapped() -> None:
     assert t16.PROTOCOLS["lim_t16_frozen_aef_zero"]["aef"] == "zero"
     assert t16.PROTOCOLS["lim_t16_frozen_aef_mlp"]["inject"] == "mlp"
     assert t16.PROTOCOLS["lim_t16_frozen_aef_mlp_zero"]["aef"] == "zero"
+    for name, mode in (
+        ("lim_t16_frozen_aef_gate", "gate"),
+        ("lim_t16_frozen_aef_residual", "residual"),
+        ("lim_t16_frozen_aef_concat", "concat"),
+        ("lim_t16_finetune_aef_gate", "gate"),
+        ("lim_t16_finetune_aef_residual", "residual"),
+        ("lim_t16_finetune_aef_concat", "concat"),
+    ):
+        assert protocols[name].aef_year == 2024
+        assert protocols[name].epochs == 20
+        assert t16.PROTOCOLS[name]["inject"] == mode
+        assert t16.PROTOCOLS[name]["arm"] == "R"
+    for name in (
+        "lim_t16_frozen_aef_gate",
+        "lim_t16_frozen_aef_residual",
+        "lim_t16_frozen_aef_concat",
+    ):
+        assert protocols[name].train_backbone is False
+    for name in (
+        "lim_t16_finetune_aef_gate",
+        "lim_t16_finetune_aef_residual",
+        "lim_t16_finetune_aef_concat",
+    ):
+        assert protocols[name].train_backbone is True
+        assert protocols[name].learning_rate == pytest.approx(0.001)
+        assert protocols[name].backbone_learning_rate == pytest.approx(0.00005)
     # Seed-17 LR sweep arms keep the base recipe, changing one LR axis only.
     assert protocols["lim_t16_frozen_lr1e4"].learning_rate == pytest.approx(0.0001)
     assert protocols["lim_t16_frozen_lr3e3"].learning_rate == pytest.approx(0.003)
@@ -204,6 +236,40 @@ def test_adaln_injector_is_identity_at_init_and_changes_logits() -> None:
     assert torch.allclose(logits_b0, logits_r, atol=1e-5)
     with torch.no_grad():
         r.injectors["2"].mod.weight.add_(0.1)
+        changed = r(feats, torch.zeros(1, 3, 64, 64), aef)["logits"]
+    assert not torch.allclose(logits_b0, changed)
+
+
+@pytest.mark.parametrize(
+    ("mode", "param"),
+    [
+        ("gate", lambda injector: injector.delta.weight),
+        ("residual", lambda injector: injector.net[0].weight),
+        ("concat", lambda injector: injector.net[-1].weight),
+    ],
+)
+def test_new_injection_modes_are_identity_at_init_and_change_logits(mode, param) -> None:
+    """gate / residual / concat must start as EXACT B0 and have live injector params."""
+    torch.manual_seed(0)
+    b0 = ArmModel("B0", t16.CHANNELS, 3)
+    r = ArmModel("R", t16.CHANNELS, 3, inject_mode=mode, deep_levels=(2, 3))
+    r.head.load_state_dict(b0.head.state_dict())
+    feats = [
+        torch.randn(1, 256, 16, 16),
+        torch.randn(1, 512, 8, 8),
+        torch.randn(1, 1024, 4, 4),
+        torch.randn(1, 2048, 2, 2),
+    ]
+    aef = torch.randn(1, 64, 4, 4)
+    b0.eval()
+    r.eval()
+    assert any(p.requires_grad for p in r.injectors.parameters())
+    with torch.no_grad():
+        logits_b0 = b0(feats, torch.zeros(1, 3, 64, 64))["logits"]
+        logits_r = r(feats, torch.zeros(1, 3, 64, 64), aef)["logits"]
+    assert torch.allclose(logits_b0, logits_r, atol=1e-5)
+    with torch.no_grad():
+        param(r.injectors["2"]).add_(0.1)
         changed = r(feats, torch.zeros(1, 3, 64, 64), aef)["logits"]
     assert not torch.allclose(logits_b0, changed)
 

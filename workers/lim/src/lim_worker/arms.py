@@ -219,6 +219,34 @@ class ConditionInjector(nn.Module):
         return gamma * normed + beta
 
 
+class ConcatInjector(nn.Module):
+    """Per-level channel-concat residual: ``h + W_out(GELU(GN(W_in([h, aef]))))``.
+
+    The AEF embedding is resampled to the level feature grid when needed,
+    concatenated on the channel axis with the level feature, projected through
+    a 3x3 bottleneck and returned as a residual.  Only the last 1x1 projection
+    is zero-initialised, so step 0 is exactly the identity/B0 (same invariant
+    as :class:`ZeroInjector` and :class:`ConditionInjector`) while the input
+    projection already has a random basis for gradients.
+    """
+
+    def __init__(self, in_dim: int, out_dim: int, hidden: int = 128):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(out_dim + in_dim, hidden, 3, padding=1, bias=False),
+            nn.GroupNorm(_groups(hidden, 8), hidden),
+            nn.GELU(),
+            nn.Conv2d(hidden, out_dim, 1),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, aef: torch.Tensor, feature: torch.Tensor) -> torch.Tensor:
+        if aef.shape[-2:] != feature.shape[-2:]:
+            aef = F.interpolate(aef, size=feature.shape[-2:], mode="bilinear", align_corners=False)
+        return self.net(torch.cat([feature, aef], dim=1))
+
+
 class DecoderConcatFusion(nn.Module):
     """Zero-initialised residual from UPerNet fused features + aligned embedding.
 
@@ -545,12 +573,28 @@ class ArmModel(nn.Module):
                         for i in self.deep_levels
                     }
                 )
+            elif self.inject_mode == "residual":
+                # Direct 1x1 zero-initialised additive residual (h + W aef);
+                # distinct from the bottleneck ``mlp`` residual above.
+                self.injectors = nn.ModuleDict(
+                    {
+                        str(i): ZeroInjector(self.embedding_dims, self.in_channels[i], "linear")
+                        for i in self.deep_levels
+                    }
+                )
             elif self.inject_mode in ("gate", "film", "adaln"):
                 self.injectors = nn.ModuleDict(
                     {
                         str(i): ConditionInjector(
                             self.embedding_dims, self.in_channels[i], self.inject_mode
                         )
+                        for i in self.deep_levels
+                    }
+                )
+            elif self.inject_mode == "concat":
+                self.injectors = nn.ModuleDict(
+                    {
+                        str(i): ConcatInjector(self.embedding_dims, self.in_channels[i])
                         for i in self.deep_levels
                     }
                 )

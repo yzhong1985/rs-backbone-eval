@@ -215,6 +215,14 @@ PROTOCOL_TRACKS = {
     "lim_t16_frozen_aef_mlp": "HRM",
     "lim_t16_frozen_aef_mlp_zero": "HRMZ",
     "lim_t16_frozen_aef_s3": "HRS3",
+    # T16 AEF injection-mechanism variants (gate / direct residual / concat),
+    # frozen and full fine-tune, one diagnostic track per arm (smoke 2026-12-24).
+    "lim_t16_frozen_aef_gate": "HRG",
+    "lim_t16_frozen_aef_residual": "HRR",
+    "lim_t16_frozen_aef_concat": "HRC",
+    "lim_t16_finetune_aef_gate": "HFRG",
+    "lim_t16_finetune_aef_residual": "HFRR",
+    "lim_t16_finetune_aef_concat": "HFRC",
 }
 # Declared input budget of every T11 protocol. Two protocols with different
 # budgets must never share a cell; ``build_matrix`` enforces this instead of
@@ -342,6 +350,12 @@ TRACK_NAMES = {
     "HRM": "河北林草 冻结 LIM + AEF 2024 MLP 残差注入（T16 R，诊断）",
     "HRMZ": "河北林草 冻结 LIM + AEF 2024 MLP 残差零输入对照（T16 R，诊断）",
     "HRS3": "河北林草 冻结 LIM + AEF 2024 AdaLN 仅 stage3 注入（T16 R，诊断）",
+    "HRG": "河北林草 冻结 LIM + AEF 2024 gate 注入（T16 R，诊断）",
+    "HRR": "河北林草 冻结 LIM + AEF 2024 直接残差注入（T16 R，诊断）",
+    "HRC": "河北林草 冻结 LIM + AEF 2024 concat 注入（T16 R，诊断）",
+    "HFRG": "河北林草 全量微调 LIM + AEF 2024 gate 注入（T16 FT-R，诊断）",
+    "HFRR": "河北林草 全量微调 LIM + AEF 2024 直接残差注入（T16 FT-R，诊断）",
+    "HFRC": "河北林草 全量微调 LIM + AEF 2024 concat 注入（T16 FT-R，诊断）",
 }
 # T11 的 BA 仅跑 aef_annual_2019 单模型单轨（T11 不并入 Prithvi-suite D1：
 # 全部输入是年度合成 64 维特征，交付时另列一枚）。排序在所有常规轨道之后，
@@ -454,6 +468,12 @@ TRACK_ORDER = [
     "HRM",
     "HRMZ",
     "HRS3",
+    "HRG",
+    "HRR",
+    "HRC",
+    "HFRG",
+    "HFRR",
+    "HFRC",
 ]
 # Authoritative admission budgets. Worker-declared limits are audit metadata,
 # never the standard for admitting that worker's own run. T9 is step-based;
@@ -590,6 +610,12 @@ DIAGNOSTIC_TRACKS = {
     "HRM",
     "HRMZ",
     "HRS3",
+    "HRG",
+    "HRR",
+    "HRC",
+    "HFRG",
+    "HFRR",
+    "HFRC",
 }
 TASK_NAMES = {
     "T1": "洪水水体（Sen1Floods11）",
