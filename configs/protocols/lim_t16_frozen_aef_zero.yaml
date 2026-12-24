@@ -1,0 +1,18 @@
+protocol_id: lim_t16_frozen_aef_zero
+# T16 frozen + AEF 2024 AdaLN-Zero structural control: identical to
+# lim_t16_frozen_aef (frozen LIM + UPerNet head, AdaLN-Zero at stage 3/4,
+# 20 epochs, lr 1e-3) but every AEF input is replaced by zero codes. Separates
+# the AdaLN structural capacity from the AEF content contribution. Diagnostic
+# track HRAZ. See docs/design/T16_河北林草_AEF注入消融_预声明_2026-12-24.md.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+aef_year: 2024
+seeds: [17, 42, 73]
+learning_rate: 0.001
+epochs: 20
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T16]

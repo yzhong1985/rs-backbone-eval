@@ -83,6 +83,12 @@ PROTOCOLS: dict[str, dict] = {
     "lim_t16_frozen": {"arm": "B0"},
     "lim_t16_frozen_e40": {"arm": "B0"},
     "lim_t16_frozen_aef": {"arm": "R", "aef": "real", "inject": "adaln"},
+    # AEF injection/level ablations (diagnostic; see
+    # docs/design/T16_河北林草_AEF注入消融_预声明_2026-12-24.md).
+    "lim_t16_frozen_aef_zero": {"arm": "R", "aef": "zero", "inject": "adaln"},
+    "lim_t16_frozen_aef_mlp": {"arm": "R", "aef": "real", "inject": "mlp"},
+    "lim_t16_frozen_aef_mlp_zero": {"arm": "R", "aef": "zero", "inject": "mlp"},
+    "lim_t16_frozen_aef_s3": {"arm": "R", "aef": "real", "inject": "adaln"},
     "lim_t16_finetune": {"arm": "B0", "finetune": True},
     "lim_t16_finetune_aef": {
         "arm": "R",
@@ -474,12 +480,13 @@ def train_t16(
             encoder = encoder.half()
     inputs = T16Inputs(encoder, device, finetune=ft)
     backbone_id = writer.record.model_checkpoint_sha256 or _file_sha256(checkpoint)
+    deep_levels = tuple(protocol.aef_levels or (2, 3))
     model = ArmModel(
         arm,
         CHANNELS,
         NUM_CLASSES,
         inject_mode=str(recipe.get("inject", "mlp")),
-        deep_levels=(2, 3),
+        deep_levels=deep_levels,
     ).to(device)
     trainable = model.configure_trainable(train_head=True)
     backbone_params = list(encoder.parameters()) if ft else []
@@ -529,6 +536,7 @@ def train_t16(
     }
     if needs_aef:
         tags["aef_mode"] = aef_mode
+        tags["aef_levels"] = ",".join(str(level) for level in deep_levels)
     if ft:
         tags |= {
             "backbone_learning_rate": f"{backbone_lr:g}",

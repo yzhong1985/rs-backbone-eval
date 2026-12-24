@@ -89,6 +89,10 @@ def test_protocols_registered_and_mapped() -> None:
         "lim_t16_frozen",
         "lim_t16_frozen_e40",
         "lim_t16_frozen_aef",
+        "lim_t16_frozen_aef_zero",
+        "lim_t16_frozen_aef_mlp",
+        "lim_t16_frozen_aef_mlp_zero",
+        "lim_t16_frozen_aef_s3",
         "lim_t16_finetune",
         "lim_t16_finetune_aef",
         "lim_t16_frozen_lr1e4",
@@ -112,6 +116,19 @@ def test_protocols_registered_and_mapped() -> None:
     assert protocols["lim_t16_frozen_aef"].aef_year == 2024
     assert protocols["lim_t16_finetune_aef"].aef_year == 2024
     assert protocols["lim_t16_finetune_aef"].train_backbone is True
+    for name in (
+        "lim_t16_frozen_aef_zero",
+        "lim_t16_frozen_aef_mlp",
+        "lim_t16_frozen_aef_mlp_zero",
+        "lim_t16_frozen_aef_s3",
+    ):
+        assert protocols[name].aef_year == 2024
+        assert protocols[name].train_backbone is False
+        assert protocols[name].epochs == 20
+    assert protocols["lim_t16_frozen_aef_s3"].aef_levels == [2]
+    assert t16.PROTOCOLS["lim_t16_frozen_aef_zero"]["aef"] == "zero"
+    assert t16.PROTOCOLS["lim_t16_frozen_aef_mlp"]["inject"] == "mlp"
+    assert t16.PROTOCOLS["lim_t16_frozen_aef_mlp_zero"]["aef"] == "zero"
     # Seed-17 LR sweep arms keep the base recipe, changing one LR axis only.
     assert protocols["lim_t16_frozen_lr1e4"].learning_rate == pytest.approx(0.0001)
     assert protocols["lim_t16_frozen_lr3e3"].learning_rate == pytest.approx(0.003)

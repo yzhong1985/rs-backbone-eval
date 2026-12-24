@@ -1,0 +1,20 @@
+protocol_id: lim_t16_frozen_aef_s3
+# T16 frozen + AEF 2024 AdaLN-Zero at stage 3 only: identical to
+# lim_t16_frozen_aef except the injector reads only stage 3 (stride 16,
+# aef_levels [2]) instead of the deeper stage 3+4 pair. Tests whether the
+# coarser stage 4 (25.92 m in zhangbei vs 10 m AEF) helps or hurts when the
+# AEF grid is already aligned to stage 3 (7.2 m neiqiu / 12.96 m zhangbei).
+# Diagnostic track HRS3. See docs/design/T16_河北林草_AEF注入消融_预声明_2026-12-24.md.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+aef_year: 2024
+aef_levels: [2]
+seeds: [17, 42, 73]
+learning_rate: 0.001
+epochs: 20
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T16]
