@@ -1,18 +1,19 @@
 protocol_id: lim_t16_frozen_e40
-# T16 frozen B0 40-epoch budget probe (seed 17 only): identical to
-# lim_t16_frozen (frozen LIM, UPerNet head, 512 px crops, effective batch 8,
-# lr 1e-3) except warmup1-cosine spans 40 epochs instead of 20. Motivation:
-# all three 20-epoch frozen seeds select epoch 20 with validation still rising.
-# Pre-declared readout: validation mIoU at epochs 20/25/30/35/40 (every-5
-# checkpoint) and best-epoch location; test mIoU is logged once at the
-# validation-selected checkpoint. Never mixed with 20-epoch cells; diagnostic
-# track H0E. See docs/design/T16_河北林草_40ep预算探针预声明_2026-12-23.md.
+# T16 frozen B0 40-epoch budget decision run: identical to lim_t16_frozen
+# (frozen LIM, UPerNet head, 512 px crops, effective batch 8, lr 1e-3) except
+# warmup1-cosine spans 40 epochs instead of 20. Motivation: all three 20-epoch
+# frozen seeds select epoch 20 with validation still rising; the seed-17 probe
+# gave val 0.7156 vs 0.7103 but test 0.7111 vs 0.7103 (+0.08 pt). Three seeds
+# run on the 5090 to test whether 40 epochs is worth a formal track before
+# declaring one; cross-host comparison with the 4090 20-epoch cell, so the
+# decision is a screening readout and keeps the 20-epoch cell untouched.
+# Diagnostic track H0E. See docs/design/T16_河北林草_40ep三seed_5090决定实验预声明_2026-12-24.md.
 regime: frozen_probe
 train_backbone: false
 train_head: true
 train_input_adapter: false
 panel: diagnostic
-seeds: [17]
+seeds: [17, 42, 73]
 learning_rate: 0.001
 epochs: 40
 lr_schedule: warmup1-cosine

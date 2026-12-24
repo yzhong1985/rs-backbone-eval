@@ -27,6 +27,7 @@ import hashlib
 import json
 import math
 import os
+import socket
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -490,7 +491,12 @@ def train_t16(
         else 0
     )
     count_trainable = count_backbone + sum(p.numel() for p in trainable)
+    host = torch.cuda.get_device_name(0).lower().replace(" ", "-") if device == "cuda" else "cpu"
     tags: dict[str, str] = {
+        "device": device,
+        "host": host,
+        "hostname": socket.gethostname(),
+        "torch": torch.__version__,
         "arm": arm,
         "inject_mode": str(recipe.get("inject", "mlp")) if arm == "R" else "none",
         "encoder": (

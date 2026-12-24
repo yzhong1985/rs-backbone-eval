@@ -103,7 +103,7 @@ def test_protocols_registered_and_mapped() -> None:
         assert protocols[name].workers == ["lim"]
         assert protocols[name].panel == "diagnostic"
         if name == "lim_t16_frozen_e40":
-            assert protocols[name].seeds == [17]
+            assert protocols[name].seeds == [17, 42, 73]
             assert protocols[name].epochs == 40
             assert protocols[name].learning_rate == pytest.approx(0.001)
         else:
