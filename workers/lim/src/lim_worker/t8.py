@@ -99,6 +99,12 @@ T8_ARM_SPECS = {
     "lim_t8_gid5_adaln": {"arm": "R", "aef": "real", "inject": "adaln"},
     "lim_t8_gid5_film": {"arm": "R", "aef": "real", "inject": "film"},
     "lim_t8_gid5_gate": {"arm": "R", "aef": "real", "inject": "gate"},
+    # GID-5 label-space frozen AEF pair (2026-12-24): frozen LIM + UPerNet on
+    # the five GID parent classes, image-only vs real AEF 2017 MLP injection
+    # and the zero-content control. The B0 arm is the separate
+    # ``lim_t8_gid5_frozen`` protocol (not in this R-arm table).
+    "lim_t8_gid5_r": {"arm": "R", "aef": "real", "inject": "mlp"},
+    "lim_t8_gid5_r_null_zero": {"arm": "R", "aef": "zero", "inject": "mlp"},
     # AEF high-resolution x shallow-injection 2x2 screen (2026-12-15):
     # the same GID-5 adaLN recipe with the two declared fields varied.
     "lim_t8_gid5_adaln_a56": {"arm": "R", "aef": "real", "inject": "adaln"},
@@ -175,6 +181,7 @@ T8_TRAIN_PROTOCOLS = frozenset(
         "lim_t8_finetune_cos",
         "lim_t8_frozen",
         "lim_t8_frozen_e100",
+        "lim_t8_gid5_frozen",
         "lim_t8_ab224_ft",
         "lim_t8_ab512_ft",
         "lim_t8_ab512_ft_e80",
@@ -191,6 +198,7 @@ T8_EVALUATE_PROTOCOLS = frozenset(
         "lim_t8_finetune_cos",
         "lim_t8_frozen",
         "lim_t8_frozen_e100",
+        "lim_t8_gid5_frozen",
         "lim_t8_ab224_ft",
         "lim_t8_ab512_ft",
         "lim_t8_ab512_ft_e80",

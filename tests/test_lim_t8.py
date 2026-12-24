@@ -173,6 +173,9 @@ def test_locked_evaluate_covers_the_t8_aef_arms():
 
     for protocol_id in (
         "lim_t8_frozen",
+        "lim_t8_gid5_frozen",
+        "lim_t8_gid5_r",
+        "lim_t8_gid5_r_null_zero",
         "lim_t8_finetune",
         "lim_t8_finetune_cos",
         "lim_t8_r",

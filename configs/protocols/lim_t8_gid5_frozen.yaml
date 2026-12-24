@@ -1,0 +1,17 @@
+protocol_id: lim_t8_gid5_frozen
+# GID-5 label-space frozen control for the T8 AEF question: same frozen LIM
+# MiT-Huge + UPerNet head recipe as lim_t8_frozen (224 px chip, 50 epochs,
+# lr 1e-3), but the 24 FBP classes are merged into the five GID parent classes
+# (built-up, farmland, forest, meadow, water; snow/bareland -> ignore). Image
+# only, no AEF branch. Panel: diagnostic; never a headline/D1 cell.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+label_scheme: gid5
+seeds: [17, 42, 73]
+learning_rate: 0.001
+epochs: 50
+workers: [lim]
+tasks: [T8]

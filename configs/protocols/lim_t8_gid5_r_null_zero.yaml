@@ -1,0 +1,17 @@
+protocol_id: lim_t8_gid5_r_null_zero
+# GID-5 label-space frozen AEF structural control: same structure, recipe and
+# injector as lim_t8_gid5_r, but every AEF window is replaced by zero codes.
+# Separates injector capacity from AEF content. Panel: diagnostic; never a
+# headline/D1 cell.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+label_scheme: gid5
+aef_year: 2017
+seeds: [17, 42, 73]
+learning_rate: 0.001
+epochs: 50
+workers: [lim]
+tasks: [T8]

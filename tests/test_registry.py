@@ -111,6 +111,9 @@ def test_registry_contains_expected_matrix() -> None:
         "lim_t8_gid5_adaln_l01",
         "lim_t8_gid5_adaln_a56_l01",
         "lim_t8_gid5_adaln_a56_l12",
+        "lim_t8_gid5_frozen",
+        "lim_t8_gid5_r",
+        "lim_t8_gid5_r_null_zero",
         "lim_t8_frozen",
         "lim_t8_frozen_e100",
         "lim_t8_r",
@@ -390,6 +393,27 @@ def test_t8_aef_screen_protocols_declare_size_and_levels():
     assert by_id["lim_t8_gid5_adaln_a56_l01"].aef_size == 56
     assert by_id["lim_t8_gid5_adaln_a56_l01"].aef_levels == [0, 1]
     assert by_id["lim_t8_gid5_adaln"].aef_size is None
+
+
+def test_t8_gid5_frozen_aef_protocols() -> None:
+    import pytest
+
+    from rs_backbone_eval.registry import Registry
+
+    by_id = {p.protocol_id: p for p in Registry(Path("configs")).protocols()}
+    for name in ("lim_t8_gid5_frozen", "lim_t8_gid5_r", "lim_t8_gid5_r_null_zero"):
+        p = by_id[name]
+        assert p.regime == "frozen_probe"
+        assert p.train_backbone is False
+        assert p.train_head is True
+        assert p.label_scheme == "gid5"
+        assert p.epochs == 50
+        assert p.learning_rate == pytest.approx(0.001)
+        assert p.seeds == [17, 42, 73]
+        assert p.panel == "diagnostic"
+    assert by_id["lim_t8_gid5_frozen"].aef_year is None
+    assert by_id["lim_t8_gid5_r"].aef_year == 2017
+    assert by_id["lim_t8_gid5_r_null_zero"].aef_year == 2017
 
 
 def test_t8_olmoearth_protocols_declare_source_dims_and_pool():

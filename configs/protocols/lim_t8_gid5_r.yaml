@@ -1,0 +1,17 @@
+protocol_id: lim_t8_gid5_r
+# GID-5 label-space frozen AEF arm: identical to lim_t8_gid5_frozen except for
+# real AEF 2017 injected at stage 3/4 (stride 16/32) through the zero-initialised
+# MLP injector. Same five-class label look-up. Panel: diagnostic; never a
+# headline/D1 cell.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+label_scheme: gid5
+aef_year: 2017
+seeds: [17, 42, 73]
+learning_rate: 0.001
+epochs: 50
+workers: [lim]
+tasks: [T8]
