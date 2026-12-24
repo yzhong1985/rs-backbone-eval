@@ -270,6 +270,70 @@ def test_report_does_not_average_aef_2017_with_aef_2024(tmp_path, monkeypatch) -
     assert not any("0.711" in row for row in rows)
 
 
+def test_t8_three_seeds_group_by_condition_not_per_seed_best_checkpoint(
+    tmp_path, monkeypatch
+) -> None:
+    """Review 2026-12-24 P2: T8 best.pt hashes must not split the three seeds."""
+    records: list[dict] = []
+    base_values = {17: 0.35, 42: 0.36, 73: 0.37}
+    for seed, value in base_values.items():
+        checkpoint = f"{seed:064x}"
+        train = payload(
+            f"t8-gid5-r-train-{seed}",
+            task_id="T8",
+            protocol_id="lim_t8_gid5_r",
+            seed=seed,
+            value=value,
+            split="validation",
+            epochs=50,
+            tags={
+                "host": HOST_5090,
+                "aef_year": "2017",
+                "panel": "diagnostic",
+                "test_evaluated": "no",
+                "selection": "best_validation_mean_iou",
+            },
+        )
+        train["model_checkpoint_sha256"] = checkpoint
+        evaluate = payload(
+            f"t8-gid5-r-eval-{seed}",
+            task_id="T8",
+            protocol_id="lim_t8_gid5_r",
+            seed=seed,
+            value=value + 0.02,
+            split="test",
+            epochs=50,
+            tags={
+                "host": HOST_5090,
+                "aef_year": "2017",
+                "panel": "diagnostic",
+                "train_run": f"t8-gid5-r-train-{seed}",
+                "test_evaluated": "yes",
+            },
+        )
+        evaluate["model_checkpoint_sha256"] = checkpoint
+        records.extend([train, evaluate])
+
+    seeds_17_42 = [
+        RunRecord.model_validate(record)
+        for record in records
+        if record["seed"] in (17, 42) and record["metrics"][0]["split"] == "validation"
+    ]
+    assert variant_key(seeds_17_42[0]) == variant_key(seeds_17_42[1])
+
+    text = _markdown(tmp_path, monkeypatch, records)
+    rows = [
+        line for line in text.splitlines() if line.startswith("| T8 |") and "lim_t8_gid5_r" in line
+    ]
+    assert len(rows) == 2
+    val_row = next(row for row in rows if "mean_iou（validation）" in row)
+    test_row = next(row for row in rows if "mean_iou（test）" in row)
+    assert "| 3 |" in val_row and "±" in val_row
+    assert "| 3 |" in test_row and "±" in test_row
+    assert "s17=0.3500" in val_row and "s42=0.3600" in val_row and "s73=0.3700" in val_row
+    assert "s17=0.3700" in test_row and "s42=0.3800" in test_row and "s73=0.3900" in test_row
+
+
 def test_report_lists_locked_test_next_to_validation_with_split_label(
     tmp_path, monkeypatch
 ) -> None:

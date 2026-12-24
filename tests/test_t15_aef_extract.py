@@ -130,6 +130,19 @@ def test_sidecar_cache_requires_version_year_and_cell(tmp_path: Path) -> None:
     assert not module.sidecar_is_reusable(sidecar, 2025, 20.0)
     sidecar.write_text("{not json", encoding="utf-8")
     assert not module.sidecar_is_reusable(sidecar, 2025, 20.0)
+    # Malformed cached values must invalidate the cache, not abort the rerun
+    # with TypeError/ValueError (review 2026-12-24 P3).
+    for bad_cell in ("not-a-number", [], {}, True):
+        sidecar.write_text(
+            json.dumps({"version": module.EXTRACTION_VERSION, "year": 2025, "cell": bad_cell}),
+            encoding="utf-8",
+        )
+        assert not module.sidecar_is_reusable(sidecar, 2025, 20.0)
+    sidecar.write_text(
+        json.dumps({"version": module.EXTRACTION_VERSION, "year": 2025, "cell": None}),
+        encoding="utf-8",
+    )
+    assert not module.sidecar_is_reusable(sidecar, 2025, 20.0)
     assert not module.sidecar_is_reusable(tmp_path / "missing.json", 2025, 20.0)
 
 

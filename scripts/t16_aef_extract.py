@@ -146,9 +146,9 @@ def _npz_is_current(
     """
     try:
         with np.load(out_path) as payload:
-            if not grid_identity_matches(payload, row, year, aef_size):
-                return False, 0.0
-            if sorted(payload["cog_ids"].tolist()) != sorted(c["id"] for c in cogs):
+            if not grid_identity_matches(
+                payload, row, year, aef_size, source_ids=[c["id"] for c in cogs]
+            ):
                 return False, 0.0
             return True, float(payload["valid_share"])
     except (OSError, ValueError, KeyError):
@@ -300,6 +300,7 @@ def main() -> int:
         "tiles": len(results),
         "new_tiles": sum(1 for r in results if not r.get("skipped")),
         "source_cogs": [c["path"] for c in cogs],
+        "source_cog_ids": sorted(c["id"] for c in cogs),
         "valid_share_min": min(shares) if shares else None,
         "valid_share_mean": float(np.mean(shares)) if shares else None,
         "valid_share_p10": float(np.percentile(shares, 10)) if shares else None,

@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 
@@ -157,6 +158,87 @@ def test_metadata_only_cache_without_codes_is_not_reused(tmp_path: Path) -> None
     with np.load(path) as payload:
         assert payload["codes"].shape == (64, 64, 64)
         assert int(np.unique(payload["codes"])[0]) == 19
+
+
+def test_cli_summary_source_ids_capture_limit_reextract_mixing(tmp_path: Path, monkeypatch) -> None:
+    """Review 2026-12-24 P1: --limit after source change leaves stale peer tile.
+
+    Extraction with source A over two tiles, then source B with --limit 1,
+    rewrites the summary's source_cog_ids and tile 1 but leaves tile 2 from A;
+    the training preflight test verifies this mismatch is rejected.
+    """
+    import sys
+
+    module = load_module()
+    tiles = tmp_path / "t16-aef2024" / "tiles"
+    tiles.mkdir(parents=True)
+    cog = tiles / "zone.tiff"
+    write_cog(cog, 44)
+    manifest = tmp_path / "manifest.jsonl"
+    rows = [tile_row("neiqiu_00000001"), tile_row("neiqiu_00000002")]
+    manifest.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    data = tmp_path / "data"
+
+    class InlinePool:
+        def __init__(self, max_workers=None, initializer=None, initargs=()):
+            if initializer is not None:
+                initializer(*initargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def map(self, func, items, chunksize=1):
+            return [func(item) for item in items]
+
+    monkeypatch.setattr(module, "ProcessPoolExecutor", InlinePool)
+
+    def run(limit: int) -> None:
+        module._DS.clear()
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "t16_aef_extract.py",
+                "--data-root",
+                str(data),
+                "--manifest",
+                str(manifest),
+                "--tiles",
+                str(tiles),
+                "--year",
+                "2024",
+                "--workers",
+                "1",
+                "--limit",
+                str(limit),
+            ],
+        )
+        assert module.main() == 0
+
+    run(0)
+    summary_a = json.loads((data / "derived" / "t16-aef2024" / "summary.json").read_text())
+    assert summary_a["source_cog_ids"] == [module._cog_info(cog)["id"]]
+    with np.load(data / "derived" / "t16-aef2024" / "neiqiu_00000002.npz") as payload:
+        assert int(np.unique(payload["codes"])[0]) == 44
+
+    write_cog(cog, 15)
+    stat = cog.stat()
+    os.utime(cog, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    run(1)
+    summary_b = json.loads((data / "derived" / "t16-aef2024" / "summary.json").read_text())
+    ids_b = summary_b["source_cog_ids"]
+    assert ids_b != summary_a["source_cog_ids"]
+    with np.load(data / "derived" / "t16-aef2024" / "neiqiu_00000001.npz") as payload:
+        assert int(np.unique(payload["codes"])[0]) == 15
+        tile1_ids = sorted(str(x) for x in payload["cog_ids"].tolist())
+    with np.load(data / "derived" / "t16-aef2024" / "neiqiu_00000002.npz") as payload:
+        tile2_ids = sorted(str(x) for x in payload["cog_ids"].tolist())
+    assert tile1_ids == ids_b
+    assert tile2_ids != ids_b
+    assert module._validate_source_year(tiles, 2024, None) is None
 
 
 def test_source_year_must_match_tiles_provenance(tmp_path: Path) -> None:

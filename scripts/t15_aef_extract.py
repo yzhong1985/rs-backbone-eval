@@ -81,10 +81,14 @@ def sidecar_is_reusable(meta_path: Path, year: int, cell: float) -> bool:
         return False
     if not isinstance(meta, dict):
         return False
+    try:
+        cached_cell = float(meta.get("cell"))
+    except (TypeError, ValueError):
+        return False
     return (
         meta.get("version") == EXTRACTION_VERSION
         and meta.get("year") == year
-        and float(meta.get("cell") or -1.0) == float(cell)
+        and cached_cell == float(cell)
     )
 
 

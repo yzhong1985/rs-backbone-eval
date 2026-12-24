@@ -663,6 +663,22 @@ def aef_year_of(record: RunRecord) -> str:
     return match.group(1) if match else "-"
 
 
+def condition_checkpoint(record: RunRecord) -> str:
+    """Checkpoint identity that belongs to a grouping key.
+
+    T8 workers attach their validation-selected ``best.pt`` to
+    ``model_checkpoint_sha256`` (and the evaluate gate verifies that hash), so
+    three seeds produce three different hashes.  That is a per-run output, not
+    an experimental condition: grouping by it split the 3-seed × 2-split GID-5
+    result into six single-seed rows instead of a mean ± SD (review
+    2026-12-24 P2).  Other workers record the loaded pretrained backbone
+    checkpoint, which stays a condition axis.
+    """
+    if record.task_id == "T8":
+        return "-"
+    return record.model_checkpoint_sha256 or "-"
+
+
 def variant_key(record: RunRecord) -> tuple[str, ...]:
     """Identity of one experimental condition (a retry is not a new condition).
 
@@ -687,7 +703,7 @@ def variant_key(record: RunRecord) -> tuple[str, ...]:
         record.tags.get("init", "pretrained"),
         record.tags.get("label_fraction", "1.0"),
         record.dataset.manifest_sha256,
-        record.model_checkpoint_sha256 or "-",
+        condition_checkpoint(record),
         record.tags.get("train_crop_px", "-"),
     )
     if record.protocol_id == "frozen_adapter_two_stage":

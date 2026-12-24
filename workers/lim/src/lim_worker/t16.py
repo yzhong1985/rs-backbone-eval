@@ -188,14 +188,20 @@ def read_label_window(data_root: Path, row: dict, window: tuple[int, int, int, i
     return label
 
 
-def validate_aef_summary(summary: dict, summary_path: Path, aef_year: int) -> None:
+def validate_aef_summary(summary: dict, summary_path: Path, aef_year: int) -> list[str] | None:
     """Reject an AEF summary whose year/grid or source COG provenance disagrees.
 
     Review 2026-12-24: ``--year`` could label 2017 source tiles as 2024, and the
     worker only checked the summary's self-declared year.  The extractor now
     verifies the tiles directory; the worker independently checks the recorded
-    year, optional ``source_year_verified`` and every source COG's
-    ``t16-aef<year>`` cache path.
+    year, optional ``source_year_verified`` and every source COG's path.  A
+    no-marker tiles directory explicitly attested with ``--source-year`` is
+    accepted only when ``source_year_verified`` agrees with the requested year
+    (review 2026-12-24 P2: extractor and training disagreed).
+
+    Returns the expected sorted source COG identities when the summary records
+    them (new extractor) or they can be derived from local source files; the
+    preflight uses them to check every tile's ``cog_ids`` (review P1).
     """
     if (
         int(summary.get("year", -1)) != int(aef_year)
@@ -205,21 +211,42 @@ def validate_aef_summary(summary: dict, summary_path: Path, aef_year: int) -> No
             f"{summary_path}: expected AEF {aef_year} / {AEF_SIZE}x{AEF_SIZE}, "
             f"got {summary.get('year')} / {summary.get('aef_size')}"
         )
-    if summary.get("source_year_verified") is not None and int(
-        summary["source_year_verified"]
-    ) != int(aef_year):
+    verified = summary.get("source_year_verified")
+    verified_year = int(verified) if verified is not None else None
+    if verified_year is not None and verified_year != int(aef_year):
         raise ValueError(
-            f"{summary_path}: source_year_verified={summary['source_year_verified']} "
-            f"!= requested AEF {aef_year}"
+            f"{summary_path}: source_year_verified={verified} != requested AEF {aef_year}"
         )
-    for source in summary.get("source_cogs", []):
+    source_ids = summary.get("source_cog_ids")
+    expected_ids: list[str] | None = None
+    if source_ids is not None:
+        if (
+            not isinstance(source_ids, list)
+            or not source_ids
+            or any(not isinstance(value, str) or not value for value in source_ids)
+        ):
+            raise ValueError(f"{summary_path}: malformed source_cog_ids")
+        expected_ids = sorted(source_ids)
+    source_paths = [str(source) for source in summary.get("source_cogs", [])]
+    for source in source_paths:
         years = {
             int(match.group(1))
-            for part in Path(str(source)).parts
+            for part in Path(source).parts
             if (match := re.fullmatch(r"t16-aef(20\d{2})", part))
         }
-        if not years or int(aef_year) not in years:
+        if years and int(aef_year) not in years:
             raise ValueError(f"{summary_path}: source COG {source} is not from AEF {aef_year}")
+        if not years and verified_year is None:
+            raise ValueError(
+                f"{summary_path}: source COG {source} has no t16-aef<year> marker and "
+                "the summary records no source_year_verified"
+            )
+    if expected_ids is None and source_paths and all(Path(p).is_file() for p in source_paths):
+        expected_ids = sorted(
+            f"{Path(p).resolve()}:{Path(p).stat().st_size}:{Path(p).stat().st_mtime_ns}"
+            for p in source_paths
+        )
+    return expected_ids
 
 
 def read_aef(data_root: Path, row: dict, year: int = AEF_YEAR) -> np.ndarray:
@@ -244,11 +271,19 @@ def read_aef(data_root: Path, row: dict, year: int = AEF_YEAR) -> np.ndarray:
         return codes.astype(np.int8, copy=True)
 
 
-def preflight_aef_grids(rows: list[dict], data_root: Path, year: int = AEF_YEAR) -> None:
-    """Validate every AEF cache's affine/window/year before training starts.
+def preflight_aef_grids(
+    rows: list[dict],
+    data_root: Path,
+    year: int = AEF_YEAR,
+    source_ids: list[str] | tuple[str, ...] | None = None,
+) -> None:
+    """Validate every AEF cache's affine/window/year/source before training starts.
 
     Mirrors the extractor's identity check (shared ``t16_aef`` helper) over
     train/validation/test rows so a stale cache fails before the first step.
+    When the summary has no explicit source identity (legacy cache), still
+    require all tiles to share one ``cog_ids`` set so tiles re-extracted from a
+    different source cannot be mixed silently (review 2026-12-24 P1).
     """
     missing: list[str] = []
     for row in rows:
@@ -258,10 +293,20 @@ def preflight_aef_grids(rows: list[dict], data_root: Path, year: int = AEF_YEAR)
         raise FileNotFoundError(
             f"AEF grid missing for {len(missing)} tiles, e.g. {sorted(missing)[:3]}"
         )
+    seen_source: tuple[str, ...] | None = None
+    seen_sample: str | None = None
     for row in rows:
         path = aef_tile_path(data_root, row, year)
         with np.load(path) as payload:
-            validate_t16_aef_grid(payload, row, year, AEF_SIZE)
+            got_ids = validate_t16_aef_grid(payload, row, year, AEF_SIZE, source_ids=source_ids)
+        if source_ids is None:
+            if seen_source is None:
+                seen_source, seen_sample = got_ids, row["sample_id"]
+            elif got_ids != seen_source:
+                raise ValueError(
+                    f"{row['sample_id']}: AEF cache source COG ids differ from "
+                    f"{seen_sample}'s; tiles were extracted from different sources"
+                )
 
 
 def flip_arrays(
@@ -509,8 +554,10 @@ def train_t16(
         if not summary_path.is_file():
             raise FileNotFoundError(f"missing AEF summary {summary_path}")
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        validate_aef_summary(summary, summary_path, aef_year)
-        preflight_aef_grids(train_rows + val_rows + test_rows, data_root, aef_year)
+        source_ids = validate_aef_summary(summary, summary_path, aef_year)
+        preflight_aef_grids(
+            train_rows + val_rows + test_rows, data_root, aef_year, source_ids=source_ids
+        )
 
     torch.manual_seed(seed)
     np.random.seed(seed)

@@ -45,6 +45,7 @@ from .t8 import (
     CHANNELS,
     T8_ARM_SPECS,
     T8_RESIDUAL_PROTOCOLS,
+    _copy_training_budget,
     _int_env,
     _sha256_file,
     aef_extraction_fingerprint,
@@ -837,6 +838,7 @@ def evaluate_t8_residual_run(request, writer, emit, *, protocol, task_spec, mode
     summary = f"test mean_iou={miou:.4f} ({protocol.protocol_id}, training {train_run})"
     if smoke:
         summary += " [SMOKE]"
+    _copy_training_budget(writer, record)
     writer.complete(summary)
     emit(request.run_id, "evaluate.metrics", summary)
     return 0

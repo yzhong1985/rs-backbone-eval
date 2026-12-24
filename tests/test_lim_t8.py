@@ -1161,3 +1161,171 @@ def test_residual_evaluate_refuses_invalid_base_records(tmp_path, monkeypatch):
         t8_residual.evaluate_t8_residual_run(
             request, None, None, protocol=protocol, task_spec=None, model_id="lim_mit_huge"
         )
+
+
+def test_residual_evaluate_copies_training_budget_before_complete(tmp_path, monkeypatch):
+    """Review 2026-12-24 P2: residual evaluate must not remain a zero-epoch record."""
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    from lim_worker import t8_residual
+
+    from rs_backbone_eval.data.manifest import manifest_sha256
+
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text("", encoding="utf-8")
+    base_dir = tmp_path / "base-run"
+    (base_dir / "t8").mkdir(parents=True)
+    base_ckpt = base_dir / "t8" / "best.pt"
+    base_ckpt.write_bytes(b"base")
+    (base_dir / "run.json").write_text("{}", encoding="utf-8")
+    base_sha = hashlib.sha256(base_ckpt.read_bytes()).hexdigest()
+
+    train_run = "residual-run"
+    train_dir = tmp_path / train_run
+    (train_dir / "t8").mkdir(parents=True)
+    state = {
+        "epoch": 20,
+        "encoder": {},
+        "head": {},
+        "residual": {},
+        "mean": [0.0, 0.0, 0.0, 0.0],
+        "std": [1.0, 1.0, 1.0, 1.0],
+        "base_run": "base-run",
+        "base_checkpoint_sha256": base_sha,
+    }
+    best = train_dir / "t8" / "best.pt"
+    torch.save(state, best)
+    blob_sha = hashlib.sha256(best.read_bytes()).hexdigest()
+    record = {
+        "status": "completed",
+        "protocol_id": "lim_t8_residual_image",
+        "seed": 17,
+        "dataset": {"manifest_sha256": manifest_sha256(manifest)},
+        "training": {
+            "regime": "frozen_probe",
+            "epochs_completed": 20,
+            "optimizer_steps": 4321,
+            "trainable_parameters": 111,
+            "total_parameters": 222,
+        },
+        "model_checkpoint_sha256": blob_sha,
+        "tags": {
+            "smoke": "no",
+            "residual_base_run": "base-run",
+            "residual_base_checkpoint_sha256": base_sha,
+            "embedding_source": "",
+            "embedding_dims": "",
+            "embedding_pool": "",
+            "aef_mode": "none",
+            "chip_size": "224",
+            "label_scheme": "fbp24",
+        },
+    }
+    (train_dir / "run.json").write_text(json.dumps(record), encoding="utf-8")
+
+    class DummyModule(torch.nn.Module):
+        def __init__(self, *, has_classifier: bool = False):
+            super().__init__()
+            if has_classifier:
+                self.classifier = SimpleNamespace(in_channels=256)
+
+        def to(self, *_args, **_kwargs):
+            return self
+
+        def load_state_dict(self, *_args, **_kwargs):
+            return None
+
+    class FakeChips:
+        def full_grid(self):
+            return [0, 1]
+
+        def set_chips(self, _chips):
+            return None
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, _index):
+            raise AssertionError("loader is never iterated")
+
+    original_tensor = torch.tensor
+
+    def cpu_tensor(*args, **kwargs):
+        kwargs["device"] = "cpu"
+        return original_tensor(*args, **kwargs)
+
+    monkeypatch.setattr(t8_residual.torch, "tensor", cpu_tensor)
+    monkeypatch.setattr(
+        t8_residual,
+        "_build_base",
+        lambda *_args, **_kwargs: (DummyModule(), DummyModule(has_classifier=True)),
+    )
+    monkeypatch.setattr(t8_residual, "ResidualFusionHead", lambda *_args, **_kwargs: DummyModule())
+    monkeypatch.setattr(t8_residual, "chips_for", lambda *_args, **_kwargs: FakeChips())
+    monkeypatch.setattr(t8_residual, "_evaluate_residual", lambda *_a, **_k: 0.5)
+    monkeypatch.setattr(t8_residual, "_audit_base_record", lambda _record: None)
+    monkeypatch.setattr(
+        t8_residual,
+        "_validate_base_record",
+        lambda *_args, **_kwargs: ({}, base_ckpt, base_sha),
+    )
+    monkeypatch.setenv("LIM_WORKER_TRAIN_RUN", train_run)
+    monkeypatch.setenv("LIM_WORKER_LIMIT_SCENES", "0")
+    monkeypatch.setenv("LIM_WORKER_MICRO_BATCH", "2")
+    monkeypatch.setenv("LIM_WORKER_NUM_WORKERS", "0")
+    monkeypatch.setenv("RS_EVAL_FBP_ROOT", str(tmp_path))
+
+    class Writer:
+        def __init__(self):
+            self.training: dict = {}
+            self.tags: dict = {}
+            self.metrics: list = []
+            self.notes = None
+
+        def attach_checkpoint_digest(self, digest):
+            self.digest = digest
+
+        def add_metrics(self, metrics):
+            self.metrics.extend(metrics)
+
+        def update(self, **fields):
+            if isinstance(fields.get("tags"), dict):
+                self.tags.update(fields["tags"])
+
+        def update_training(self, **fields):
+            self.training.update(fields)
+
+        def complete(self, notes=None):
+            assert self.training.get("epochs_completed") == 20
+            self.notes = notes
+
+    writer = Writer()
+    request = SimpleNamespace(
+        runs_root=tmp_path, seed=17, manifest_path=manifest, run_id="eval-residual"
+    )
+    protocol = SimpleNamespace(
+        protocol_id="lim_t8_residual_image",
+        epochs=20,
+        aef_year=2017,
+        aef_size=16,
+        chip_size=None,
+        label_scheme="fbp24",
+    )
+    rc = t8_residual.evaluate_t8_residual_run(
+        request,
+        writer,
+        lambda *_args, **_kwargs: None,
+        protocol=protocol,
+        task_spec=None,
+        model_id="lim_mit_huge",
+    )
+    assert rc == 0
+    assert writer.training == {
+        "epochs_completed": 20,
+        "optimizer_steps": 4321,
+        "trainable_parameters": 111,
+        "total_parameters": 222,
+    }
+    assert writer.notes and "test mean_iou=0.5000" in writer.notes

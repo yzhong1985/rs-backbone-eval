@@ -66,6 +66,7 @@ def _write_tile(root: Path, sample_id: str = "neiqiu_00000001") -> dict:
         valid_share=np.float32(1.0),
         year=np.int16(2024),
         aef_size=np.int16(64),
+        cog_ids=np.asarray(["/cache/t16-aef2024/tiles/source.tiff:1:1"], dtype=str),
         transform=np.asarray(TILE_TRANSFORM, dtype=np.float64),
         window=np.asarray(TILE_WINDOW, dtype=np.int64),
     )
@@ -116,6 +117,14 @@ def test_protocols_registered_and_mapped() -> None:
             assert protocols[name].seeds == [17, 42, 73]
             assert protocols[name].epochs == 40
             assert protocols[name].learning_rate == pytest.approx(0.001)
+        elif name in {
+            "lim_t16_frozen_lr1e4",
+            "lim_t16_frozen_lr3e3",
+            "lim_t16_finetune_lr1e5",
+            "lim_t16_finetune_lr1e4",
+            "lim_t16_finetune_lr2e4",
+        }:
+            assert protocols[name].seeds == [17]
         else:
             assert protocols[name].seeds == [17, 42, 73]
     assert "T16" in TASK_IDS and TASK_PROTOCOLS["T16"] == set(t16.PROTOCOLS)
@@ -161,10 +170,13 @@ def test_protocols_registered_and_mapped() -> None:
         assert protocols[name].train_backbone is True
         assert protocols[name].learning_rate == pytest.approx(0.001)
         assert protocols[name].backbone_learning_rate == pytest.approx(0.00005)
-    # Seed-17 LR sweep arms keep the base recipe, changing one LR axis only.
+    # Seed-17 LR sweep arms keep the base recipe, changing one LR axis only,
+    # and expose only the predeclared seed 17 (review 2026-12-24 P3).
     assert protocols["lim_t16_frozen_lr1e4"].learning_rate == pytest.approx(0.0001)
     assert protocols["lim_t16_frozen_lr3e3"].learning_rate == pytest.approx(0.003)
     assert protocols["lim_t16_frozen_lr1e4"].train_backbone is False
+    assert protocols["lim_t16_frozen_lr1e4"].seeds == [17]
+    assert protocols["lim_t16_frozen_lr3e3"].seeds == [17]
     for name, backbone_lr in (
         ("lim_t16_finetune_lr1e5", 0.00001),
         ("lim_t16_finetune_lr1e4", 0.0001),
@@ -173,6 +185,7 @@ def test_protocols_registered_and_mapped() -> None:
         assert protocols[name].train_backbone is True
         assert protocols[name].learning_rate == pytest.approx(0.001)
         assert protocols[name].backbone_learning_rate == pytest.approx(backbone_lr)
+        assert protocols[name].seeds == [17]
 
 
 def test_dataset_reads_crop_and_aligned_aef(tmp_path: Path) -> None:
@@ -350,7 +363,42 @@ def test_aef_summary_year_and_source_provenance_are_enforced(tmp_path: Path) -> 
         t16.validate_aef_summary(
             dict(good, source_cogs=["/cache/t16-aef2017/tiles/zone.tiff"]), path, 2024
         )
-    with pytest.raises(ValueError, match="not from AEF 2024"):
-        t16.validate_aef_summary(
-            dict(good, source_cogs=["/cache/unknown/tiles/zone.tiff"]), path, 2024
+    # No-marker directory explicitly attested with --source-year 2024 (review
+    # 2026-12-24 P2): extractor accepted it and wrote source_year_verified, so
+    # training must accept the same summary; without the attestation fail closed.
+    no_marker = dict(good, source_cogs=["/cache/mystery/tiles/zone.tiff"])
+    t16.validate_aef_summary(no_marker, path, 2024)
+    without_verified = dict(no_marker)
+    without_verified.pop("source_year_verified")
+    with pytest.raises(ValueError, match="source_year_verified"):
+        t16.validate_aef_summary(without_verified, path, 2024)
+    with pytest.raises(ValueError, match="malformed source_cog_ids"):
+        t16.validate_aef_summary(dict(good, source_cog_ids=[]), path, 2024)
+
+
+def test_preflight_rejects_tiles_from_different_aef_sources(tmp_path: Path) -> None:
+    """Review 2026-12-24 P1: --limit re-extraction from source B must not mix with A."""
+    row_a = dict(_write_tile(tmp_path, "neiqiu_00000001"))
+    row_b = dict(_write_tile(tmp_path, "neiqiu_00000002"))
+    t16.preflight_aef_grids([row_a, row_b], tmp_path, 2024)
+    path_b = tmp_path / "derived" / "t16-aef2024" / "neiqiu_00000002.npz"
+    with np.load(path_b) as payload:
+        data = {key: payload[key] for key in payload.files}
+    data["cog_ids"] = np.asarray(["/cache/t16-aef2024/tiles/source-b.tiff:2:2"], dtype=str)
+    np.savez_compressed(path_b, **data)
+    # Legacy summary without explicit ids: the two tiles now disagree.
+    with pytest.raises(ValueError, match="different sources"):
+        t16.preflight_aef_grids([row_a, row_b], tmp_path, 2024)
+    # New summary source ids: every tile must match the batch source exactly.
+    with pytest.raises(ValueError, match="do not match this batch"):
+        t16.preflight_aef_grids(
+            [row_a, row_b],
+            tmp_path,
+            2024,
+            source_ids=["/cache/t16-aef2024/tiles/source-a.tiff:1:1"],
         )
+    # Missing cog_ids fail closed as well.
+    data.pop("cog_ids")
+    np.savez_compressed(path_b, **data)
+    with pytest.raises(ValueError, match="source cog_ids"):
+        t16.preflight_aef_grids([row_a, row_b], tmp_path, 2024)
