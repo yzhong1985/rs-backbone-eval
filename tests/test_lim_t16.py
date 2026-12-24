@@ -123,6 +123,13 @@ def test_protocols_registered_and_mapped() -> None:
             "lim_t16_finetune_lr1e5",
             "lim_t16_finetune_lr1e4",
             "lim_t16_finetune_lr2e4",
+            # Seed-17 injection mechanism diagnostics (2026-12-25).
+            "lim_t16_frozen_aef_gate",
+            "lim_t16_frozen_aef_residual",
+            "lim_t16_frozen_aef_concat",
+            "lim_t16_finetune_aef_gate",
+            "lim_t16_finetune_aef_residual",
+            "lim_t16_finetune_aef_concat",
         }:
             assert protocols[name].seeds == [17]
         else:
@@ -154,6 +161,7 @@ def test_protocols_registered_and_mapped() -> None:
     ):
         assert protocols[name].aef_year == 2024
         assert protocols[name].epochs == 20
+        assert protocols[name].seeds == [17]
         assert t16.PROTOCOLS[name]["inject"] == mode
         assert t16.PROTOCOLS[name]["arm"] == "R"
     for name in (

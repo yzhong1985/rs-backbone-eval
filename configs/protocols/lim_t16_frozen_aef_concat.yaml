@@ -10,7 +10,7 @@ train_head: true
 train_input_adapter: false
 panel: diagnostic
 aef_year: 2024
-seeds: [17, 42, 73]
+seeds: [17]
 learning_rate: 0.001
 epochs: 20
 lr_schedule: warmup1-cosine
