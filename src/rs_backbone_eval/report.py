@@ -842,7 +842,17 @@ def build_markdown(
     groups: dict[tuple, list[RunRecord]] = defaultdict(list)
     for record in formal_records:
         metric = record.primary_metric()
-        key = (record.task_id, _track(record), record.model_id, record.protocol_id, metric.name)
+        # Validation and locked test records share the metric name but not the
+        # split; grouping by name alone mixed them, and hid T8's test score
+        # behind the training run's validation score (review 2026-12-24 P2).
+        metric_label = f"{metric.name}（{metric.split}）"
+        key = (
+            record.task_id,
+            _track(record),
+            record.model_id,
+            record.protocol_id,
+            metric_label,
+        )
         groups[key + _variant_key(record)].append(record)
     # A stale run only costs a cell its value when the cell would have selected
     # it. Rebuild the matrix as if stale runs were allowed and keep the ones it
@@ -1029,6 +1039,10 @@ def build_markdown(
         "均值 ± 标准差基于不同种子的运行（同一 seed 只取一次；smoke/缩减预算的短跑"
         "不会替换正式预算的结果）；只有 1 个种子时不报告标准差。"
     )
+    add(
+        "指标名后括号是评测 split：`test` 为锁定测试集（T8 由独立 evaluate 记录给出），"
+        "`validation` 为选模验证集；不同 split 不混算，不同 host / AEF 年份也分开列行。"
+    )
     add("")
     if canonical_stale or canonical_unknown:
         affected = sorted(
@@ -1089,6 +1103,10 @@ def build_markdown(
             notes.append("非官方预算")
         if lr != "-":
             notes.append(f"lr={lr}")
+        if v.get("host") not in (None, "", "-"):
+            notes.append(f"host={v['host']}")
+        if v.get("aef_year") not in (None, "", "-"):
+            notes.append(f"AEF {v['aef_year']}")
         if input_px != "-":
             notes.append(f"编码输入 {input_px}px")
         if init != "pretrained":

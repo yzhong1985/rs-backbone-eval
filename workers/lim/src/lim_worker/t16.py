@@ -27,6 +27,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import socket
 import time
 from collections.abc import Callable
@@ -162,6 +163,40 @@ def read_label_window(data_root: Path, row: dict, window: tuple[int, int, int, i
     if label.min() < 0 or label.max() >= NUM_CLASSES:
         raise ValueError(f"{row['sample_id']}: label values outside 0..2")
     return label
+
+
+def validate_aef_summary(summary: dict, summary_path: Path, aef_year: int) -> None:
+    """Reject an AEF summary whose year/grid or source COG provenance disagrees.
+
+    Review 2026-12-24: ``--year`` could label 2017 source tiles as 2024, and the
+    worker only checked the summary's self-declared year.  The extractor now
+    verifies the tiles directory; the worker independently checks the recorded
+    year, optional ``source_year_verified`` and every source COG's
+    ``t16-aef<year>`` cache path.
+    """
+    if (
+        int(summary.get("year", -1)) != int(aef_year)
+        or int(summary.get("aef_size", -1)) != AEF_SIZE
+    ):
+        raise ValueError(
+            f"{summary_path}: expected AEF {aef_year} / {AEF_SIZE}x{AEF_SIZE}, "
+            f"got {summary.get('year')} / {summary.get('aef_size')}"
+        )
+    if summary.get("source_year_verified") is not None and int(
+        summary["source_year_verified"]
+    ) != int(aef_year):
+        raise ValueError(
+            f"{summary_path}: source_year_verified={summary['source_year_verified']} "
+            f"!= requested AEF {aef_year}"
+        )
+    for source in summary.get("source_cogs", []):
+        years = {
+            int(match.group(1))
+            for part in Path(str(source)).parts
+            if (match := re.fullmatch(r"t16-aef(20\d{2})", part))
+        }
+        if not years or int(aef_year) not in years:
+            raise ValueError(f"{summary_path}: source COG {source} is not from AEF {aef_year}")
 
 
 def read_aef(data_root: Path, row: dict, year: int = AEF_YEAR) -> np.ndarray:
@@ -451,14 +486,7 @@ def train_t16(
         if not summary_path.is_file():
             raise FileNotFoundError(f"missing AEF summary {summary_path}")
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        if (
-            int(summary.get("year", -1)) != int(aef_year)
-            or int(summary.get("aef_size", -1)) != AEF_SIZE
-        ):
-            raise ValueError(
-                f"{summary_path}: expected AEF {aef_year} / {AEF_SIZE}x{AEF_SIZE}, "
-                f"got {summary.get('year')} / {summary.get('aef_size')}"
-            )
+        validate_aef_summary(summary, summary_path, aef_year)
         preflight_aef_grids(train_rows + val_rows + test_rows, data_root, aef_year)
 
     torch.manual_seed(seed)
@@ -536,6 +564,7 @@ def train_t16(
     }
     if needs_aef:
         tags["aef_mode"] = aef_mode
+        tags["aef_year"] = str(aef_year)
         tags["aef_levels"] = ",".join(str(level) for level in deep_levels)
     if ft:
         tags |= {

@@ -1915,6 +1915,23 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     summary = f"test mean_iou={miou:.4f} ({protocol.protocol_id}, training {train_run})"
     if smoke:
         summary += " [SMOKE]"
+    _copy_training_budget(writer, record)
     writer.complete(summary)
     emit(request.run_id, "evaluate.metrics", summary)
     return 0
+
+
+def _copy_training_budget(writer, record: dict) -> None:
+    """Carry the source training budget onto a locked evaluate record.
+
+    The evaluate record is the locked-test score of ``record``; it must not
+    look like a zero-epoch short run, otherwise budget admission drops the
+    test readout from the results table (review 2026-12-24 P2).
+    """
+    train_training = record.get("training") or {}
+    writer.update_training(
+        epochs_completed=int(train_training.get("epochs_completed") or 0),
+        optimizer_steps=int(train_training.get("optimizer_steps") or 0),
+        trainable_parameters=int(train_training.get("trainable_parameters") or 0),
+        total_parameters=int(train_training.get("total_parameters") or 0),
+    )

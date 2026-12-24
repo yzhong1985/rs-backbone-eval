@@ -7,6 +7,7 @@ appear without code changes. Tracks are fixed by the design (B0-B3).
 from __future__ import annotations
 
 import contextlib
+import re
 import statistics
 from collections import defaultdict
 from pathlib import Path
@@ -616,6 +617,26 @@ def model_names(config_root: Path) -> dict[str, str]:
     return names
 
 
+def host_class(record: RunRecord) -> str:
+    """GPU/host class recorded in the run tags; missing tags stay a distinct bucket.
+
+    The T16 40-epoch decision run lives on the 5090 while the old seed-17 probe
+    was trained on the 4090 (and predates the host tag). Treating missing as a
+    separate class prevents a report/cell mean from mixing host classes before
+    applying a predeclared threshold (review 2026-12-24 P2).
+    """
+    return str(record.tags.get("host") or "-").strip() or "-"
+
+
+def aef_year_of(record: RunRecord) -> str:
+    """AEF source year from the explicit tag, or legacy ``teacher_product`` text."""
+    explicit = str(record.tags.get("aef_year") or "").strip()
+    if explicit:
+        return explicit
+    match = re.search(r"AEF\s+(20\d{2})", str(record.tags.get("teacher_product") or ""))
+    return match.group(1) if match else "-"
+
+
 def variant_key(record: RunRecord) -> tuple[str, ...]:
     """Identity of one experimental condition (a retry is not a new condition).
 
@@ -626,6 +647,11 @@ def variant_key(record: RunRecord) -> tuple[str, ...]:
     The two-stage track appends its own condition axes (cache coverage, freeze
     point): two runs frozen at different epochs are different experiments.
     Other protocols keep the field count stable for existing consumers.
+
+    Host/GPU class and AEF teacher year are condition axes too: a run on the
+    5090 must never be averaged with a 4090 probe, and an AEF 2017 run must
+    never be averaged with an AEF 2024 run under the same protocol/seed
+    (review 2026-12-24 P2).
     """
     key = (
         record.training.head_id,
@@ -643,6 +669,12 @@ def variant_key(record: RunRecord) -> tuple[str, ...]:
             record.tags.get("feature_cache_rows", "-"),
             record.tags.get("stage_b_start", "-"),
         )
+    metric = record.primary_metric()
+    key = key + (
+        host_class(record),
+        aef_year_of(record),
+        metric.split if metric is not None else "-",
+    )
     # The training budget is a condition, not a detail: a 150-epoch run must
     # never be averaged with a 50-epoch one. Appended last so the older axes
     # keep their positions (decode_variant_tail reads it as variant[-1]).
@@ -653,14 +685,13 @@ def variant_key(record: RunRecord) -> tuple[str, ...]:
 def decode_variant_tail(key: tuple, protocol_id: str) -> dict[str, str]:
     """Decode the ``variant_key(record)`` tail of a composite group key.
 
-    The leading five axes (track/model/task/protocol/metric) differ in order
-    between ``build_matrix`` and ``build_markdown``, so this helper only names
-    the variant tail. Its length grows for the two-stage track
-    (feature_cache_rows + stage_b_start); consumers must not unpack the tail at
-    a fixed width — going through this accessor keeps the matrix and the
-    markdown report robust to a two-stage record landing in the store (review
-    P1: a single completed two-stage run crashed build_matrix with
-    ``ValueError: too many values to unpack``).
+    The leading five axes (task/track/model/protocol/metric, in either order)
+    differ between ``build_matrix`` and ``build_markdown``, so this helper
+    only names the variant tail. Its length grows for the two-stage track and
+    the host/AEF-year/split condition axes; consumers must not unpack the tail
+    at a fixed width — going through this accessor keeps the matrix and the
+    markdown report robust (review P1: a single completed two-stage run
+    crashed build_matrix with ``ValueError: too many values to unpack``).
     """
     variant = key[5:]
     fields = {
@@ -674,9 +705,19 @@ def decode_variant_tail(key: tuple, protocol_id: str) -> dict[str, str]:
         "checkpoint": variant[7],
         "train_crop_px": variant[8],
     }
-    if protocol_id == "frozen_adapter_two_stage" and len(variant) >= 11:
+    index = 9
+    if protocol_id == "frozen_adapter_two_stage" and len(variant) >= 12:
         fields["feature_cache_rows"] = variant[9]
         fields["stage_b_start"] = variant[10]
+        index = 11
+    if len(variant) >= index + 2:
+        fields["host"] = variant[index]
+        fields["aef_year"] = variant[index + 1]
+        fields["metric_split"] = variant[index + 2] if len(variant) > index + 2 else "-"
+    else:
+        fields["host"] = "-"
+        fields["aef_year"] = "-"
+        fields["metric_split"] = "-"
     fields["epochs_budget"] = variant[-1]
     return fields
 
@@ -1052,6 +1093,9 @@ def build_matrix(records: list[RunRecord], names: dict[str, str]) -> dict[str, A
             "direction": metric_direction(metric_name, runs),
         }
         candidate["epochs_budget"] = v["epochs_budget"]
+        candidate["host"] = v.get("host", "-")
+        candidate["aef_year"] = v.get("aef_year", "-")
+        candidate["metric_split"] = v.get("metric_split", "-")
         if "feature_cache_rows" in v:
             candidate["feature_cache_rows"] = v["feature_cache_rows"]
             candidate["stage_b_start"] = v["stage_b_start"]

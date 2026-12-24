@@ -39,6 +39,25 @@ def expected_window(row: Mapping[str, Any]) -> list[int]:
     return [int(value) for value in row["window"]]
 
 
+def codes_match(payload: Any, aef_size: int = AEF_SIZE) -> bool:
+    """True only when the cache carries the int8 ``codes`` array of the declared shape.
+
+    ``grid_identity_matches`` / ``validate_t16_aef_grid`` used to accept a
+    cache with only the metadata fields: the extractor reused it and the
+    training preflight passed, then the first tile read failed. The codes
+    array is part of the cache identity.
+    """
+    try:
+        if "codes" not in _files(payload):
+            return False
+        codes = payload["codes"]
+        shape = tuple(getattr(codes, "shape", ()))
+        dtype = getattr(codes, "dtype", None)
+    except (KeyError, TypeError, ValueError, OSError):
+        return False
+    return shape == (AEF_DIM, int(aef_size), int(aef_size)) and str(dtype) == "int8"
+
+
 def grid_identity_matches(
     payload: Any, row: Mapping[str, Any], year: int, aef_size: int = AEF_SIZE
 ) -> bool:
@@ -61,7 +80,7 @@ def grid_identity_matches(
         for got, want in zip(got_transform, want_transform, strict=True)
     ):
         return False
-    return got_window == expected_window(row)
+    return got_window == expected_window(row) and codes_match(payload, aef_size)
 
 
 def validate_t16_aef_grid(
@@ -102,5 +121,11 @@ def validate_t16_aef_grid(
     if got_window != want_window:
         raise ValueError(
             f"{sample_id}: AEF cache window {got_window} != manifest window {want_window}; "
+            "re-extract with scripts/t16_aef_extract.py"
+        )
+    if not codes_match(payload, aef_size):
+        raise ValueError(
+            f"{sample_id}: AEF cache lacks a valid int8 codes array of shape "
+            f"({AEF_DIM}, {int(aef_size)}, {int(aef_size)}); "
             "re-extract with scripts/t16_aef_extract.py"
         )

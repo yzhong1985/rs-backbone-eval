@@ -847,6 +847,36 @@ def test_residual_base_loader_rejects_wrong_protocol_seed_manifest_and_status(tm
         monkeypatch.undo()
 
 
+def test_t8_evaluate_record_copies_training_budget() -> None:
+    """Review 2026-12-24 P2: locked evaluate recursion must not look like a zero-epoch run."""
+    from lim_worker import t8
+
+    class Writer:
+        fields: dict | None = None
+
+        def update_training(self, **fields) -> None:
+            self.fields = fields
+
+    writer = Writer()
+    t8._copy_training_budget(
+        writer,
+        {
+            "training": {
+                "epochs_completed": 50,
+                "optimizer_steps": 12345,
+                "trainable_parameters": 100,
+                "total_parameters": 200,
+            }
+        },
+    )
+    assert writer.fields == {
+        "epochs_completed": 50,
+        "optimizer_steps": 12345,
+        "trainable_parameters": 100,
+        "total_parameters": 200,
+    }
+
+
 def test_t8_embedding_probe_accepts_64_and_128_channel_codes():
     """The same probe script can score AEF64 and OlmoEarth128 caches."""
     import importlib.util

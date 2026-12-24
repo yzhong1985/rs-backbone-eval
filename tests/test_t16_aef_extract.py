@@ -130,3 +130,46 @@ def test_nodata_from_earlier_cog_does_not_block_later_valid_cog(tmp_path: Path) 
     assert result_b["valid_share"] == pytest.approx(1.0)
     with np.load(out_b / f"{row['sample_id']}.npz") as payload:
         assert int(np.unique(payload["codes"])[0]) == 44
+
+
+def test_metadata_only_cache_without_codes_is_not_reused(tmp_path: Path) -> None:
+    """Review 2026-12-24: cache reuse and preflight must reject an NPZ without codes."""
+    module = load_module()
+    cog = tmp_path / "zone.tiff"
+    write_cog(cog, 19)
+    out = tmp_path / "out"
+    out.mkdir()
+    row = tile_row()
+    extract(module, [cog], out, row)
+    path = out / f"{row['sample_id']}.npz"
+    with np.load(path) as payload:
+        data = {key: payload[key] for key in payload.files if key != "codes"}
+    np.savez_compressed(path, **data)
+
+    infos = [module._cog_info(cog)]
+    current, _ = module._npz_is_current(path, row, infos, 2024, 64)
+    assert current is False
+
+    module._DS.clear()
+    module._init_worker(infos, str(out), 2024, 64, False)
+    result = module._extract_one(row)
+    assert not result.get("skipped")
+    with np.load(path) as payload:
+        assert payload["codes"].shape == (64, 64, 64)
+        assert int(np.unique(payload["codes"])[0]) == 19
+
+
+def test_source_year_must_match_tiles_provenance(tmp_path: Path) -> None:
+    module = load_module()
+    good = tmp_path / "t16-aef2024" / "tiles"
+    bad = tmp_path / "t16-aef2017" / "tiles"
+    no_marker = tmp_path / "mystery" / "tiles"
+    module._validate_source_year(good, 2024, None)
+    module._validate_source_year(good, 2024, 2024)
+    module._validate_source_year(no_marker, 2024, 2024)
+    with pytest.raises(SystemExit, match="belong to AEF year"):
+        module._validate_source_year(bad, 2024, None)
+    with pytest.raises(SystemExit, match="disagrees"):
+        module._validate_source_year(good, 2024, 2017)
+    with pytest.raises(SystemExit, match="cannot verify"):
+        module._validate_source_year(no_marker, 2024, None)

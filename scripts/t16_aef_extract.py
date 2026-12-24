@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -57,6 +58,35 @@ DEFAULT_MANIFEST = Path(
 )
 DEFAULT_TILES = Path("/home/yzhong/rs-eval-cache/t16-aef2024/tiles")
 DEFAULT_YEAR = 2024
+
+
+def _validate_source_year(tiles: Path, year: int, source_year: int | None) -> None:
+    """Refuse to label a source tile set with a year it cannot attest to.
+
+    The downloaded COGs carry no year header; their local cache directory
+    (``.../t16-aef<year>/tiles``) does.  Review 2026-12-24: ``--year`` used to
+    overwrite the metadata year regardless of the source provenance.
+    """
+    y = int(year)
+    if not 2017 <= y <= 2025:
+        raise SystemExit(f"AEF year {y} outside the 2017..2025 product range")
+    if source_year is not None and int(source_year) != y:
+        raise SystemExit(f"--source-year {source_year} disagrees with --year {y}")
+    markers: set[int] = set()
+    for part in Path(tiles).parts:
+        match = re.fullmatch(r"t16-aef(20\d{2})", part)
+        if match:
+            markers.add(int(match.group(1)))
+    if markers and y not in markers:
+        raise SystemExit(
+            f"tiles {tiles} belong to AEF year(s) {sorted(markers)}, not requested year {y}"
+        )
+    if not markers and source_year is None:
+        raise SystemExit(
+            f"cannot verify AEF source year for tiles {tiles}: use a t16-aef<year>/tiles "
+            "path or pass --source-year <year>"
+        )
+
 
 _WORKER: dict = {}
 _DS: dict[str, rasterio.DatasetReader] = {}
@@ -223,11 +253,18 @@ def main() -> int:
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     parser.add_argument("--tiles", type=Path, default=DEFAULT_TILES)
     parser.add_argument("--year", type=int, default=DEFAULT_YEAR)
+    parser.add_argument(
+        "--source-year",
+        type=int,
+        default=None,
+        help="explicit provenance year when the tiles directory has no t16-aef<year> marker",
+    )
     parser.add_argument("--aef-size", type=int, default=AEF_SIZE)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
+    _validate_source_year(args.tiles, args.year, args.source_year)
 
     cogs = [_cog_info(p) for p in sorted(args.tiles.glob("*.tiff"))]
     if not cogs:
@@ -255,9 +292,11 @@ def main() -> int:
     summary = {
         "task_id": "T16",
         "year": args.year,
+        "source_year_verified": int(args.source_year or args.year),
         "aef_size": args.aef_size,
         "aef_crs": sorted({c["crs"] for c in cogs}),
         "manifest": str(args.manifest),
+        "tiles_dir": str(args.tiles),
         "tiles": len(results),
         "new_tiles": sum(1 for r in results if not r.get("skipped")),
         "source_cogs": [c["path"] for c in cogs],

@@ -253,3 +253,38 @@ def test_aef_read_and_preflight_reject_stale_or_legacy_cache(tmp_path: Path) -> 
     np.savez_compressed(path, **data)
     with pytest.raises(ValueError, match="identity metadata"):
         t16.read_aef(tmp_path, row, 2024)
+
+    # A metadata-only cache missing ``codes`` must fail preflight/read, rather
+    # than pass both checks and crash only at the first tile read (review 2026-12-24).
+    _write_tile(tmp_path)
+    with np.load(path) as payload:
+        data = {key: payload[key] for key in payload.files if key != "codes"}
+    np.savez_compressed(path, **data)
+    with pytest.raises(ValueError, match="lacks a valid int8 codes"):
+        t16.preflight_aef_grids([row], tmp_path, 2024)
+    with pytest.raises(ValueError, match="lacks a valid int8 codes"):
+        t16.read_aef(tmp_path, row, 2024)
+
+
+def test_aef_summary_year_and_source_provenance_are_enforced(tmp_path: Path) -> None:
+    """Review 2026-12-24: a mislabeled 2017 summary must never drive AEF 2024 training."""
+    path = tmp_path / "summary.json"
+    good = {
+        "year": 2024,
+        "aef_size": 64,
+        "source_year_verified": 2024,
+        "source_cogs": ["/cache/t16-aef2024/tiles/zone.tiff"],
+    }
+    t16.validate_aef_summary(good, path, 2024)
+    with pytest.raises(ValueError, match="expected AEF 2024"):
+        t16.validate_aef_summary(dict(good, year=2017), path, 2024)
+    with pytest.raises(ValueError, match="source_year_verified"):
+        t16.validate_aef_summary(dict(good, source_year_verified=2017), path, 2024)
+    with pytest.raises(ValueError, match="not from AEF 2024"):
+        t16.validate_aef_summary(
+            dict(good, source_cogs=["/cache/t16-aef2017/tiles/zone.tiff"]), path, 2024
+        )
+    with pytest.raises(ValueError, match="not from AEF 2024"):
+        t16.validate_aef_summary(
+            dict(good, source_cogs=["/cache/unknown/tiles/zone.tiff"]), path, 2024
+        )
