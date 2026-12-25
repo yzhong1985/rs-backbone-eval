@@ -275,8 +275,12 @@ def validate_aef_summary(
                 "the summary records no source_year_verified"
             )
     if expected_ids is None and source_paths and all(Path(p).is_file() for p in source_paths):
+        # Legacy summaries recorded the logical source paths (possibly through a
+        # host symlink alias) without source_cog_ids. Keep the recorded alias
+        # path here; resolving it would rewrite e.g. /home/yzhong/rs-eval-cache
+        # to rs-eval/cache on another host and reject an unchanged cache.
         expected_ids = sorted(
-            f"{Path(p).resolve()}:{Path(p).stat().st_size}:{Path(p).stat().st_mtime_ns}"
+            f"{os.path.abspath(p)}:{Path(p).stat().st_size}:{Path(p).stat().st_mtime_ns}"
             for p in source_paths
         )
     return expected_ids

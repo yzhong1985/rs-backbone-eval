@@ -561,3 +561,18 @@ def test_score_tiles_without_image_uses_aef_only(tmp_path: Path) -> None:
     assert metrics["mean_iou"] == pytest.approx(0.25 / 3)
     assert metrics["mean_iou_foreground"] == pytest.approx(0.0)
     assert "neiqiu_b00_00" in groups
+
+
+def test_legacy_summary_source_ids_keep_symlink_alias(tmp_path: Path) -> None:
+    """A legacy summary's source_cogs alias must match cache cog_ids on a host
+    whose symlink points to the same data at another real path."""
+    real = tmp_path / "rs-eval" / "cache" / "t16-aef2024" / "tiles"
+    real.mkdir(parents=True)
+    source = real / "zone.tiff"
+    source.write_bytes(b"cog-bytes")
+    alias_root = tmp_path / "rs-eval-cache"
+    alias_root.symlink_to(tmp_path / "rs-eval" / "cache", target_is_directory=True)
+    alias = alias_root / "t16-aef2024" / "tiles" / "zone.tiff"
+    summary = {"year": 2024, "aef_size": 64, "source_cogs": [str(alias)]}
+    ids = t16.validate_aef_summary(summary, tmp_path / "summary.json", 2024)
+    assert ids == [f"{alias}:{source.stat().st_size}:{source.stat().st_mtime_ns}"]
