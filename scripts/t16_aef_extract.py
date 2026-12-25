@@ -49,7 +49,15 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from rs_backbone_eval.t16_aef import AEF_DIM, AEF_SIZE, NODATA, grid_identity_matches  # noqa: E402
+from rs_backbone_eval.t16_aef import (  # noqa: E402
+    AEF_DIM,
+    AEF_GRID_FIXED64,
+    AEF_GRIDS,
+    AEF_SIZE,
+    NODATA,
+    grid_identity_matches,
+    native10m_grid_shape,
+)
 
 DEFAULT_DATA_ROOT = Path("/geodata/rs-eval/data")
 DEFAULT_MANIFEST = Path(
@@ -58,6 +66,13 @@ DEFAULT_MANIFEST = Path(
 )
 DEFAULT_TILES = Path("/home/yzhong/rs-eval-cache/t16-aef2024/tiles")
 DEFAULT_YEAR = 2024
+DEFAULT_GRID = AEF_GRID_FIXED64
+
+
+def aef_dir_name(year: int, grid_mode: str = DEFAULT_GRID) -> str:
+    if grid_mode == AEF_GRID_FIXED64:
+        return f"t16-aef{year}"
+    return f"t16-aef{year}-{grid_mode}"
 
 
 def _validate_source_year(tiles: Path, year: int, source_year: int | None) -> None:
@@ -100,9 +115,23 @@ def _dataset(path: str) -> rasterio.DatasetReader:
     return ds
 
 
-def _init_worker(cogs: list[dict], out_dir: str, year: int, aef_size: int, force: bool) -> None:
+def _init_worker(
+    cogs: list[dict],
+    out_dir: str,
+    year: int,
+    aef_size: int,
+    force: bool,
+    grid_mode: str = DEFAULT_GRID,
+) -> None:
     _WORKER.update(
-        {"cogs": cogs, "out_dir": out_dir, "year": year, "aef_size": aef_size, "force": force}
+        {
+            "cogs": cogs,
+            "out_dir": out_dir,
+            "year": year,
+            "aef_size": aef_size,
+            "force": force,
+            "grid_mode": grid_mode,
+        }
     )
 
 
@@ -137,17 +166,28 @@ def _cog_info(path: Path) -> dict:
 
 
 def _npz_is_current(
-    out_path: Path, row: dict, cogs: list[dict], year: int, aef_size: int
+    out_path: Path,
+    row: dict,
+    cogs: list[dict],
+    year: int,
+    aef_size: int,
+    grid_mode: str = DEFAULT_GRID,
 ) -> tuple[bool, float]:
     """True when an existing ``.npz`` was extracted from this exact setup.
 
     Review P2 2026-12-23: a same-name cache file must not shadow a changed
-    source.  Identity = source COG set + year + grid size + tile affine/window.
+    source.  Identity = source COG set + year + grid mode/size + tile
+    affine/window.
     """
     try:
         with np.load(out_path) as payload:
             if not grid_identity_matches(
-                payload, row, year, aef_size, source_ids=[c["id"] for c in cogs]
+                payload,
+                row,
+                year,
+                aef_size,
+                source_ids=[c["id"] for c in cogs],
+                grid_mode=grid_mode,
             ):
                 return False, 0.0
             return True, float(payload["valid_share"])
@@ -160,10 +200,11 @@ def _extract_one(row: dict) -> dict:
     out_dir = Path(_WORKER["out_dir"])
     year = int(_WORKER["year"])
     aef_size = int(_WORKER["aef_size"])
+    grid_mode = str(_WORKER.get("grid_mode") or DEFAULT_GRID)
     sample_id = row["sample_id"]
     out_path = out_dir / f"{sample_id}.npz"
     if out_path.is_file() and not _WORKER.get("force"):
-        current, valid_share = _npz_is_current(out_path, row, cogs, year, aef_size)
+        current, valid_share = _npz_is_current(out_path, row, cogs, year, aef_size, grid_mode)
         if current:
             return {"sample_id": sample_id, "skipped": True, "bytes": out_path.stat().st_size}
         # Stale identity (changed COG set, year or grid): re-extract in place.
@@ -171,16 +212,20 @@ def _extract_one(row: dict) -> dict:
     a, b, c, d, e, f = (float(v) for v in row["transform"])
     width = int(row["window"][2])
     height = int(row["window"][3])
-    cols = (np.arange(aef_size) + 0.5) * (width / aef_size)
-    rows = (np.arange(aef_size) + 0.5) * (height / aef_size)
+    if grid_mode == AEF_GRID_FIXED64:
+        grid_h, grid_w = aef_size, aef_size
+    else:
+        grid_h, grid_w = native10m_grid_shape(row)
+    cols = (np.arange(grid_w) + 0.5) * (width / grid_w)
+    rows = (np.arange(grid_h) + 0.5) * (height / grid_h)
     col_grid, row_grid = np.meshgrid(cols, rows)
     lon = c + a * col_grid + b * row_grid
     lat = f + d * col_grid + e * row_grid
     lon_flat = lon.ravel().tolist()
     lat_flat = lat.ravel().tolist()
 
-    codes = np.full((AEF_DIM, aef_size * aef_size), NODATA, dtype=np.int8)
-    assigned = np.zeros(aef_size * aef_size, dtype=bool)
+    codes = np.full((AEF_DIM, grid_h * grid_w), NODATA, dtype=np.int8)
+    assigned = np.zeros(grid_h * grid_w, dtype=bool)
     for cog in cogs:
         # Each COG lives in its own UTM zone CRS (49N/50N): warp the cell
         # centres per COG instead of assuming one zone for the whole region.
@@ -218,18 +263,23 @@ def _extract_one(row: dict) -> dict:
         codes[:, idx] = values
         assigned[idx[filled]] = True
 
-    codes = codes.reshape(AEF_DIM, aef_size, aef_size)
+    codes = codes.reshape(AEF_DIM, grid_h, grid_w)
     valid_share = float((codes != NODATA).all(axis=0).mean())
-    np.savez_compressed(
-        out_path,
-        codes=codes,
-        valid_share=np.float32(valid_share),
-        year=np.int16(year),
-        aef_size=np.int16(aef_size),
-        cog_ids=np.asarray(sorted(cog["id"] for cog in cogs)),
-        transform=np.asarray([float(v) for v in row["transform"]], dtype=np.float64),
-        window=np.asarray([int(v) for v in row["window"]], dtype=np.int64),
-    )
+    payload = {
+        "codes": codes,
+        "valid_share": np.float32(valid_share),
+        "year": np.int16(year),
+        "cog_ids": np.asarray(sorted(cog["id"] for cog in cogs)),
+        "transform": np.asarray([float(v) for v in row["transform"]], dtype=np.float64),
+        "window": np.asarray([int(v) for v in row["window"]], dtype=np.int64),
+    }
+    if grid_mode == AEF_GRID_FIXED64:
+        payload["aef_size"] = np.int16(aef_size)
+    else:
+        payload["grid_mode"] = np.asarray(grid_mode)
+        payload["grid_h"] = np.int16(grid_h)
+        payload["grid_w"] = np.int16(grid_w)
+    np.savez_compressed(out_path, **payload)
     return {"sample_id": sample_id, "valid_share": valid_share, "bytes": out_path.stat().st_size}
 
 
@@ -260,6 +310,12 @@ def main() -> int:
         help="explicit provenance year when the tiles directory has no t16-aef<year> marker",
     )
     parser.add_argument("--aef-size", type=int, default=AEF_SIZE)
+    parser.add_argument(
+        "--grid",
+        choices=list(AEF_GRIDS),
+        default=DEFAULT_GRID,
+        help="fixed64 (original 64x64 grid) or native10m (variable ~10m grid)",
+    )
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--force", action="store_true")
@@ -269,7 +325,7 @@ def main() -> int:
     cogs = [_cog_info(p) for p in sorted(args.tiles.glob("*.tiff"))]
     if not cogs:
         raise SystemExit(f"no AEF COGs under {args.tiles}")
-    out_dir = args.data_root / "derived" / f"t16-aef{args.year}"
+    out_dir = args.data_root / "derived" / aef_dir_name(args.year, args.grid)
     out_dir.mkdir(parents=True, exist_ok=True)
     rows = _load_manifest(args.manifest)
     if args.limit:
@@ -279,7 +335,14 @@ def main() -> int:
     with ProcessPoolExecutor(
         max_workers=args.workers,
         initializer=_init_worker,
-        initargs=(cogs, str(out_dir), args.year, args.aef_size, args.force),
+        initargs=(
+            cogs,
+            str(out_dir),
+            args.year,
+            args.aef_size,
+            args.force,
+            args.grid,
+        ),
     ) as pool:
         for i, result in enumerate(pool.map(_extract_one, rows, chunksize=16), 1):
             results.append(result)
@@ -293,7 +356,8 @@ def main() -> int:
         "task_id": "T16",
         "year": args.year,
         "source_year_verified": int(args.source_year or args.year),
-        "aef_size": args.aef_size,
+        "grid_mode": args.grid,
+        "aef_size": args.aef_size if args.grid == AEF_GRID_FIXED64 else None,
         "aef_crs": sorted({c["crs"] for c in cogs}),
         "manifest": str(args.manifest),
         "tiles_dir": str(args.tiles),

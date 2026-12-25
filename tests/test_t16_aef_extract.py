@@ -255,3 +255,76 @@ def test_source_year_must_match_tiles_provenance(tmp_path: Path) -> None:
         module._validate_source_year(good, 2024, 2017)
     with pytest.raises(SystemExit, match="cannot verify"):
         module._validate_source_year(no_marker, 2024, None)
+
+
+def test_cli_native10m_grid_extraction_shape_and_metadata(tmp_path: Path, monkeypatch) -> None:
+    """Native ~10m grid mode writes variable HxW codes and new cache directory."""
+    import sys
+
+    module = load_module()
+    tiles = tmp_path / "t16-aef2024" / "tiles"
+    tiles.mkdir(parents=True)
+    cog = tiles / "zone.tiff"
+    write_cog(cog, 33)
+    row = tile_row("neiqiu_00000001")
+    height, width = module.native10m_grid_shape(row)
+    assert (height, width) != (64, 64)
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    data = tmp_path / "data"
+
+    class InlinePool:
+        def __init__(self, max_workers=None, initializer=None, initargs=()):
+            if initializer is not None:
+                initializer(*initargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def map(self, func, items, chunksize=1):
+            return [func(item) for item in items]
+
+    monkeypatch.setattr(module, "ProcessPoolExecutor", InlinePool)
+
+    def run() -> None:
+        module._DS.clear()
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "t16_aef_extract.py",
+                "--data-root",
+                str(data),
+                "--manifest",
+                str(manifest),
+                "--tiles",
+                str(tiles),
+                "--year",
+                "2024",
+                "--grid",
+                "native10m",
+                "--workers",
+                "1",
+                "--limit",
+                "1",
+            ],
+        )
+        assert module.main() == 0
+
+    run()
+    out_dir = data / "derived" / "t16-aef2024-native10m"
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["grid_mode"] == "native10m"
+    assert summary["aef_size"] is None
+    assert summary["source_cog_ids"] == [module._cog_info(cog)["id"]]
+    with np.load(out_dir / f"{row['sample_id']}.npz") as payload:
+        assert str(payload["grid_mode"]) == "native10m"
+        assert (int(payload["grid_h"]), int(payload["grid_w"])) == (height, width)
+        assert payload["codes"].shape == (64, height, width)
+        assert payload["codes"].dtype == np.int8
+        assert int(np.unique(payload["codes"])[0]) == 33
+    run()
+    assert json.loads((out_dir / "summary.json").read_text())["new_tiles"] == 0

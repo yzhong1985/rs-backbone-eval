@@ -97,11 +97,13 @@ def test_protocols_registered_and_mapped() -> None:
         "lim_t16_frozen_aef_gate",
         "lim_t16_frozen_aef_residual",
         "lim_t16_frozen_aef_concat",
+        "lim_t16_frozen_aef10m",
         "lim_t16_finetune",
         "lim_t16_finetune_aef",
         "lim_t16_finetune_aef_gate",
         "lim_t16_finetune_aef_residual",
         "lim_t16_finetune_aef_concat",
+        "lim_t16_finetune_aef10m",
         "lim_t16_frozen_lr1e4",
         "lim_t16_frozen_lr3e3",
         "lim_t16_finetune_lr1e5",
@@ -130,6 +132,8 @@ def test_protocols_registered_and_mapped() -> None:
             "lim_t16_finetune_aef_gate",
             "lim_t16_finetune_aef_residual",
             "lim_t16_finetune_aef_concat",
+            "lim_t16_frozen_aef10m",
+            "lim_t16_finetune_aef10m",
         }:
             assert protocols[name].seeds == [17]
         else:
@@ -178,6 +182,19 @@ def test_protocols_registered_and_mapped() -> None:
         assert protocols[name].train_backbone is True
         assert protocols[name].learning_rate == pytest.approx(0.001)
         assert protocols[name].backbone_learning_rate == pytest.approx(0.00005)
+    for name, train_backbone in (
+        ("lim_t16_frozen_aef10m", False),
+        ("lim_t16_finetune_aef10m", True),
+    ):
+        assert protocols[name].aef_year == 2024
+        assert protocols[name].aef_grid == "native10m"
+        assert protocols[name].seeds == [17]
+        assert protocols[name].epochs == 20
+        assert protocols[name].learning_rate == pytest.approx(0.001)
+        assert protocols[name].train_backbone is train_backbone
+        assert t16.PROTOCOLS[name]["arm"] == "R"
+        assert t16.PROTOCOLS[name]["inject"] == "adaln"
+    assert protocols["lim_t16_finetune_aef10m"].backbone_learning_rate == pytest.approx(0.00005)
     # Seed-17 LR sweep arms keep the base recipe, changing one LR axis only,
     # and expose only the predeclared seed 17 (review 2026-12-24 P3).
     assert protocols["lim_t16_frozen_lr1e4"].learning_rate == pytest.approx(0.0001)
@@ -410,3 +427,70 @@ def test_preflight_rejects_tiles_from_different_aef_sources(tmp_path: Path) -> N
     np.savez_compressed(path_b, **data)
     with pytest.raises(ValueError, match="source cog_ids"):
         t16.preflight_aef_grids([row_a, row_b], tmp_path, 2024)
+
+
+def test_native10m_grid_shape_and_crop_alignment(tmp_path: Path) -> None:
+    """Native ~10m grid shape/crop/flip path (review plan 2026-12-25)."""
+    from rs_backbone_eval.t16_aef import native10m_grid_shape
+
+    row = _write_tile(tmp_path)
+    height, width = native10m_grid_shape(row)
+    assert (height, width) == (51, 41)
+    codes = np.zeros((64, height, width), dtype=np.int8)
+    for i in range(height):
+        codes[0, i, :] = i
+    for j in range(width):
+        codes[1, :, j] = j
+    codes[2] = 7
+    out_dir = tmp_path / "derived" / "t16-aef2024-native10m"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        out_dir / f"{row['sample_id']}.npz",
+        codes=codes,
+        valid_share=np.float32(1.0),
+        year=np.int16(2024),
+        grid_mode=np.asarray("native10m"),
+        grid_h=np.int16(height),
+        grid_w=np.int16(width),
+        cog_ids=np.asarray(["/cache/t16-aef2024/tiles/source.tiff:1:1"], dtype=str),
+        transform=np.asarray(TILE_TRANSFORM, dtype=np.float64),
+        window=np.asarray(TILE_WINDOW, dtype=np.int64),
+    )
+    assert t16.read_aef(tmp_path, row, 2024, "native10m").shape == (64, height, width)
+    assert t16.read_aef(tmp_path, row, 2024).shape == (64, 64, 64)
+    t16.preflight_aef_grids([row], tmp_path, 2024, grid_mode="native10m")
+    with (
+        np.load(out_dir / f"{row['sample_id']}.npz") as payload,
+        pytest.raises(ValueError, match="identity metadata"),
+    ):
+        t16.validate_t16_aef_grid(payload, row, 2024, 64, grid_mode="fixed64")
+
+    crop = t16.crop_aef(codes, row, x=512, y=0, w=512, h=512, grid_mode="native10m")
+    assert crop.shape == (64, 64, 64)
+    assert int(crop[0, 0, 0]) == 0 and int(crop[0, -1, 0]) == 25
+    assert int(crop[1, 0, 0]) == 20 and int(crop[1, 0, -1]) == 40
+    assert np.all(crop[2] == 7)
+
+    ds = t16.T16Tiles(
+        [row],
+        tmp_path,
+        with_aef=True,
+        augment=False,
+        seed=17,
+        aef_year=2024,
+        aef_grid="native10m",
+    )
+    item = ds[0]
+    assert item["aef"].shape == (64, 64, 64)
+    assert int(item["aef"][0, 0, 0]) == 0 and int(item["aef"][0, -1, 0]) == 25
+    assert int(item["aef"][1, 0, 0]) == 0 and int(item["aef"][1, 0, -1]) == 20
+    assert torch.all(item["aef"][2] == 7)
+
+    # Flips stay synchronized for the fixed 64x64 native crop tensor.
+    image = np.arange(3 * 8 * 8).reshape(3, 8, 8)
+    label = np.arange(64).reshape(8, 8)
+    aef = np.arange(2 * 8 * 8).reshape(2, 8, 8)
+    im2, la2, ae2 = t16.flip_arrays(image, label, aef, (True, True))
+    assert np.array_equal(im2, image[:, ::-1, ::-1])
+    assert np.array_equal(la2, label[::-1, ::-1])
+    assert np.array_equal(ae2, aef[:, ::-1, ::-1])

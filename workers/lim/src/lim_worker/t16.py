@@ -52,10 +52,14 @@ from rs_backbone_eval.normalization import imagenet_rgb
 from rs_backbone_eval.registry import ProtocolSpec, TaskSpec
 from rs_backbone_eval.schedule import build_scheduler
 from rs_backbone_eval.selection import BestCheckpoint, validation_every
-from rs_backbone_eval.t16_aef import validate_t16_aef_grid
+from rs_backbone_eval.t16_aef import (
+    AEF_GRID_FIXED64,
+    AEF_GRID_NATIVE10M,
+    validate_t16_aef_grid,
+)
 from rs_backbone_eval.worker_runtime import RunWriter
 
-from .arms import AEF_DIM, ArmModel, decode_aef, head_hash
+from .arms import ArmModel, decode_aef, head_hash
 from .mit import load_encoder, mit_huge
 from .t13 import (
     FULL_CHECKPOINT,
@@ -77,6 +81,7 @@ TILE = 1024
 CROP = 512
 AEF_SIZE = 64
 AEF_CROP = 32
+AEF_NATIVE_CROP_SIZE = 64
 AEF_YEAR = 2024
 AEF_FILL = -128
 
@@ -95,6 +100,8 @@ PROTOCOLS: dict[str, dict] = {
     "lim_t16_frozen_aef_gate": {"arm": "R", "aef": "real", "inject": "gate"},
     "lim_t16_frozen_aef_residual": {"arm": "R", "aef": "real", "inject": "residual"},
     "lim_t16_frozen_aef_concat": {"arm": "R", "aef": "real", "inject": "concat"},
+    # AEF native ~10m grid realignment (diagnostic, 2026-12-25; seed17 first).
+    "lim_t16_frozen_aef10m": {"arm": "R", "aef": "real", "inject": "adaln"},
     "lim_t16_finetune": {"arm": "B0", "finetune": True},
     "lim_t16_finetune_aef": {
         "arm": "R",
@@ -120,6 +127,12 @@ PROTOCOLS: dict[str, dict] = {
         "inject": "concat",
         "finetune": True,
     },
+    "lim_t16_finetune_aef10m": {
+        "arm": "R",
+        "aef": "real",
+        "inject": "adaln",
+        "finetune": True,
+    },
     # Seed-17 LR sweep arms (diagnostic; see docs/design/T16_河北林草_LR扫描预声明_2026-12-23.md).
     "lim_t16_frozen_lr1e4": {"arm": "B0"},
     "lim_t16_frozen_lr3e3": {"arm": "B0"},
@@ -131,12 +144,16 @@ T16_PROTOCOLS = PROTOCOLS
 FINETUNE_ARMS = ("B0", "R")
 
 
-def aef_dir_name(year: int) -> str:
-    return f"t16-aef{year}"
+def aef_dir_name(year: int, grid_mode: str = AEF_GRID_FIXED64) -> str:
+    if grid_mode == AEF_GRID_FIXED64:
+        return f"t16-aef{year}"
+    return f"t16-aef{year}-{grid_mode}"
 
 
-def aef_tile_path(data_root: Path, row: dict, year: int = AEF_YEAR) -> Path:
-    return data_root / "derived" / aef_dir_name(year) / f"{row['sample_id']}.npz"
+def aef_tile_path(
+    data_root: Path, row: dict, year: int = AEF_YEAR, grid_mode: str = AEF_GRID_FIXED64
+) -> Path:
+    return data_root / "derived" / aef_dir_name(year, grid_mode) / f"{row['sample_id']}.npz"
 
 
 def _int_env(name: str, default: int) -> int:
@@ -188,7 +205,12 @@ def read_label_window(data_root: Path, row: dict, window: tuple[int, int, int, i
     return label
 
 
-def validate_aef_summary(summary: dict, summary_path: Path, aef_year: int) -> list[str] | None:
+def validate_aef_summary(
+    summary: dict,
+    summary_path: Path,
+    aef_year: int,
+    grid_mode: str = AEF_GRID_FIXED64,
+) -> list[str] | None:
     """Reject an AEF summary whose year/grid or source COG provenance disagrees.
 
     Review 2026-12-24: ``--year`` could label 2017 source tiles as 2024, and the
@@ -203,13 +225,20 @@ def validate_aef_summary(summary: dict, summary_path: Path, aef_year: int) -> li
     them (new extractor) or they can be derived from local source files; the
     preflight uses them to check every tile's ``cog_ids`` (review P1).
     """
-    if (
-        int(summary.get("year", -1)) != int(aef_year)
-        or int(summary.get("aef_size", -1)) != AEF_SIZE
-    ):
+    if int(summary.get("year", -1)) != int(aef_year):
+        raise ValueError(f"{summary_path}: expected AEF {aef_year}, got year={summary.get('year')}")
+    if grid_mode == AEF_GRID_FIXED64:
+        if (
+            str(summary.get("grid_mode") or AEF_GRID_FIXED64) != AEF_GRID_FIXED64
+            or int(summary.get("aef_size", -1)) != AEF_SIZE
+        ):
+            raise ValueError(
+                f"{summary_path}: expected fixed64 AEF {aef_year} / {AEF_SIZE}x{AEF_SIZE}, "
+                f"got grid={summary.get('grid_mode')} size={summary.get('aef_size')}"
+            )
+    elif str(summary.get("grid_mode") or "") != grid_mode:
         raise ValueError(
-            f"{summary_path}: expected AEF {aef_year} / {AEF_SIZE}x{AEF_SIZE}, "
-            f"got {summary.get('year')} / {summary.get('aef_size')}"
+            f"{summary_path}: expected AEF grid {grid_mode!r}, got {summary.get('grid_mode')!r}"
         )
     verified = summary.get("source_year_verified")
     verified_year = int(verified) if verified is not None else None
@@ -249,25 +278,25 @@ def validate_aef_summary(summary: dict, summary_path: Path, aef_year: int) -> li
     return expected_ids
 
 
-def read_aef(data_root: Path, row: dict, year: int = AEF_YEAR) -> np.ndarray:
-    """``[64, 64, 64]`` int8 AEF codes for one 1024 tile.
+def read_aef(
+    data_root: Path,
+    row: dict,
+    year: int = AEF_YEAR,
+    grid_mode: str = AEF_GRID_FIXED64,
+) -> np.ndarray:
+    """``[64, H, W]`` int8 AEF codes for one 1024 tile (fixed64 or native10m).
 
-    The cached grid's geometric identity (tile affine and pixel window) is
-    validated against the manifest row before it can be used; a stale cache
-    under the same sample_id raises instead of silently training on moved
-    features (review P1 2026-12-23).
+    The cached grid's geometric identity (tile affine, pixel window, grid mode
+    and shape) is validated against the manifest row before it can be used; a
+    stale cache under the same sample_id raises instead of silently training
+    on moved features (review P1 2026-12-23).
     """
-    path = aef_tile_path(data_root, row, year)
+    path = aef_tile_path(data_root, row, year, grid_mode)
     if not path.is_file():
         raise FileNotFoundError(f"{row['sample_id']}: missing AEF grid {path}")
     with np.load(path) as payload:
-        validate_t16_aef_grid(payload, row, year, AEF_SIZE)
-        codes = payload["codes"].astype(np.int8, copy=False)
-        if codes.shape != (AEF_DIM, AEF_SIZE, AEF_SIZE):
-            raise ValueError(
-                f"{row['sample_id']}: AEF shape {tuple(codes.shape)} != "
-                f"({AEF_DIM}, {AEF_SIZE}, {AEF_SIZE})"
-            )
+        validate_t16_aef_grid(payload, row, year, AEF_SIZE, grid_mode=grid_mode)
+        codes = payload["codes"]
         return codes.astype(np.int8, copy=True)
 
 
@@ -276,6 +305,7 @@ def preflight_aef_grids(
     data_root: Path,
     year: int = AEF_YEAR,
     source_ids: list[str] | tuple[str, ...] | None = None,
+    grid_mode: str = AEF_GRID_FIXED64,
 ) -> None:
     """Validate every AEF cache's affine/window/year/source before training starts.
 
@@ -287,7 +317,7 @@ def preflight_aef_grids(
     """
     missing: list[str] = []
     for row in rows:
-        if not aef_tile_path(data_root, row, year).is_file():
+        if not aef_tile_path(data_root, row, year, grid_mode).is_file():
             missing.append(row["sample_id"])
     if missing:
         raise FileNotFoundError(
@@ -296,9 +326,16 @@ def preflight_aef_grids(
     seen_source: tuple[str, ...] | None = None
     seen_sample: str | None = None
     for row in rows:
-        path = aef_tile_path(data_root, row, year)
+        path = aef_tile_path(data_root, row, year, grid_mode)
         with np.load(path) as payload:
-            got_ids = validate_t16_aef_grid(payload, row, year, AEF_SIZE, source_ids=source_ids)
+            got_ids = validate_t16_aef_grid(
+                payload,
+                row,
+                year,
+                AEF_SIZE,
+                source_ids=source_ids,
+                grid_mode=grid_mode,
+            )
         if source_ids is None:
             if seen_source is None:
                 seen_source, seen_sample = got_ids, row["sample_id"]
@@ -327,6 +364,38 @@ def flip_arrays(
     return image, label, aef
 
 
+def crop_aef(
+    codes: np.ndarray,
+    row: dict,
+    *,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    grid_mode: str = AEF_GRID_FIXED64,
+) -> np.ndarray:
+    """Crop the AEF codes for one image window (no flips applied)."""
+    if grid_mode == AEF_GRID_FIXED64:
+        step = TILE // AEF_SIZE
+        side = w // step
+        ax, ay = x // step, y // step
+        return codes[:, ay : ay + side, ax : ax + side]
+    if grid_mode != AEF_GRID_NATIVE10M:
+        raise ValueError(f"unknown AEF grid mode {grid_mode!r}")
+    # Native ~10 m cache is aligned to the tile pixel axes; resample it by
+    # nearest cell to a fixed 64x64 crop grid so batches have a stable shape.
+    # Upsampling duplicates native cells (no 10 m values dropped); the model's
+    # injector then bilinearly resamples decoded features to stage 3/4.
+    tile_h, tile_w = int(row["window"][3]), int(row["window"][2])
+    grid_h, grid_w = codes.shape[1:]
+    target = AEF_NATIVE_CROP_SIZE
+    xs = x + (np.arange(target, dtype=np.float64) + 0.5) * (w / target)
+    ys = y + (np.arange(target, dtype=np.float64) + 0.5) * (h / target)
+    ix = np.clip(np.floor(xs * grid_w / tile_w).astype(np.int64), 0, grid_w - 1)
+    iy = np.clip(np.floor(ys * grid_h / tile_h).astype(np.int64), 0, grid_h - 1)
+    return codes[:, iy[:, None], ix[None, :]]
+
+
 class T16Tiles(Dataset):
     """Random 512 px crops from 1024 px T16 tiles; image/label/AEF share flips."""
 
@@ -339,6 +408,7 @@ class T16Tiles(Dataset):
         augment: bool,
         seed: int = 0,
         aef_year: int = AEF_YEAR,
+        aef_grid: str = AEF_GRID_FIXED64,
     ):
         self.rows = rows
         self.data_root = data_root
@@ -346,6 +416,7 @@ class T16Tiles(Dataset):
         self.augment = augment
         self.seed = seed
         self.aef_year = aef_year
+        self.aef_grid = aef_grid
         self.epoch = 0
         self.step = TILE // AEF_SIZE
 
@@ -370,10 +441,8 @@ class T16Tiles(Dataset):
         label = read_label_window(self.data_root, row, (x, y, CROP, CROP))
         aef = None
         if self.with_aef:
-            codes = read_aef(self.data_root, row, self.aef_year)
-            ax, ay = x // self.step, y // self.step
-            side = CROP // self.step
-            aef = codes[:, ay : ay + side, ax : ax + side]
+            codes = read_aef(self.data_root, row, self.aef_year, self.aef_grid)
+            aef = crop_aef(codes, row, x=x, y=y, w=CROP, h=CROP, grid_mode=self.aef_grid)
         if self.augment:
             image, label, aef = flip_arrays(image, label, aef, flips)
         item = {
@@ -428,6 +497,7 @@ def score_tiles(
     batch: int,
     limit: int = 0,
     aef_year: int = AEF_YEAR,
+    aef_grid: str = AEF_GRID_FIXED64,
 ) -> tuple[dict, dict]:
     """Score each 1024 tile through four non-overlapping 512 windows.
 
@@ -448,21 +518,28 @@ def score_tiles(
         for row in groups[key]:
             image = torch.from_numpy(read_image_window(data_root, row, (0, 0, TILE, TILE)))
             label = read_label_window(data_root, row, (0, 0, TILE, TILE))
-            aef = torch.from_numpy(read_aef(data_root, row, aef_year)) if with_aef else None
+            aef_codes = read_aef(data_root, row, aef_year, aef_grid) if with_aef else None
             canvas = torch.zeros((NUM_CLASSES, TILE, TILE), dtype=torch.float32)
             for start in range(0, len(windows), batch):
                 chunk = windows[start : start + batch]
                 crops = [image[:, y : y + CROP, x : x + CROP] for x, y in chunk]
                 aef_crops = None
-                if aef is not None:
-                    side = CROP // (TILE // AEF_SIZE)
+                if aef_codes is not None:
                     aef_crops = torch.stack(
                         [
-                            aef[
-                                :,
-                                (y // (TILE // AEF_SIZE)) : (y // (TILE // AEF_SIZE)) + side,
-                                (x // (TILE // AEF_SIZE)) : (x // (TILE // AEF_SIZE)) + side,
-                            ]
+                            torch.from_numpy(
+                                np.ascontiguousarray(
+                                    crop_aef(
+                                        aef_codes,
+                                        row,
+                                        x=x,
+                                        y=y,
+                                        w=CROP,
+                                        h=CROP,
+                                        grid_mode=aef_grid,
+                                    )
+                                )
+                            )
                             for x, y in chunk
                         ]
                     )
@@ -548,15 +625,20 @@ def train_t16(
         raise ValueError("T16 manifest needs train, validation and test tiles")
     needs_aef = arm == "R"
     aef_year = protocol.aef_year or AEF_YEAR
+    aef_grid = str(protocol.aef_grid or AEF_GRID_FIXED64)
     aef_mode = recipe.get("aef", "real")
     if needs_aef:
-        summary_path = data_root / "derived" / aef_dir_name(aef_year) / "summary.json"
+        summary_path = data_root / "derived" / aef_dir_name(aef_year, aef_grid) / "summary.json"
         if not summary_path.is_file():
             raise FileNotFoundError(f"missing AEF summary {summary_path}")
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        source_ids = validate_aef_summary(summary, summary_path, aef_year)
+        source_ids = validate_aef_summary(summary, summary_path, aef_year, aef_grid)
         preflight_aef_grids(
-            train_rows + val_rows + test_rows, data_root, aef_year, source_ids=source_ids
+            train_rows + val_rows + test_rows,
+            data_root,
+            aef_year,
+            source_ids=source_ids,
+            grid_mode=aef_grid,
         )
 
     torch.manual_seed(seed)
@@ -622,7 +704,13 @@ def train_t16(
         "grad_accum": str(accumulation),
         "effective_batch": str(EFFECTIVE_BATCH),
         "teacher_product": (
-            f"AEF {aef_year} annual (int8, 64x64 grid per tile)" if needs_aef else "none"
+            (
+                f"AEF {aef_year} annual (int8, native ~10m grid per tile)"
+                if aef_grid == AEF_GRID_NATIVE10M
+                else f"AEF {aef_year} annual (int8, 64x64 grid per tile)"
+            )
+            if needs_aef
+            else "none"
         ),
         "deploy_inputs": "image + AEF (reference)" if needs_aef else "image only",
         "head_hash": head_hash(model.head, backbone_id),
@@ -635,6 +723,7 @@ def train_t16(
     if needs_aef:
         tags["aef_mode"] = aef_mode
         tags["aef_year"] = str(aef_year)
+        tags["aef_grid"] = aef_grid
         tags["aef_levels"] = ",".join(str(level) for level in deep_levels)
     if ft:
         tags |= {
@@ -684,6 +773,7 @@ def train_t16(
                 batch=eval_batch,
                 limit=eval_limit,
                 aef_year=aef_year,
+                aef_grid=aef_grid,
             )
 
     torch.multiprocessing.set_sharing_strategy("file_system")
@@ -694,6 +784,7 @@ def train_t16(
         augment=True,
         seed=seed,
         aef_year=aef_year,
+        aef_grid=aef_grid,
     )
     loader = DataLoader(
         dataset,

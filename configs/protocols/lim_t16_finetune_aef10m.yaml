@@ -1,0 +1,20 @@
+protocol_id: lim_t16_finetune_aef10m
+# T16 full fine-tune + AEF 2024 AdaLN-Zero injection from a native ~10m
+# per-tile grid (variable H x W, aligned to tile ground extent). Same FT
+# recipe as lim_t16_finetune_aef (head lr 1e-3, backbone lr 5e-5, 20 epochs,
+# stage 3/4). Diagnostic track HFR10; seed17 only.
+# See docs/design/T16_河北林草_AEF原生10m重新对齐_预声明_2026-12-25.md.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+aef_year: 2024
+aef_grid: native10m
+seeds: [17]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 20
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T16]

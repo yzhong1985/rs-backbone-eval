@@ -1,11 +1,17 @@
 """Shared T16 AEF grid identity checks (extractor and training read path).
 
 The T16 extractor stores the tile affine (``transform``) and pixel
-``window`` together with the 64x64 AEF code grid; both are the cache's
-geometric identity.  The training worker validates the same fields before
-using an ``.npz``: a cached grid whose source tile moved (e.g. the longitude
-origin changed by 0.05 degrees) must be re-extracted, never accepted silently
-under the same ``sample_id`` (review P1 2026-12-23).
+``window`` together with the AEF code grid; both are the cache's geometric
+identity.  The training worker validates the same fields before using an
+``.npz``: a cached grid whose source tile moved (e.g. the longitude origin
+changed by 0.05 degrees) must be re-extracted, never accepted silently under
+the same ``sample_id`` (review P1 2026-12-23).
+
+Two grid modes are supported:
+* ``fixed64`` - the original 64x64 grid over every 1024 tile;
+* ``native10m`` - a variable ``H x W`` grid aligned to the tile axes at ~10 m
+  ground spacing (derived from the tile transform/window), preserving the
+  source AEF 10 m sampling for both regions.
 
 Pure Python on purpose: the control-plane manifest builder and the extractor
 script must not import torch/rasterio for metadata checks.
@@ -13,11 +19,17 @@ script must not import torch/rasterio for metadata checks.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
 AEF_DIM = 64
 AEF_SIZE = 64
+AEF_GRID_FIXED64 = "fixed64"
+AEF_GRID_NATIVE10M = "native10m"
+AEF_GRIDS = (AEF_GRID_FIXED64, AEF_GRID_NATIVE10M)
+NATIVE10M_RESOLUTION_M = 10.0
+METERS_PER_DEG_LAT = 111_320.0
 NODATA = -128
 TRANSFORM_ATOL = 1e-9
 
@@ -39,6 +51,40 @@ def expected_window(row: Mapping[str, Any]) -> list[int]:
     return [int(value) for value in row["window"]]
 
 
+def native10m_grid_shape(row: Mapping[str, Any]) -> tuple[int, int]:
+    """Native ~10 m grid ``(height, width)`` covering the tile at row's affine.
+
+    The grid axes follow the tile pixel axes (EPSG:4326 north-up for T16);
+    the cell counts come from the tile's ground width/height at its centre
+    latitude divided by 10 m, so the stored AEF codes are sampled at the
+    source's native 10 m density instead of a fixed 64x64 resampling.
+    """
+    a, b, _, d, e, f = expected_transform(row)
+    x, y, w, h = expected_window(row)
+    col_c = x + w / 2.0
+    row_c = y + h / 2.0
+    lat = f + d * col_c + e * row_c
+    lon_m_per_deg = max(1e-6, METERS_PER_DEG_LAT * math.cos(math.radians(lat)))
+    width_m = math.hypot(a * w * lon_m_per_deg, d * w * METERS_PER_DEG_LAT)
+    height_m = math.hypot(b * h * lon_m_per_deg, e * h * METERS_PER_DEG_LAT)
+    width = max(1, int(math.floor(width_m / NATIVE10M_RESOLUTION_M + 0.5)))
+    height = max(1, int(math.floor(height_m / NATIVE10M_RESOLUTION_M + 0.5)))
+    return height, width
+
+
+def codes_match_shape(payload: Any, shape: tuple[int, int, int]) -> bool:
+    """True only when ``codes`` is int8 and has exactly ``shape``."""
+    try:
+        if "codes" not in _files(payload):
+            return False
+        codes = payload["codes"]
+        got_shape = tuple(getattr(codes, "shape", ()))
+        dtype = getattr(codes, "dtype", None)
+    except (KeyError, TypeError, ValueError, OSError):
+        return False
+    return got_shape == tuple(shape) and str(dtype) == "int8"
+
+
 def codes_match(payload: Any, aef_size: int = AEF_SIZE) -> bool:
     """True only when the cache carries the int8 ``codes`` array of the declared shape.
 
@@ -47,15 +93,7 @@ def codes_match(payload: Any, aef_size: int = AEF_SIZE) -> bool:
     training preflight passed, then the first tile read failed. The codes
     array is part of the cache identity.
     """
-    try:
-        if "codes" not in _files(payload):
-            return False
-        codes = payload["codes"]
-        shape = tuple(getattr(codes, "shape", ()))
-        dtype = getattr(codes, "dtype", None)
-    except (KeyError, TypeError, ValueError, OSError):
-        return False
-    return shape == (AEF_DIM, int(aef_size), int(aef_size)) and str(dtype) == "int8"
+    return codes_match_shape(payload, (AEF_DIM, int(aef_size), int(aef_size)))
 
 
 def source_ids_of(payload: Any) -> tuple[str, ...]:
@@ -85,14 +123,34 @@ def grid_identity_matches(
     aef_size: int = AEF_SIZE,
     *,
     source_ids: list[str] | tuple[str, ...] | None = None,
+    grid_mode: str = AEF_GRID_FIXED64,
 ) -> bool:
     """True only when ``payload`` carries the grid identity of ``row``."""
+    grid_mode = str(grid_mode)
     try:
         files = _files(payload)
-        if not {"year", "aef_size", "transform", "window"} <= files:
+        required = {"year", "transform", "window"}
+        if grid_mode == AEF_GRID_FIXED64:
+            required.add("aef_size")
+        elif grid_mode == AEF_GRID_NATIVE10M:
+            required.update({"grid_mode", "grid_h", "grid_w"})
+        else:
             return False
-        if int(payload["year"]) != int(year) or int(payload["aef_size"]) != int(aef_size):
+        if not required <= files:
             return False
+        if int(payload["year"]) != int(year):
+            return False
+        if grid_mode == AEF_GRID_FIXED64:
+            if int(payload["aef_size"]) != int(aef_size):
+                return False
+            shape = (AEF_DIM, int(aef_size), int(aef_size))
+        else:
+            if str(payload["grid_mode"]) != grid_mode:
+                return False
+            height, width = native10m_grid_shape(row)
+            if int(payload["grid_h"]) != height or int(payload["grid_w"]) != width:
+                return False
+            shape = (AEF_DIM, height, width)
         got_transform = [float(value) for value in payload["transform"]]
         got_window = [int(value) for value in payload["window"]]
     except (KeyError, TypeError, ValueError):
@@ -105,7 +163,7 @@ def grid_identity_matches(
         for got, want in zip(got_transform, want_transform, strict=True)
     ):
         return False
-    if got_window != expected_window(row) or not codes_match(payload, aef_size):
+    if got_window != expected_window(row) or not codes_match_shape(payload, shape):
         return False
     return source_ids is None or source_ids_match(payload, source_ids)
 
@@ -117,6 +175,7 @@ def validate_t16_aef_grid(
     aef_size: int = AEF_SIZE,
     *,
     source_ids: list[str] | tuple[str, ...] | None = None,
+    grid_mode: str = AEF_GRID_FIXED64,
 ) -> tuple[str, ...]:
     """Raise a descriptive ``ValueError`` when cached grid identity is stale.
 
@@ -124,9 +183,19 @@ def validate_t16_aef_grid(
     single consistent source set across all tiles when the summary has no
     explicit source IDs (review 2026-12-24 P1).
     """
+    grid_mode = str(grid_mode)
+    if grid_mode not in AEF_GRIDS:
+        raise ValueError(f"unknown AEF grid mode {grid_mode!r}")
     sample_id = row.get("sample_id", "<unknown>")
     files = _files(payload)
-    missing = sorted({"year", "aef_size", "transform", "window"} - files)
+    if grid_mode == AEF_GRID_FIXED64:
+        required = {"year", "aef_size", "transform", "window"}
+        shape = (AEF_DIM, int(aef_size), int(aef_size))
+    else:
+        required = {"year", "grid_mode", "grid_h", "grid_w", "transform", "window"}
+        height, width = native10m_grid_shape(row)
+        shape = (AEF_DIM, height, width)
+    missing = sorted(required - files)
     if missing:
         raise ValueError(
             f"{sample_id}: AEF cache lacks identity metadata {missing}; "
@@ -137,11 +206,24 @@ def validate_t16_aef_grid(
             f"{sample_id}: AEF cache year {int(payload['year'])} != requested {int(year)}; "
             "re-extract with scripts/t16_aef_extract.py"
         )
-    if int(payload["aef_size"]) != int(aef_size):
-        raise ValueError(
-            f"{sample_id}: AEF cache grid size {int(payload['aef_size'])} != {int(aef_size)}; "
-            "re-extract with scripts/t16_aef_extract.py"
-        )
+    if grid_mode == AEF_GRID_FIXED64:
+        if int(payload["aef_size"]) != int(aef_size):
+            raise ValueError(
+                f"{sample_id}: AEF cache grid size {int(payload['aef_size'])} != "
+                f"{int(aef_size)}; re-extract with scripts/t16_aef_extract.py"
+            )
+    else:
+        if str(payload["grid_mode"]) != grid_mode:
+            raise ValueError(
+                f"{sample_id}: AEF cache grid mode {str(payload['grid_mode'])!r} != "
+                f"{grid_mode!r}; re-extract with scripts/t16_aef_extract.py"
+            )
+        if int(payload["grid_h"]) != shape[1] or int(payload["grid_w"]) != shape[2]:
+            raise ValueError(
+                f"{sample_id}: AEF cache native grid "
+                f"{(int(payload['grid_h']), int(payload['grid_w']))} != expected "
+                f"{(shape[1], shape[2])}; re-extract with scripts/t16_aef_extract.py"
+            )
     got_transform = [float(value) for value in payload["transform"]]
     want_transform = expected_transform(row)
     same_transform = len(got_transform) == len(want_transform) and all(
@@ -160,11 +242,10 @@ def validate_t16_aef_grid(
             f"{sample_id}: AEF cache window {got_window} != manifest window {want_window}; "
             "re-extract with scripts/t16_aef_extract.py"
         )
-    if not codes_match(payload, aef_size):
+    if not codes_match_shape(payload, shape):
         raise ValueError(
             f"{sample_id}: AEF cache lacks a valid int8 codes array of shape "
-            f"({AEF_DIM}, {int(aef_size)}, {int(aef_size)}); "
-            "re-extract with scripts/t16_aef_extract.py"
+            f"{shape}; re-extract with scripts/t16_aef_extract.py"
         )
     try:
         got_ids = source_ids_of(payload)

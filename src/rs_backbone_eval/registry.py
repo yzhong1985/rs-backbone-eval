@@ -140,9 +140,14 @@ class ProtocolSpec(RegistryModel):
     # injection can match the shallow s1/s2 feature levels. A different size is
     # a different experimental condition and its cache is stored separately.
     aef_size: Literal[16, 28, 56] | None = None
-    # T8 feature levels that receive the AEF injectors (0=s1 stride4, 1=s2
+    # T8/T16 feature levels that receive the AEF injectors (0=s1 stride4, 1=s2
     # stride8, 2=s3 stride16, 3=s4 stride32). None keeps the historical (2, 3).
     aef_levels: list[Literal[0, 1, 2, 3]] | None = None
+    # T16 AEF cache spatial grid. None/"fixed64" keeps the historical 64x64 grid
+    # over each 1024 tile; "native10m" reads a per-tile ~10m native grid cache
+    # (derived from tile ground extent). A different grid is a different
+    # experimental condition, never a runtime override.
+    aef_grid: Literal["fixed64", "native10m"] | None = None
     # T8 external annual-embedding source and channel count. None/"aef" keeps
     # the historical AEF 64-d input; "olmoearth" reads OlmoEarth v1.3 (128-d
     # cache, optionally sliced to its 64-d Matryoshka prefix). The source,
