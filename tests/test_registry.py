@@ -153,6 +153,7 @@ def test_registry_contains_expected_matrix() -> None:
         "lim_t16_finetune_lr1e4",
         "lim_t16_finetune_lr2e4",
         "aef_t16_only_upernet",
+        "aef_t16_only_upernet_e40",
         "aef_probe_mlp",
         "aef_probe_mlp_20ep",
         "aef_probe_upernet",

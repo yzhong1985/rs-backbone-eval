@@ -1,0 +1,18 @@
+protocol_id: aef_t16_only_upernet_e40
+# T16 AEF-only direct-input budget probe: identical to
+# aef_t16_only_upernet except for a 40-epoch warmup1-cosine horizon (the 20-epoch
+# seed17 run peaked on validation at its final epoch). Track HA40; seed 17.
+# See docs/design/T16_河北林草_AEF-only_UPernet_40ep探针_预声明_2026-12-25.md.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+aef_year: 2024
+aef_grid: fixed64
+seeds: [17]
+learning_rate: 0.001
+epochs: 40
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T16]

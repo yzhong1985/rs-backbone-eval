@@ -110,6 +110,7 @@ def test_protocols_registered_and_mapped() -> None:
         "lim_t16_finetune_lr1e4",
         "lim_t16_finetune_lr2e4",
         "aef_t16_only_upernet",
+        "aef_t16_only_upernet_e40",
     }
     for name in t16.PROTOCOLS:
         assert name in protocols
@@ -136,6 +137,7 @@ def test_protocols_registered_and_mapped() -> None:
             "lim_t16_frozen_aef10m",
             "lim_t16_finetune_aef10m",
             "aef_t16_only_upernet",
+            "aef_t16_only_upernet_e40",
         }:
             assert protocols[name].seeds == [17]
         else:
@@ -205,6 +207,14 @@ def test_protocols_registered_and_mapped() -> None:
     assert protocols["aef_t16_only_upernet"].learning_rate == pytest.approx(0.001)
     assert t16.PROTOCOLS["aef_t16_only_upernet"]["arm"] == "AEF"
     assert t16.PROTOCOLS["aef_t16_only_upernet"]["head"] == "upernet"
+    assert protocols["aef_t16_only_upernet_e40"].aef_year == 2024
+    assert protocols["aef_t16_only_upernet_e40"].aef_grid == "fixed64"
+    assert protocols["aef_t16_only_upernet_e40"].train_backbone is False
+    assert protocols["aef_t16_only_upernet_e40"].train_head is True
+    assert protocols["aef_t16_only_upernet_e40"].epochs == 40
+    assert protocols["aef_t16_only_upernet_e40"].learning_rate == pytest.approx(0.001)
+    assert t16.PROTOCOLS["aef_t16_only_upernet_e40"]["arm"] == "AEF"
+    assert t16.PROTOCOLS["aef_t16_only_upernet_e40"]["head"] == "upernet"
     # Seed-17 LR sweep arms keep the base recipe, changing one LR axis only,
     # and expose only the predeclared seed 17 (review 2026-12-24 P3).
     assert protocols["lim_t16_frozen_lr1e4"].learning_rate == pytest.approx(0.0001)

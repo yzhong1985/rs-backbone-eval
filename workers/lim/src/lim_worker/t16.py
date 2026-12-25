@@ -99,6 +99,7 @@ PROTOCOLS: dict[str, dict] = {
     # AEF-only direct-input diagnostic (no LIM, no RGB): decoded AEF 2024
     # fixed64 grid -> single-level UPerNet head -> bilinear upsample.
     "aef_t16_only_upernet": {"arm": "AEF", "head": "upernet"},
+    "aef_t16_only_upernet_e40": {"arm": "AEF", "head": "upernet"},
     # AEF injection mechanism variants (diagnostic smoke, 2026-12-24): gate,
     # direct 1x1 residual and per-level channel concat, frozen + full fine-tune.
     "lim_t16_frozen_aef_gate": {"arm": "R", "aef": "real", "inject": "gate"},
