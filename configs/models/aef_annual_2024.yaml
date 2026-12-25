@@ -1,0 +1,11 @@
+model_id: aef_annual_2024
+display_name: AEF Annual Embedding (2024, T16 direct probe)
+# The T16 AEF-only protocol consumes the precomputed 2024 AEF cache directly
+# through the lim worker (torch + rasterio); there is no LIM checkpoint to
+# load. checkpoint_env is unused and the worker records the validated AEF
+# summary SHA-256 as the upstream feature-product identity instead.
+worker_id: lim
+checkpoint_env: AEF_T16_CHECKPOINT
+upstream_url: https://sites.google.com/view/aef-foundations/home
+enabled: true
+worker_command: [uv, run, --project, workers/lim, python, workers/lim/src/lim_worker/runner.py]

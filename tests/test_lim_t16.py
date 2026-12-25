@@ -109,6 +109,7 @@ def test_protocols_registered_and_mapped() -> None:
         "lim_t16_finetune_lr1e5",
         "lim_t16_finetune_lr1e4",
         "lim_t16_finetune_lr2e4",
+        "aef_t16_only_upernet",
     }
     for name in t16.PROTOCOLS:
         assert name in protocols
@@ -134,6 +135,7 @@ def test_protocols_registered_and_mapped() -> None:
             "lim_t16_finetune_aef_concat",
             "lim_t16_frozen_aef10m",
             "lim_t16_finetune_aef10m",
+            "aef_t16_only_upernet",
         }:
             assert protocols[name].seeds == [17]
         else:
@@ -195,6 +197,14 @@ def test_protocols_registered_and_mapped() -> None:
         assert t16.PROTOCOLS[name]["arm"] == "R"
         assert t16.PROTOCOLS[name]["inject"] == "adaln"
     assert protocols["lim_t16_finetune_aef10m"].backbone_learning_rate == pytest.approx(0.00005)
+    assert protocols["aef_t16_only_upernet"].aef_year == 2024
+    assert protocols["aef_t16_only_upernet"].aef_grid == "fixed64"
+    assert protocols["aef_t16_only_upernet"].train_backbone is False
+    assert protocols["aef_t16_only_upernet"].train_head is True
+    assert protocols["aef_t16_only_upernet"].epochs == 20
+    assert protocols["aef_t16_only_upernet"].learning_rate == pytest.approx(0.001)
+    assert t16.PROTOCOLS["aef_t16_only_upernet"]["arm"] == "AEF"
+    assert t16.PROTOCOLS["aef_t16_only_upernet"]["head"] == "upernet"
     # Seed-17 LR sweep arms keep the base recipe, changing one LR axis only,
     # and expose only the predeclared seed 17 (review 2026-12-24 P3).
     assert protocols["lim_t16_frozen_lr1e4"].learning_rate == pytest.approx(0.0001)
@@ -494,3 +504,60 @@ def test_native10m_grid_shape_and_crop_alignment(tmp_path: Path) -> None:
     assert np.array_equal(im2, image[:, ::-1, ::-1])
     assert np.array_equal(la2, label[::-1, ::-1])
     assert np.array_equal(ae2, aef[:, ::-1, ::-1])
+
+
+def test_aef_only_dataset_and_upernet_head_shapes(tmp_path: Path) -> None:
+    """AEF-only direct UPerNet input: no RGB read, codes/label flips aligned."""
+    from rs_backbone_eval.heads import UPerNetHead
+
+    row = _write_tile(tmp_path)
+    ds = t16.T16Tiles([row], tmp_path, with_aef=True, with_image=False, augment=False, seed=17)
+    item = ds[0]
+    assert "image" not in item
+    assert item["label"].shape == (512, 512)
+    assert item["aef"].shape == (64, 32, 32)
+    assert int(item["aef"][0, 5, 0]) == 5
+    assert int(item["aef"][1, 0, 7]) == 7
+
+    ds_aug = t16.T16Tiles([row], tmp_path, with_aef=True, with_image=False, augment=True, seed=17)
+    ds_aug.set_epoch(1)
+    aug = ds_aug[0]
+    assert "image" not in aug and aug["aef"].shape == (64, 32, 32)
+    rows = aug["aef"][0, :, 0].numpy()
+    ordered = rows if rows[0] <= rows[-1] else rows[::-1]
+    assert np.all(np.diff(ordered) == 1)
+
+    model = UPerNetHead([64], 3)
+    assert sum(p.numel() for p in model.parameters()) == 2_444_803
+    logits = t16.aef_only_logits(model, item["aef"].unsqueeze(0))
+    assert logits.shape == (1, 3, 512, 512)
+    assert torch.isfinite(logits).all()
+    loss = torch.nn.functional.cross_entropy(logits, item["label"].long().unsqueeze(0))
+    loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.parameters())
+
+
+def test_score_tiles_without_image_uses_aef_only(tmp_path: Path) -> None:
+    row = _write_tile(tmp_path)
+    seen: list[tuple[tuple[int, ...], str]] = []
+
+    def predict(image: torch.Tensor | None, codes: torch.Tensor | None) -> torch.Tensor:
+        assert image is None and codes is not None
+        seen.append((tuple(codes.shape), str(codes.dtype)))
+        logits = torch.zeros((codes.shape[0], 3, 512, 512))
+        logits[:, 0] = 5.0
+        return logits
+
+    metrics, groups = t16.score_tiles(
+        [row],
+        tmp_path,
+        predict,
+        with_aef=True,
+        with_image=False,
+        batch=4,
+        aef_year=2024,
+    )
+    assert seen == [((4, 64, 32, 32), "torch.int8")]
+    assert metrics["mean_iou"] == pytest.approx(0.25 / 3)
+    assert metrics["mean_iou_foreground"] == pytest.approx(0.0)
+    assert "neiqiu_b00_00" in groups

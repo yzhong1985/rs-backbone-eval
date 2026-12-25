@@ -1,0 +1,18 @@
+protocol_id: aef_t16_only_upernet
+# T16 AEF-only direct-input diagnostic (no LIM, no RGB): decoded AEF 2024
+# fixed 64x64 tile grid -> single-level UPerNetHead([64], 3) -> bilinear
+# upsample to 512 px crops/windows. Diagnostic track HA; seed 17 first on 5090.
+# See docs/design/T16_河北林草_AEF直接UPerNet头_预声明_2026-12-25.md.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+aef_year: 2024
+aef_grid: fixed64
+seeds: [17]
+learning_rate: 0.001
+epochs: 20
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T16]

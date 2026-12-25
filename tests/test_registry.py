@@ -38,6 +38,7 @@ def test_registry_contains_expected_matrix() -> None:
     ]
     assert {model.model_id for model in models} == {
         "aef_annual_2019",
+        "aef_annual_2024",
         "anysat_base",
         "clay_v1_5",
         "olmoearth_v1_2_tiny",
@@ -151,6 +152,7 @@ def test_registry_contains_expected_matrix() -> None:
         "lim_t16_finetune_lr1e5",
         "lim_t16_finetune_lr1e4",
         "lim_t16_finetune_lr2e4",
+        "aef_t16_only_upernet",
         "aef_probe_mlp",
         "aef_probe_mlp_20ep",
         "aef_probe_upernet",

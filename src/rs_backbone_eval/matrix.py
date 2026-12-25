@@ -226,6 +226,8 @@ PROTOCOL_TRACKS = {
     # T16 AEF native ~10m realignment (diagnostic; seed17 first).
     "lim_t16_frozen_aef10m": "HR10",
     "lim_t16_finetune_aef10m": "HFR10",
+    # T16 AEF-only direct UPerNet head (no LIM/RGB; diagnostic, seed17 first).
+    "aef_t16_only_upernet": "HA",
 }
 # Declared input budget of every T11 protocol. Two protocols with different
 # budgets must never share a cell; ``build_matrix`` enforces this instead of
@@ -361,6 +363,7 @@ TRACK_NAMES = {
     "HFRC": "河北林草 全量微调 LIM + AEF 2024 concat 注入（T16 FT-R，诊断）",
     "HR10": "河北林草 冻结 LIM + AEF 2024 原生 10m 网格 AdaLN 注入（T16 R，诊断）",
     "HFR10": "河北林草 全量微调 LIM + AEF 2024 原生 10m 网格 AdaLN 注入（T16 FT-R，诊断）",
+    "HA": "河北林草 AEF 2024 直接输入 + UPerNet 头（T16 AEF-only，无 LIM/RGB，诊断）",
 }
 # T11 的 BA 仅跑 aef_annual_2019 单模型单轨（T11 不并入 Prithvi-suite D1：
 # 全部输入是年度合成 64 维特征，交付时另列一枚）。排序在所有常规轨道之后，
@@ -481,6 +484,7 @@ TRACK_ORDER = [
     "HFRC",
     "HR10",
     "HFR10",
+    "HA",
 ]
 # Authoritative admission budgets. Worker-declared limits are audit metadata,
 # never the standard for admitting that worker's own run. T9 is step-based;
@@ -625,6 +629,7 @@ DIAGNOSTIC_TRACKS = {
     "HFRC",
     "HR10",
     "HFR10",
+    "HA",
 }
 TASK_NAMES = {
     "T1": "洪水水体（Sen1Floods11）",

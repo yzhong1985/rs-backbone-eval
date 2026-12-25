@@ -47,6 +47,7 @@ from rs_backbone_eval.data.manifest import require_no_group_leakage
 from rs_backbone_eval.evaluation import to_metric_records
 from rs_backbone_eval.evaluation.confusion import ConfusionMatrix, GroupConfusion
 from rs_backbone_eval.evaluation.segmentation import multiclass_metrics
+from rs_backbone_eval.heads import UPerNetHead
 from rs_backbone_eval.matrix import stopped_short_of_budget
 from rs_backbone_eval.normalization import imagenet_rgb
 from rs_backbone_eval.registry import ProtocolSpec, TaskSpec
@@ -59,7 +60,7 @@ from rs_backbone_eval.t16_aef import (
 )
 from rs_backbone_eval.worker_runtime import RunWriter
 
-from .arms import ArmModel, decode_aef, head_hash
+from .arms import AEF_DIM, ArmModel, decode_aef, head_hash
 from .mit import load_encoder, mit_huge
 from .t13 import (
     FULL_CHECKPOINT,
@@ -95,6 +96,9 @@ PROTOCOLS: dict[str, dict] = {
     "lim_t16_frozen_aef_mlp": {"arm": "R", "aef": "real", "inject": "mlp"},
     "lim_t16_frozen_aef_mlp_zero": {"arm": "R", "aef": "zero", "inject": "mlp"},
     "lim_t16_frozen_aef_s3": {"arm": "R", "aef": "real", "inject": "adaln"},
+    # AEF-only direct-input diagnostic (no LIM, no RGB): decoded AEF 2024
+    # fixed64 grid -> single-level UPerNet head -> bilinear upsample.
+    "aef_t16_only_upernet": {"arm": "AEF", "head": "upernet"},
     # AEF injection mechanism variants (diagnostic smoke, 2026-12-24): gate,
     # direct 1x1 residual and per-level channel concat, frozen + full fine-tune.
     "lim_t16_frozen_aef_gate": {"arm": "R", "aef": "real", "inject": "gate"},
@@ -364,6 +368,20 @@ def flip_arrays(
     return image, label, aef
 
 
+def flip_label_aef(
+    label: np.ndarray, aef: np.ndarray | None, flips: tuple[bool, bool]
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Flips shared by a label and an AEF crop when no RGB image is read."""
+    horizontal, vertical = flips
+    if horizontal:
+        label = label[:, ::-1]
+        aef = None if aef is None else aef[:, :, ::-1]
+    if vertical:
+        label = label[::-1, :]
+        aef = None if aef is None else aef[:, ::-1, :]
+    return label, aef
+
+
 def crop_aef(
     codes: np.ndarray,
     row: dict,
@@ -409,10 +427,12 @@ class T16Tiles(Dataset):
         seed: int = 0,
         aef_year: int = AEF_YEAR,
         aef_grid: str = AEF_GRID_FIXED64,
+        with_image: bool = True,
     ):
         self.rows = rows
         self.data_root = data_root
         self.with_aef = with_aef
+        self.with_image = with_image
         self.augment = augment
         self.seed = seed
         self.aef_year = aef_year
@@ -437,18 +457,24 @@ class T16Tiles(Dataset):
         else:
             x = y = 0
             flips = (False, False)
-        image = read_image_window(self.data_root, row, (x, y, CROP, CROP))
+        image = (
+            read_image_window(self.data_root, row, (x, y, CROP, CROP)) if self.with_image else None
+        )
         label = read_label_window(self.data_root, row, (x, y, CROP, CROP))
         aef = None
         if self.with_aef:
             codes = read_aef(self.data_root, row, self.aef_year, self.aef_grid)
             aef = crop_aef(codes, row, x=x, y=y, w=CROP, h=CROP, grid_mode=self.aef_grid)
         if self.augment:
-            image, label, aef = flip_arrays(image, label, aef, flips)
-        item = {
-            "image": torch.from_numpy(np.ascontiguousarray(image)),
+            if image is not None:
+                image, label, aef = flip_arrays(image, label, aef, flips)
+            else:
+                label, aef = flip_label_aef(label, aef, flips)
+        item: dict[str, torch.Tensor] = {
             "label": torch.from_numpy(np.ascontiguousarray(label)),
         }
+        if image is not None:
+            item["image"] = torch.from_numpy(np.ascontiguousarray(image))
         if aef is not None:
             item["aef"] = torch.from_numpy(np.ascontiguousarray(aef))
         return item
@@ -488,22 +514,35 @@ def aef_input(codes: torch.Tensor, mode: str = "real") -> torch.Tensor:
     return features * valid
 
 
+def aef_only_logits(head: nn.Module, codes: torch.Tensor) -> torch.Tensor:
+    """AEF-only direct path: decode codes -> UPerNet([64]) -> bilinear 512 px logits."""
+    if codes.ndim != 4 or codes.shape[1] != AEF_DIM:
+        raise ValueError(f"expected AEF codes [B,{AEF_DIM},h,w], got {tuple(codes.shape)}")
+    features = aef_input(codes, "real").float()
+    logits = head([features]).float()
+    return F.interpolate(logits, size=(CROP, CROP), mode="bilinear", align_corners=False)
+
+
 def score_tiles(
     rows: list[dict],
     data_root: Path,
-    predict: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
+    predict: Callable[[torch.Tensor | None, torch.Tensor | None], torch.Tensor],
     *,
     with_aef: bool,
     batch: int,
     limit: int = 0,
     aef_year: int = AEF_YEAR,
     aef_grid: str = AEF_GRID_FIXED64,
+    with_image: bool = True,
 ) -> tuple[dict, dict]:
     """Score each 1024 tile through four non-overlapping 512 windows.
 
     ``limit`` caps the number of tiles (smoke runs); returns overall metrics,
-    per-region metrics and the per-block confusion JSON.
+    per-region metrics and the per-block confusion JSON.  ``with_image`` is
+    False for the AEF-only direct head, which never reads RGB.
     """
+    if not with_image and not with_aef:
+        raise ValueError("score_tiles needs at least one of with_image / with_aef")
     rows = sorted(rows, key=lambda row: (row["group_id"], row["sample_id"]))
     if limit:
         rows = rows[:limit]
@@ -516,13 +555,21 @@ def score_tiles(
     windows = ((0, 0), (CROP, 0), (0, CROP), (CROP, CROP))
     for key in keys:
         for row in groups[key]:
-            image = torch.from_numpy(read_image_window(data_root, row, (0, 0, TILE, TILE)))
+            image = (
+                torch.from_numpy(read_image_window(data_root, row, (0, 0, TILE, TILE)))
+                if with_image
+                else None
+            )
             label = read_label_window(data_root, row, (0, 0, TILE, TILE))
             aef_codes = read_aef(data_root, row, aef_year, aef_grid) if with_aef else None
             canvas = torch.zeros((NUM_CLASSES, TILE, TILE), dtype=torch.float32)
             for start in range(0, len(windows), batch):
                 chunk = windows[start : start + batch]
-                crops = [image[:, y : y + CROP, x : x + CROP] for x, y in chunk]
+                crops = (
+                    [image[:, y : y + CROP, x : x + CROP] for x, y in chunk]
+                    if image is not None
+                    else None
+                )
                 aef_crops = None
                 if aef_codes is not None:
                     aef_crops = torch.stack(
@@ -543,7 +590,11 @@ def score_tiles(
                             for x, y in chunk
                         ]
                     )
-                logits = predict(torch.stack(crops), aef_crops).float().cpu()
+                logits = (
+                    predict(torch.stack(crops) if crops is not None else None, aef_crops)
+                    .float()
+                    .cpu()
+                )
                 for (x, y), tile_logits in zip(chunk, logits, strict=True):
                     canvas[:, y : y + CROP, x : x + CROP] = tile_logits
             prediction = canvas.argmax(dim=0).numpy().astype(np.int64)
@@ -577,13 +628,14 @@ def train_t16(
     *,
     protocol: ProtocolSpec,
     task_spec: TaskSpec,
-    checkpoint: Path,
+    checkpoint: Path | None,
     model_id: str,
 ) -> int:
     recipe = PROTOCOLS.get(protocol.protocol_id)
     if recipe is None:
         raise ValueError(f"T16 does not implement protocol {protocol.protocol_id}")
     arm = recipe["arm"]
+    is_aef_only = arm == "AEF"
     run_id, seed = request.run_id, request.seed
     device = "cuda" if torch.cuda.is_available() else "cpu"
     data_root = Path(request.data_root)
@@ -595,8 +647,24 @@ def train_t16(
         raise ValueError(
             f"{protocol.protocol_id}: T16 protocols must declare epochs and learning_rate"
         )
+    if is_aef_only:
+        if recipe.get("head") != "upernet":
+            raise ValueError(f"{protocol.protocol_id}: AEF-only T16 needs head=upernet")
+        if (
+            recipe.get("finetune")
+            or protocol.regime != "frozen_probe"
+            or protocol.train_backbone
+            or not protocol.train_head
+            or protocol.train_input_adapter
+        ):
+            raise ValueError(
+                f"{protocol.protocol_id}: AEF-only direct UPerNet must be a "
+                "frozen_probe with train_backbone=false, train_head=true"
+            )
     ft = bool(recipe.get("finetune"))
-    if ft != (protocol.regime == "full_finetune") or ft != protocol.train_backbone:
+    if not is_aef_only and (
+        ft != (protocol.regime == "full_finetune") or ft != protocol.train_backbone
+    ):
         raise ValueError(
             f"{protocol.protocol_id}: recipe fine-tune={ft} disagrees with regime "
             f"{protocol.regime} and train_backbone={protocol.train_backbone}"
@@ -623,10 +691,16 @@ def train_t16(
     require_no_group_leakage(manifest, task_spec.task_id)
     if not (train_rows and val_rows and test_rows):
         raise ValueError("T16 manifest needs train, validation and test tiles")
-    needs_aef = arm == "R"
+    needs_aef = arm in ("R", "AEF")
     aef_year = protocol.aef_year or AEF_YEAR
     aef_grid = str(protocol.aef_grid or AEF_GRID_FIXED64)
     aef_mode = recipe.get("aef", "real")
+    if is_aef_only and aef_grid != AEF_GRID_FIXED64:
+        raise ValueError(
+            f"{protocol.protocol_id}: AEF-only direct UPerNet currently supports "
+            f"fixed64 AEF grid only, got {aef_grid!r}"
+        )
+    summary_path: Path | None = None
     if needs_aef:
         summary_path = data_root / "derived" / aef_dir_name(aef_year, aef_grid) / "summary.json"
         if not summary_path.is_file():
@@ -640,44 +714,67 @@ def train_t16(
             source_ids=source_ids,
             grid_mode=aef_grid,
         )
+        if is_aef_only:
+            # There is no model checkpoint for a direct feature probe; record the
+            # validated AEF cache summary as the upstream feature-product identity.
+            writer.update(model_checkpoint_sha256=_file_sha256(summary_path))
 
     torch.manual_seed(seed)
     np.random.seed(seed)
-    encoder = mit_huge(in_chans=3)
-    load_stats = load_encoder(checkpoint, encoder)
-    if load_stats["missing"] or load_stats["unexpected"]:
-        raise RuntimeError(f"LIM encoder did not load cleanly: {load_stats}")
-    encoder = encoder.to(device)
-    if ft:
-        encoder.use_checkpoint = grad_checkpoint
-        for parameter in encoder.parameters():
-            parameter.requires_grad_(True)
+    if is_aef_only:
+        if checkpoint is not None:
+            raise ValueError("AEF-only T16 runs do not load a LIM checkpoint")
+        encoder = None
+        inputs = None
+        model = UPerNetHead([AEF_DIM], NUM_CLASSES).to(device)
+        trainable = list(model.parameters())
+        backbone_params = []
+        count_backbone = 0
+        count_head = sum(p.numel() for p in model.parameters())
+        count_injector = 0
+        count_trainable = count_head
+        load_stats = {"loaded": 0, "missing": 0, "unexpected": 0}
+        backbone_id = writer.record.model_checkpoint_sha256 or ""
+        head_id = "upernet_aef64"
+        deep_levels: tuple[int, ...] = ()
     else:
-        encoder = encoder.eval()
-        for parameter in encoder.parameters():
-            parameter.requires_grad_(False)
-        if device == "cuda":
-            encoder = encoder.half()
-    inputs = T16Inputs(encoder, device, finetune=ft)
-    backbone_id = writer.record.model_checkpoint_sha256 or _file_sha256(checkpoint)
-    deep_levels = tuple(protocol.aef_levels or (2, 3))
-    model = ArmModel(
-        arm,
-        CHANNELS,
-        NUM_CLASSES,
-        inject_mode=str(recipe.get("inject", "mlp")),
-        deep_levels=deep_levels,
-    ).to(device)
-    trainable = model.configure_trainable(train_head=True)
-    backbone_params = list(encoder.parameters()) if ft else []
-    count_backbone = sum(p.numel() for p in backbone_params)
-    count_head = sum(p.numel() for p in model.head.parameters() if p.requires_grad)
-    count_injector = (
-        sum(p.numel() for p in model.injectors.parameters() if p.requires_grad)
-        if model.injectors is not None
-        else 0
-    )
-    count_trainable = count_backbone + sum(p.numel() for p in trainable)
+        assert checkpoint is not None
+        encoder = mit_huge(in_chans=3)
+        load_stats = load_encoder(checkpoint, encoder)
+        if load_stats["missing"] or load_stats["unexpected"]:
+            raise RuntimeError(f"LIM encoder did not load cleanly: {load_stats}")
+        encoder = encoder.to(device)
+        if ft:
+            encoder.use_checkpoint = grad_checkpoint
+            for parameter in encoder.parameters():
+                parameter.requires_grad_(True)
+        else:
+            encoder = encoder.eval()
+            for parameter in encoder.parameters():
+                parameter.requires_grad_(False)
+            if device == "cuda":
+                encoder = encoder.half()
+        inputs = T16Inputs(encoder, device, finetune=ft)
+        backbone_id = writer.record.model_checkpoint_sha256 or _file_sha256(checkpoint)
+        deep_levels = tuple(protocol.aef_levels or (2, 3))
+        model = ArmModel(
+            arm,
+            CHANNELS,
+            NUM_CLASSES,
+            inject_mode=str(recipe.get("inject", "mlp")),
+            deep_levels=deep_levels,
+        ).to(device)
+        trainable = model.configure_trainable(train_head=True)
+        backbone_params = list(encoder.parameters()) if ft else []
+        count_backbone = sum(p.numel() for p in backbone_params)
+        count_head = sum(p.numel() for p in model.head.parameters() if p.requires_grad)
+        count_injector = (
+            sum(p.numel() for p in model.injectors.parameters() if p.requires_grad)
+            if model.injectors is not None
+            else 0
+        )
+        count_trainable = count_backbone + sum(p.numel() for p in trainable)
+        head_id = "upernet_gn"
     host = torch.cuda.get_device_name(0).lower().replace(" ", "-") if device == "cuda" else "cpu"
     tags: dict[str, str] = {
         "device": device,
@@ -687,16 +784,26 @@ def train_t16(
         "arm": arm,
         "inject_mode": str(recipe.get("inject", "mlp")) if arm == "R" else "none",
         "encoder": (
-            "MiT-Huge fine-tuned, fp32 weights, bf16 autocast"
+            "none (AEF-only direct UPerNet head)"
+            if is_aef_only
+            else "MiT-Huge fine-tuned, fp32 weights, bf16 autocast"
             if ft
             else "MiT-Huge frozen, fp16 live forward"
         ),
         "encoder_keys_loaded": str(load_stats["loaded"]),
-        "encoder_normalization": "imagenet RGB (0-255 stats)",
+        "encoder_normalization": (
+            "none (AEF signed-square decode, invalid cells zero)"
+            if is_aef_only
+            else "imagenet RGB (0-255 stats)"
+        ),
         "label_mapping": "0 background, 1 乔木 tree, 2 灌木 shrub; padding 255 ignored",
         "metric_classes": "0..2 (3-class mean_iou); foreground and per-region mIoU reported",
         "split": "6x6 tile spatial blocks, seed 17",
-        "augmentation": "random 512 px crop (16 px grid) + h/v flips, shared by image/label/AEF",
+        "augmentation": (
+            "random 512 px crop (16 px grid) + h/v flips, shared by label/AEF (no RGB)"
+            if is_aef_only
+            else "random 512 px crop (16 px grid) + h/v flips, shared by image/label/AEF"
+        ),
         "learning_rate": f"{lr:g}",
         "lr_schedule": protocol.lr_schedule or "constant",
         "epochs_budget": str(epochs),
@@ -712,8 +819,14 @@ def train_t16(
             if needs_aef
             else "none"
         ),
-        "deploy_inputs": "image + AEF (reference)" if needs_aef else "image only",
-        "head_hash": head_hash(model.head, backbone_id),
+        "deploy_inputs": (
+            "AEF only (no RGB, no LIM)"
+            if is_aef_only
+            else "image + AEF (reference)"
+            if needs_aef
+            else "image only"
+        ),
+        "head_hash": head_hash(model if is_aef_only else model.head, backbone_id),
         "regime": protocol.regime,
         "trainable_parameters": str(count_trainable),
         "trainable_parameters_backbone": str(count_backbone),
@@ -724,7 +837,11 @@ def train_t16(
         tags["aef_mode"] = aef_mode
         tags["aef_year"] = str(aef_year)
         tags["aef_grid"] = aef_grid
-        tags["aef_levels"] = ",".join(str(level) for level in deep_levels)
+        if is_aef_only:
+            tags["aef_head"] = "upernet_single_level"
+            tags["checkpoint_identity"] = "aef2024_summary_json_sha256"
+        else:
+            tags["aef_levels"] = ",".join(str(level) for level in deep_levels)
     if ft:
         tags |= {
             "backbone_learning_rate": f"{backbone_lr:g}",
@@ -733,12 +850,14 @@ def train_t16(
         }
     writer.update(tags=tags)
     writer.update_training(
-        head_id="upernet_gn",
+        head_id=head_id,
         trainable_parameters=count_trainable,
         total_parameters=sum(p.numel() for p in model.parameters())
-        + sum(p.numel() for p in encoder.parameters()),
+        + (sum(p.numel() for p in encoder.parameters()) if encoder is not None else 0),
     )
-    writer.update_input(preprocessing_id="t16_imagenet_rgb")
+    writer.update_input(
+        preprocessing_id="t16_aef2024_direct" if is_aef_only else "t16_imagenet_rgb"
+    )
     emit(
         run_id,
         "train.prepare",
@@ -747,11 +866,18 @@ def train_t16(
     )
 
     def forward(
-        image_u8: torch.Tensor,
+        image_u8: torch.Tensor | None,
         codes: torch.Tensor | None,
         *,
         grad: bool = False,
     ) -> torch.Tensor:
+        if is_aef_only:
+            if codes is None:
+                raise RuntimeError("AEF-only T16 forward needs AEF codes")
+            with torch.set_grad_enabled(grad):
+                return aef_only_logits(model, codes.to(device, non_blocking=True))
+        if image_u8 is None:
+            raise RuntimeError("T16 image arm forward needs an RGB image")
         image = image_u8.to(device, non_blocking=True)
         feats = inputs.features(image, grad=grad)
         aef = aef_input(codes.to(device), aef_mode) if arm == "R" else None
@@ -763,13 +889,15 @@ def train_t16(
 
     def evaluate(rows: list[dict]) -> tuple[dict, dict]:
         model.eval()
-        encoder.eval()
+        if encoder is not None:
+            encoder.eval()
         with torch.inference_mode():
             return score_tiles(
                 rows,
                 data_root,
                 lambda image, codes: forward(image, codes, grad=False),
-                with_aef=arm == "R",
+                with_aef=needs_aef,
+                with_image=not is_aef_only,
                 batch=eval_batch,
                 limit=eval_limit,
                 aef_year=aef_year,
@@ -781,6 +909,7 @@ def train_t16(
         train_rows,
         data_root,
         with_aef=needs_aef,
+        with_image=not is_aef_only,
         augment=True,
         seed=seed,
         aef_year=aef_year,
@@ -814,14 +943,19 @@ def train_t16(
     def micro_loss(batch: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         labels = batch["label"].to(device, non_blocking=True)
         codes = batch.get("aef")
-        logits = forward(batch["image"], codes if arm == "R" else None, grad=ft)
+        logits = forward(
+            batch.get("image"),
+            codes if needs_aef else None,
+            grad=ft or is_aef_only,
+        )
         ce = F.cross_entropy(logits, labels, ignore_index=IGNORE_INDEX)
         return ce, ce, ce * 0.0
 
     for epoch in range(epochs):
         dataset.set_epoch(epoch)
         model.train()
-        encoder.train(ft)
+        if encoder is not None:
+            encoder.train(ft)
         totals, batches, epoch_steps = run_train_epoch(
             loader, micro_loss, optimizer, scheduler, accumulation, limit_epoch
         )
@@ -851,7 +985,13 @@ def train_t16(
         )
     else:
         best.save(writer.run_dir / "best_checkpoint.pt")
-        writer.add_artifact("checkpoint", "best_checkpoint.pt", "validation-selected weights")
+        writer.add_artifact(
+            "checkpoint",
+            "best_checkpoint.pt",
+            "validation-selected AEF-only UPerNet head weights"
+            if is_aef_only
+            else "validation-selected weights",
+        )
 
     metrics, groups = evaluate(test_rows)
     records = to_metric_records(
@@ -879,12 +1019,13 @@ def train_t16(
             "train_tiles": str(len(train_rows)),
         }
     )
+    arm_label = "AEF-only" if is_aef_only else f"{arm}{' full fine-tune' if ft else ''}"
     summary = (
         f"mean_iou={metrics['mean_iou']:.4f} "
         f"foreground={metrics.get('mean_iou_foreground', float('nan')):.4f} "
         f"neiqiu={metrics.get('mean_iou_neiqiu', float('nan')):.4f} "
         f"zhangbei={metrics.get('mean_iou_zhangbei', float('nan')):.4f} "
-        f"({arm}{' full fine-tune' if ft else ''}, {epochs} epochs, best epoch {best.epoch})"
+        f"({arm_label}, {epochs} epochs, best epoch {best.epoch})"
     )
     if limit or eval_limit:
         summary += " [SMOKE]"

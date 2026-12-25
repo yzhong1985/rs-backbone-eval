@@ -379,16 +379,19 @@ def train_action(request: WorkerRequest, writer: RunWriter, event_log) -> int:
             "train.protocol",
             f"{task_spec.task_id} runs under {sorted(allowed)}, got {protocol.protocol_id}",
         )
-    checkpoint_value = os.environ.get(model_spec.checkpoint_env)
-    if not checkpoint_value or not Path(checkpoint_value).is_file():
-        return _fail(
-            writer,
-            run_id,
-            "train.checkpoint",
-            f"checkpoint missing via {model_spec.checkpoint_env}: {checkpoint_value}",
-        )
-    checkpoint = Path(checkpoint_value)
-    writer.attach_checkpoint(checkpoint)
+    t16_recipe = T16_PROTOCOLS.get(protocol.protocol_id) if task_spec.task_id == "T16" else None
+    checkpoint: Path | None = None
+    if not t16_recipe or t16_recipe.get("arm") != "AEF":
+        checkpoint_value = os.environ.get(model_spec.checkpoint_env)
+        if not checkpoint_value or not Path(checkpoint_value).is_file():
+            return _fail(
+                writer,
+                run_id,
+                "train.checkpoint",
+                f"checkpoint missing via {model_spec.checkpoint_env}: {checkpoint_value}",
+            )
+        checkpoint = Path(checkpoint_value)
+        writer.attach_checkpoint(checkpoint)
     try:
         if task_spec.task_id == "T13" and protocol.protocol_id == "whu_ft_dofa_head":
             from lim_worker.t13_dofa_train import train_dofa
