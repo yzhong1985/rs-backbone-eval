@@ -681,18 +681,39 @@ def aef_year_of(record: RunRecord) -> str:
     return match.group(1) if match else "-"
 
 
+RUN_ARTIFACT_CHECKPOINT_IDENTITIES = frozenset({"trained_best_pt", "run_artifact"})
+
+
+def checkpoint_is_run_artifact(record: RunRecord) -> bool:
+    """Whether ``model_checkpoint_sha256`` is a per-run training artifact.
+
+    LIM T8 workers attach each seed's validation-selected ``best.pt`` hash
+    (and the evaluate gate verifies it), so it is a per-run output rather than
+    an experimental condition.  Other T8 workers (Clay, AnySat, Prithvi) keep
+    the loaded upstream pretrained checkpoint hash, which *is* an experimental
+    condition and must not be merged across different upstream weights
+    (review 2026-12-25 P2).  New LIM T8 records tag this explicitly; old LIM T8
+    records are recognized from their task/model/protocol path.
+    """
+    explicit = str(record.tags.get("checkpoint_identity") or "").strip().lower()
+    if explicit:
+        return explicit in RUN_ARTIFACT_CHECKPOINT_IDENTITIES
+    return (
+        record.task_id == "T8"
+        and record.model_id == "lim_mit_huge"
+        and record.protocol_id.startswith("lim_t8_")
+    )
+
+
 def condition_checkpoint(record: RunRecord) -> str:
     """Checkpoint identity that belongs to a grouping key.
 
-    T8 workers attach their validation-selected ``best.pt`` to
-    ``model_checkpoint_sha256`` (and the evaluate gate verifies that hash), so
-    three seeds produce three different hashes.  That is a per-run output, not
-    an experimental condition: grouping by it split the 3-seed × 2-split GID-5
-    result into six single-seed rows instead of a mean ± SD (review
-    2026-12-24 P2).  Other workers record the loaded pretrained backbone
-    checkpoint, which stays a condition axis.
+    Only ignore a hash that identifies a run-produced checkpoint (LIM T8's
+    validation-selected ``best.pt``); keep upstream pretrained weights as an
+    experimental condition axis so records with different loaded weights never
+    share a cell (review 2026-12-24/25 P2).
     """
-    if record.task_id == "T8":
+    if checkpoint_is_run_artifact(record):
         return "-"
     return record.model_checkpoint_sha256 or "-"
 

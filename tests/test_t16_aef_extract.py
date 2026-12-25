@@ -257,6 +257,49 @@ def test_source_year_must_match_tiles_provenance(tmp_path: Path) -> None:
         module._validate_source_year(no_marker, 2024, None)
 
 
+def test_source_year_must_match_resolved_symlink_provenance(tmp_path: Path, monkeypatch) -> None:
+    """Review 2026-12-25 P2: a 2024 directory symlinking 2017 COGs must be rejected."""
+    import sys
+
+    module = load_module()
+    real_2017 = tmp_path / "t16-aef2017" / "tiles"
+    real_2017.mkdir(parents=True)
+    source = real_2017 / "zone.tiff"
+    write_cog(source, 7)
+    tiles_2024 = tmp_path / "t16-aef2024" / "tiles"
+    tiles_2024.mkdir(parents=True)
+    link = tiles_2024 / "zone.tiff"
+    link.symlink_to(source)
+
+    with pytest.raises(SystemExit, match="resolves to AEF year"):
+        module._validate_source_year(tiles_2024, 2024, None)
+    with pytest.raises(SystemExit, match="resolves to AEF year"):
+        module._validate_source_year(tiles_2024, 2024, 2024)
+
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text(json.dumps(tile_row()) + "\n", encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "t16_aef_extract.py",
+            "--data-root",
+            str(tmp_path / "data"),
+            "--manifest",
+            str(manifest),
+            "--tiles",
+            str(tiles_2024),
+            "--year",
+            "2024",
+            "--workers",
+            "1",
+        ],
+    )
+    with pytest.raises(SystemExit, match="resolves to AEF year"):
+        module.main()
+    assert not (tmp_path / "data" / "derived" / "t16-aef2024" / "summary.json").exists()
+
+
 def test_cli_native10m_grid_extraction_shape_and_metadata(tmp_path: Path, monkeypatch) -> None:
     """Native ~10m grid mode writes variable HxW codes and new cache directory."""
     import sys

@@ -20,7 +20,13 @@ from typing import cast
 from .contracts import WorkerAction, WorkerEvent, WorkerRequest
 from .data.manifest import is_manifest_candidate
 from .paths import RuntimePaths
-from .registry import ModelSpec, ProtocolSpec, Registry, TaskSpec
+from .registry import (
+    ModelSpec,
+    ProtocolSpec,
+    Registry,
+    TaskSpec,
+    validate_model_protocol_pairing,
+)
 
 VALID_ACTIONS: tuple[WorkerAction, ...] = (
     "probe",
@@ -147,6 +153,10 @@ def plan_dispatch(
             f"{model_id} runs the {model.worker_id} worker, which would record the run "
             "under this protocol without its semantics"
         )
+    try:
+        validate_model_protocol_pairing(model, protocol)
+    except ValueError as exc:
+        raise DispatchError(str(exc)) from exc
     if action not in VALID_ACTIONS:
         raise DispatchError(f"unknown action: {action}; known: {', '.join(VALID_ACTIONS)}")
     if action == "train" and seed not in protocol.seeds:

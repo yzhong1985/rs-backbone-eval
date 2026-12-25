@@ -92,6 +92,11 @@ class ModelSpec(RegistryModel):
     upstream_url: str
     enabled: bool = True
     worker_command: list[str] | None = None
+    # Protocols whose semantics this model actually implements.  A model that
+    # exists only for a specific direct-input probe must not be dispatched
+    # under an unrelated protocol just because they share a worker (review
+    # 2026-12-25 P2).
+    protocols: list[str] | None = None
     # Declared input normalization for the RGB tracks. "imagenet" means the
     # pretraining statistics (LIM/MixMIM); None keeps dataset statistics, which
     # are sampled once with a fixed seed rather than per run seed
@@ -181,6 +186,12 @@ class ProtocolSpec(RegistryModel):
     # the stage semantics on T1-T4, so the worker allowlist alone still lets a
     # T3 run be recorded as B2S (review P1, second round).
     tasks: list[str] | None = None
+    # Models whose worker implements this protocol.  A protocol with
+    # model-specific semantics (e.g. T16 AEF-only UPerNet skips the LIM
+    # checkpoint) must name them, otherwise another model on the same worker
+    # would record the run under this protocol id with its own model name
+    # (review 2026-12-25 P2).
+    models: list[str] | None = None
     # Admission panel. Budget-sensitivity probes (e.g. a single-seed 20-epoch
     # run) are diagnostics: they stay in the ledger and the report's run list,
     # but build_matrix excludes them so they never replace or sit beside a
@@ -194,6 +205,22 @@ class ProtocolSpec(RegistryModel):
                 "train_label_fraction and train_label_list_sha256 must be declared together"
             )
         return self
+
+
+def validate_model_protocol_pairing(model: ModelSpec, protocol: ProtocolSpec) -> None:
+    """Raise ``ValueError`` when model/protocol pairing is explicitly excluded."""
+    if protocol.models is not None and model.model_id not in protocol.models:
+        raise ValueError(
+            f"protocol {protocol.protocol_id} is implemented only for models "
+            f"{protocol.models}; {model.model_id} runs the {model.worker_id} worker, "
+            "which would record the run under this protocol without its semantics"
+        )
+    if model.protocols is not None and protocol.protocol_id not in model.protocols:
+        raise ValueError(
+            f"model {model.model_id} is configured only for protocols "
+            f"{model.protocols}; got {protocol.protocol_id}, which its worker would "
+            "record without the model's declared semantics"
+        )
 
 
 class Registry:

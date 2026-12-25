@@ -27,7 +27,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import socket
 import time
 from collections.abc import Callable
@@ -56,6 +55,7 @@ from rs_backbone_eval.selection import BestCheckpoint, validation_every
 from rs_backbone_eval.t16_aef import (
     AEF_GRID_FIXED64,
     AEF_GRID_NATIVE10M,
+    source_path_years,
     validate_t16_aef_grid,
 )
 from rs_backbone_eval.worker_runtime import RunWriter
@@ -261,15 +261,24 @@ def validate_aef_summary(
         ):
             raise ValueError(f"{summary_path}: malformed source_cog_ids")
         expected_ids = sorted(source_ids)
+        for source_id in expected_ids:
+            years = source_path_years(source_id, identity=True)
+            if years and years != {int(aef_year)}:
+                raise ValueError(
+                    f"{summary_path}: source COG identity {source_id} is from AEF "
+                    f"year(s) {sorted(years)}, not requested AEF {aef_year}"
+                )
     source_paths = [str(source) for source in summary.get("source_cogs", [])]
     for source in source_paths:
-        years = {
-            int(match.group(1))
-            for part in Path(source).parts
-            if (match := re.fullmatch(r"t16-aef(20\d{2})", part))
-        }
-        if years and int(aef_year) not in years:
+        years = source_path_years(source)
+        if years and years != {int(aef_year)}:
             raise ValueError(f"{summary_path}: source COG {source} is not from AEF {aef_year}")
+        resolved_years = source_path_years(str(Path(source).resolve()))
+        if resolved_years and resolved_years != {int(aef_year)}:
+            raise ValueError(
+                f"{summary_path}: source COG {source} resolves to AEF year(s) "
+                f"{sorted(resolved_years)}, not requested AEF {aef_year}"
+            )
         if not years and verified_year is None:
             raise ValueError(
                 f"{summary_path}: source COG {source} has no t16-aef<year> marker and "
@@ -292,19 +301,30 @@ def read_aef(
     row: dict,
     year: int = AEF_YEAR,
     grid_mode: str = AEF_GRID_FIXED64,
+    source_ids: list[str] | tuple[str, ...] | None = None,
 ) -> np.ndarray:
     """``[64, H, W]`` int8 AEF codes for one 1024 tile (fixed64 or native10m).
 
     The cached grid's geometric identity (tile affine, pixel window, grid mode
     and shape) is validated against the manifest row before it can be used; a
     stale cache under the same sample_id raises instead of silently training
-    on moved features (review P1 2026-12-23).
+    on moved features (review P1 2026-12-23).  ``source_ids`` is the source
+    lock returned by ``preflight_aef_grids``: every read re-checks the tile's
+    recorded ``cog_ids`` against it so a same-geometry cache swap after
+    preflight is rejected (review 2026-12-25 P2).
     """
     path = aef_tile_path(data_root, row, year, grid_mode)
     if not path.is_file():
         raise FileNotFoundError(f"{row['sample_id']}: missing AEF grid {path}")
     with np.load(path) as payload:
-        validate_t16_aef_grid(payload, row, year, AEF_SIZE, grid_mode=grid_mode)
+        validate_t16_aef_grid(
+            payload,
+            row,
+            year,
+            AEF_SIZE,
+            source_ids=source_ids,
+            grid_mode=grid_mode,
+        )
         codes = payload["codes"]
         return codes.astype(np.int8, copy=True)
 
@@ -315,7 +335,7 @@ def preflight_aef_grids(
     year: int = AEF_YEAR,
     source_ids: list[str] | tuple[str, ...] | None = None,
     grid_mode: str = AEF_GRID_FIXED64,
-) -> None:
+) -> list[str]:
     """Validate every AEF cache's affine/window/year/source before training starts.
 
     Mirrors the extractor's identity check (shared ``t16_aef`` helper) over
@@ -323,6 +343,12 @@ def preflight_aef_grids(
     When the summary has no explicit source identity (legacy cache), still
     require all tiles to share one ``cog_ids`` set so tiles re-extracted from a
     different source cannot be mixed silently (review 2026-12-24 P1).
+
+    Returns the locked sorted source IDs: the summary's declared set when
+    given, otherwise the single set observed across the preflighted tiles.
+    Callers must pass this lock to every training/validation/test read so a
+    same-geometry cache swap after preflight is rejected (review 2026-12-25
+    P2).
     """
     missing: list[str] = []
     for row in rows:
@@ -332,6 +358,7 @@ def preflight_aef_grids(
         raise FileNotFoundError(
             f"AEF grid missing for {len(missing)} tiles, e.g. {sorted(missing)[:3]}"
         )
+    expected = sorted(str(value) for value in source_ids) if source_ids is not None else None
     seen_source: tuple[str, ...] | None = None
     seen_sample: str | None = None
     for row in rows:
@@ -342,10 +369,10 @@ def preflight_aef_grids(
                 row,
                 year,
                 AEF_SIZE,
-                source_ids=source_ids,
+                source_ids=expected,
                 grid_mode=grid_mode,
             )
-        if source_ids is None:
+        if expected is None:
             if seen_source is None:
                 seen_source, seen_sample = got_ids, row["sample_id"]
             elif got_ids != seen_source:
@@ -353,6 +380,9 @@ def preflight_aef_grids(
                     f"{row['sample_id']}: AEF cache source COG ids differ from "
                     f"{seen_sample}'s; tiles were extracted from different sources"
                 )
+    if expected is not None:
+        return expected
+    return list(seen_source or ())
 
 
 def flip_arrays(
@@ -433,6 +463,7 @@ class T16Tiles(Dataset):
         aef_year: int = AEF_YEAR,
         aef_grid: str = AEF_GRID_FIXED64,
         with_image: bool = True,
+        source_ids: list[str] | tuple[str, ...] | None = None,
     ):
         self.rows = rows
         self.data_root = data_root
@@ -442,6 +473,7 @@ class T16Tiles(Dataset):
         self.seed = seed
         self.aef_year = aef_year
         self.aef_grid = aef_grid
+        self.source_ids = tuple(str(value) for value in source_ids) if source_ids else None
         self.epoch = 0
         self.step = TILE // AEF_SIZE
 
@@ -468,7 +500,13 @@ class T16Tiles(Dataset):
         label = read_label_window(self.data_root, row, (x, y, CROP, CROP))
         aef = None
         if self.with_aef:
-            codes = read_aef(self.data_root, row, self.aef_year, self.aef_grid)
+            codes = read_aef(
+                self.data_root,
+                row,
+                self.aef_year,
+                self.aef_grid,
+                source_ids=self.source_ids,
+            )
             aef = crop_aef(codes, row, x=x, y=y, w=CROP, h=CROP, grid_mode=self.aef_grid)
         if self.augment:
             if image is not None:
@@ -539,6 +577,7 @@ def score_tiles(
     aef_year: int = AEF_YEAR,
     aef_grid: str = AEF_GRID_FIXED64,
     with_image: bool = True,
+    source_ids: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[dict, dict]:
     """Score each 1024 tile through four non-overlapping 512 windows.
 
@@ -566,7 +605,11 @@ def score_tiles(
                 else None
             )
             label = read_label_window(data_root, row, (0, 0, TILE, TILE))
-            aef_codes = read_aef(data_root, row, aef_year, aef_grid) if with_aef else None
+            aef_codes = (
+                read_aef(data_root, row, aef_year, aef_grid, source_ids=source_ids)
+                if with_aef
+                else None
+            )
             canvas = torch.zeros((NUM_CLASSES, TILE, TILE), dtype=torch.float32)
             for start in range(0, len(windows), batch):
                 chunk = windows[start : start + batch]
@@ -706,17 +749,18 @@ def train_t16(
             f"fixed64 AEF grid only, got {aef_grid!r}"
         )
     summary_path: Path | None = None
+    source_ids: list[str] | None = None
     if needs_aef:
         summary_path = data_root / "derived" / aef_dir_name(aef_year, aef_grid) / "summary.json"
         if not summary_path.is_file():
             raise FileNotFoundError(f"missing AEF summary {summary_path}")
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        source_ids = validate_aef_summary(summary, summary_path, aef_year, aef_grid)
-        preflight_aef_grids(
+        declared_source_ids = validate_aef_summary(summary, summary_path, aef_year, aef_grid)
+        source_ids = preflight_aef_grids(
             train_rows + val_rows + test_rows,
             data_root,
             aef_year,
-            source_ids=source_ids,
+            source_ids=declared_source_ids,
             grid_mode=aef_grid,
         )
         if is_aef_only:
@@ -907,6 +951,7 @@ def train_t16(
                 limit=eval_limit,
                 aef_year=aef_year,
                 aef_grid=aef_grid,
+                source_ids=source_ids,
             )
 
     torch.multiprocessing.set_sharing_strategy("file_system")
@@ -919,6 +964,7 @@ def train_t16(
         seed=seed,
         aef_year=aef_year,
         aef_grid=aef_grid,
+        source_ids=source_ids,
     )
     loader = DataLoader(
         dataset,

@@ -20,7 +20,9 @@ script must not import torch/rasterio for metadata checks.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 AEF_DIM = 64
@@ -32,6 +34,7 @@ NATIVE10M_RESOLUTION_M = 10.0
 METERS_PER_DEG_LAT = 111_320.0
 NODATA = -128
 TRANSFORM_ATOL = 1e-9
+_SOURCE_YEAR_RE = re.compile(r"t16-aef(20\d{2})")
 
 
 def _files(payload: Any) -> set[str]:
@@ -41,6 +44,28 @@ def _files(payload: Any) -> set[str]:
     if isinstance(payload, Mapping):
         return set(payload)
     raise TypeError(f"unsupported AEF payload type {type(payload).__name__}")
+
+
+def source_path_years(source: str, *, identity: bool = False) -> set[int]:
+    """AEF year markers in a source COG path or ``path:size:mtime`` identity.
+
+    Both the logical path (the tiles directory / summary ``source_cogs``) and
+    the resolved identity (tile ``cog_ids`` / summary ``source_cog_ids``) are
+    provenance.  A symlink inside a 2024 directory pointing at a 2017 COG
+    passes the logical-path check but must be rejected from its resolved
+    identity (review 2026-12-25 P2).
+    """
+    text = str(source)
+    if identity:
+        parts = text.rsplit(":", 2)
+        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            text = parts[0]
+    years: set[int] = set()
+    for part in Path(text).parts:
+        match = _SOURCE_YEAR_RE.fullmatch(part)
+        if match:
+            years.add(int(match.group(1)))
+    return years
 
 
 def expected_transform(row: Mapping[str, Any]) -> list[float]:
@@ -254,6 +279,14 @@ def validate_t16_aef_grid(
             f"{sample_id}: AEF cache has no valid source cog_ids ({exc}); "
             "re-extract with scripts/t16_aef_extract.py"
         ) from exc
+    for source_id in got_ids:
+        years = source_path_years(source_id, identity=True)
+        if years and years != {int(year)}:
+            raise ValueError(
+                f"{sample_id}: AEF cache source COG {source_id} is from AEF "
+                f"year(s) {sorted(years)}, not requested AEF {int(year)}; "
+                "re-extract with scripts/t16_aef_extract.py"
+            )
     if source_ids is not None and got_ids != tuple(sorted(str(value) for value in source_ids)):
         raise ValueError(
             f"{sample_id}: AEF cache source COG ids do not match this batch's source "

@@ -16,7 +16,13 @@ from pathlib import Path
 
 from rs_backbone_eval.contracts import WorkerRequest
 from rs_backbone_eval.data.manifest import audit_task_manifest, manifest_sha256
-from rs_backbone_eval.registry import ModelSpec, ProtocolSpec, TaskSpec, load_yaml_spec
+from rs_backbone_eval.registry import (
+    ModelSpec,
+    ProtocolSpec,
+    TaskSpec,
+    load_yaml_spec,
+    validate_model_protocol_pairing,
+)
 from rs_backbone_eval.worker_runtime import RunWriter, emit_event
 
 if __package__ in (None, ""):  # executed as a plain script
@@ -379,6 +385,10 @@ def train_action(request: WorkerRequest, writer: RunWriter, event_log) -> int:
             "train.protocol",
             f"{task_spec.task_id} runs under {sorted(allowed)}, got {protocol.protocol_id}",
         )
+    try:
+        validate_model_protocol_pairing(model_spec, protocol)
+    except ValueError as exc:
+        return _fail(writer, run_id, "train.protocol", str(exc))
     t16_recipe = T16_PROTOCOLS.get(protocol.protocol_id) if task_spec.task_id == "T16" else None
     checkpoint: Path | None = None
     if not t16_recipe or t16_recipe.get("arm") != "AEF":

@@ -8,4 +8,5 @@ worker_id: lim
 checkpoint_env: AEF_T16_CHECKPOINT
 upstream_url: https://sites.google.com/view/aef-foundations/home
 enabled: true
+protocols: [aef_t16_only_upernet, aef_t16_only_upernet_e40]
 worker_command: [uv, run, --project, workers/lim, python, workers/lim/src/lim_worker/runner.py]

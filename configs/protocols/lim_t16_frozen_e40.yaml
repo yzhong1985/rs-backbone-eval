@@ -18,4 +18,5 @@ learning_rate: 0.001
 epochs: 40
 lr_schedule: warmup1-cosine
 workers: [lim]
+models: [lim_mit_huge]
 tasks: [T16]

@@ -586,3 +586,97 @@ def test_legacy_summary_source_ids_keep_symlink_alias(tmp_path: Path) -> None:
     summary = {"year": 2024, "aef_size": 64, "source_cogs": [str(alias)]}
     ids = t16.validate_aef_summary(summary, tmp_path / "summary.json", 2024)
     assert ids == [f"{alias}:{source.stat().st_size}:{source.stat().st_mtime_ns}"]
+
+
+def test_aef_summary_rejects_source_identity_year_conflict(tmp_path: Path) -> None:
+    """Review 2026-12-25 P2: logical 2024 paths cannot hide resolved 2017 identities."""
+    path = tmp_path / "summary.json"
+    summary = {
+        "year": 2024,
+        "aef_size": 64,
+        "source_year_verified": 2024,
+        "source_cogs": ["/cache/t16-aef2024/tiles/zone.tiff"],
+        "source_cog_ids": ["/cache/t16-aef2017/tiles/zone.tiff:1:1"],
+    }
+    with pytest.raises(ValueError, match="not requested AEF 2024"):
+        t16.validate_aef_summary(summary, path, 2024)
+
+    real_2017 = tmp_path / "t16-aef2017" / "tiles"
+    real_2017.mkdir(parents=True)
+    source = real_2017 / "zone.tiff"
+    source.write_bytes(b"cog")
+    logical_2024 = tmp_path / "t16-aef2024" / "tiles"
+    logical_2024.mkdir(parents=True)
+    alias = logical_2024 / "zone.tiff"
+    alias.symlink_to(source)
+    legacy = {
+        "year": 2024,
+        "aef_size": 64,
+        "source_year_verified": 2024,
+        "source_cogs": [str(alias)],
+    }
+    with pytest.raises(ValueError, match="resolves to AEF year"):
+        t16.validate_aef_summary(legacy, path, 2024)
+
+
+def test_aef_source_cog_ids_year_conflict_rejected(tmp_path: Path) -> None:
+    row = _write_tile(tmp_path)
+    path = tmp_path / "derived" / "t16-aef2024" / f"{row['sample_id']}.npz"
+    with np.load(path) as payload:
+        data = {key: payload[key] for key in payload.files}
+    data["cog_ids"] = np.asarray(["/cache/t16-aef2017/tiles/zone.tiff:1:1"], dtype=str)
+    np.savez_compressed(path, **data)
+    with pytest.raises(ValueError, match="is from AEF year"):
+        t16.read_aef(tmp_path, row, 2024)
+    with pytest.raises(ValueError, match="is from AEF year"):
+        t16.preflight_aef_grids([row], tmp_path, 2024)
+
+
+def test_preflight_source_lock_rejects_cache_swap_after_preflight(tmp_path: Path) -> None:
+    """Review 2026-12-25 P2: the locked source IDs must govern every later read."""
+    row = _write_tile(tmp_path)
+    path = tmp_path / "derived" / "t16-aef2024" / f"{row['sample_id']}.npz"
+    locked = t16.preflight_aef_grids([row], tmp_path, 2024)
+    assert locked == ["/cache/t16-aef2024/tiles/source.tiff:1:1"]
+
+    # Swap in a same-geometry/year/grid cache extracted from another source and
+    # with a new value 44, after preflight has passed.
+    with np.load(path) as payload:
+        data = {key: payload[key] for key in payload.files}
+    codes = data["codes"].copy()
+    codes[2] = 44
+    data["codes"] = codes
+    data["cog_ids"] = np.asarray(["/cache/t16-aef2024/tiles/source-b.tiff:2:2"], dtype=str)
+    np.savez_compressed(path, **data)
+
+    with pytest.raises(ValueError, match="do not match this batch's source"):
+        t16.preflight_aef_grids([row], tmp_path, 2024, source_ids=locked)
+    with pytest.raises(ValueError, match="do not match this batch's source"):
+        t16.read_aef(tmp_path, row, 2024, source_ids=locked)
+
+    ds = t16.T16Tiles(
+        [row],
+        tmp_path,
+        with_aef=True,
+        with_image=False,
+        augment=False,
+        seed=17,
+        source_ids=locked,
+    )
+    with pytest.raises(ValueError, match="do not match this batch's source"):
+        _ = ds[0]
+
+    def predict(image: torch.Tensor | None, codes: torch.Tensor | None) -> torch.Tensor:
+        raise AssertionError("predict must not run after a source lock failure")
+
+    with pytest.raises(ValueError, match="do not match this batch's source"):
+        t16.score_tiles(
+            [row],
+            tmp_path,
+            predict,
+            with_aef=True,
+            with_image=False,
+            batch=2,
+            aef_year=2024,
+            source_ids=locked,
+        )

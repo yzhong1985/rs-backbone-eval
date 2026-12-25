@@ -1552,6 +1552,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
             "selected_epoch": str(summary["best_epoch"]),
             "lr_schedule": protocol.lr_schedule or "constant",
             "test_evaluated": "no",
+            "checkpoint_identity": "trained_best_pt",
             "input_bands": "4",
             "arm": arm,
             "aef_mode": aef_mode if use_embedding else "none",
@@ -1889,6 +1890,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     writer.update(
         tags={
             "test_evaluated": "yes",
+            "checkpoint_identity": "trained_best_pt",
             "train_run": train_run,
             "selected_epoch": str(state["epoch"]),
             "test_chips": str(len(test_ds)),

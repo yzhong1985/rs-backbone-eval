@@ -57,6 +57,7 @@ from rs_backbone_eval.t16_aef import (  # noqa: E402
     NODATA,
     grid_identity_matches,
     native10m_grid_shape,
+    source_path_years,
 )
 
 DEFAULT_DATA_ROOT = Path("/geodata/rs-eval/data")
@@ -101,6 +102,18 @@ def _validate_source_year(tiles: Path, year: int, source_year: int | None) -> No
             f"cannot verify AEF source year for tiles {tiles}: use a t16-aef<year>/tiles "
             "path or pass --source-year <year>"
         )
+    # A logical t16-aef2024 directory may still contain symlinks to 2017
+    # COGs.  The resolved identity (which the extractor records in
+    # ``source_cog_ids`` / tile ``cog_ids``) is part of provenance too, so
+    # reject a conflict instead of attesting the logical path alone
+    # (review 2026-12-25 P2).
+    for path in sorted(Path(tiles).glob("*.tiff")):
+        resolved_years = source_path_years(str(path.resolve()))
+        if resolved_years and resolved_years != {y}:
+            raise SystemExit(
+                f"source COG {path} resolves to AEF year(s) {sorted(resolved_years)}, "
+                f"not requested year {y}"
+            )
 
 
 _WORKER: dict = {}
