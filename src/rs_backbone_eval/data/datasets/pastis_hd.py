@@ -92,6 +92,12 @@ def select_2019_frames(dates: list[int], max_frames: int = RGBN_MAX_FRAMES) -> l
     return sorted({indices[int(round(float(pick)))] for pick in picks})
 
 
+def dates_s2_digest(dates: list[int] | tuple[int, ...]) -> str:
+    """Stable digest of the complete sidecar date sequence (including unused rows)."""
+    payload = json.dumps([int(date) for date in dates], separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def build_pastis_hd_manifest(data_root: Path, task_spec: TaskSpec) -> list[ManifestSample]:
     if task_spec.input_kind == "raster":
         return _build_rgbn(data_root, task_spec)
@@ -193,6 +199,8 @@ def _build_rgbn(data_root: Path, task_spec: TaskSpec) -> list[ManifestSample]:
                     "label_year": TIMESTAMP,
                     "frame_rule": "2019-only-linspace",
                     "max_frames": str(max_frames),
+                    "frame_indices": ",".join(str(index) for index in frames),
+                    "dates_s2_sha256": dates_s2_digest(dates),
                     "s2_columns": ",".join(str(index) for index in profile[0]),
                     "dates_source": _relative(sidecar, data_root),
                 },

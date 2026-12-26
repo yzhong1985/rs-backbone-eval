@@ -633,3 +633,62 @@ def test_t8_training_rejects_split_with_no_224_chip_before_weights(
             checkpoint=tmp_path / "dummy.pt",
             model_id="eodino_vitl16",
         )
+
+
+def test_t8_probe_uses_first_valid_train_scene_when_first_too_small(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Review 2026-12-26 round 3 P3: probe must not read only the first train row."""
+    task = _task("T8")
+    scenes = [
+        ("train", "scene-small", "sample-train-small", "train-small.tif", 223, 224),
+        ("train", "scene-ok", "sample-train-ok", "train-ok.tif", 224, 224),
+        ("validation", "scene-val", "sample-val", "val.tif", 224, 224),
+        ("test", "scene-test", "sample-test", "test.tif", 224, 224),
+    ]
+    rows = []
+    for split, group, sample_id, name, width, height in scenes:
+        _write_t8_scene(tmp_path / name, width, height)
+        rows.append(_row(task, sample_id, group, split, image_paths=[name]))
+    manifest = tmp_path / "t8-first-small.jsonl"
+    write_manifest(manifest, rows)
+    checkpoint = tmp_path / "dummy.pt"
+    checkpoint.write_bytes(b"weights")
+    monkeypatch.setenv("EODINO_CHECKPOINT", str(checkpoint))
+    monkeypatch.setenv("RS_EVAL_FBP_ROOT", str(tmp_path))
+    request = _request(
+        tmp_path,
+        task_id="T8",
+        protocol_id="eodino_t8_msi_frozen",
+        manifest=manifest,
+        action="probe",
+    )
+    (Path(request.runs_root) / request.run_id).mkdir(parents=True)
+    seen: list[str] = []
+
+    def fake_run_probe(_model, chip, _bands, _waves, _device, sample_id):
+        seen.append(sample_id)
+        assert chip.shape == (4, 224, 224)
+        return {
+            "sample_id": sample_id,
+            "bands": t8.BANDS,
+            "wavelengths_nm": list(t8.WAVELENGTHS_NM),
+            "chip_shape": [1, 4, 224, 224],
+            "logits_shape": [1, 25, 224, 224],
+            "finite": True,
+            "logits_min": 0.0,
+            "logits_max": 0.0,
+        }
+
+    monkeypatch.setattr(t8, "build_backbone", lambda *_a, **_k: nn.Module())
+    monkeypatch.setattr(
+        t8,
+        "build_model",
+        lambda *_a, **_k: SimpleNamespace(to=lambda _device: object()),
+    )
+    monkeypatch.setattr(t8, "run_probe", fake_run_probe)
+    writer = _AuditWriter()
+    code = runner.probe(request, writer, lambda *_args, **_kwargs: None)
+    assert code == 0, writer.message
+    assert seen == ["sample-train-ok"]
+    assert writer.notes and "probe passed" in writer.notes

@@ -38,7 +38,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from rs_backbone_eval.contracts import WorkerRequest
-from rs_backbone_eval.data.datasets.pastis_hd import select_2019_frames
+from rs_backbone_eval.data.datasets.pastis_hd import dates_s2_digest, select_2019_frames
 from rs_backbone_eval.evaluation import to_metric_records
 from rs_backbone_eval.evaluation.groups import GroupedSegmentation
 from rs_backbone_eval.evaluation.segmentation import multiclass_metrics
@@ -114,6 +114,39 @@ def _frames(row: dict, data_root: Path) -> np.ndarray:
     if len(frames) != MAX_FRAMES:
         raise ValueError(
             f"sample {row['sample_id']}: expected {MAX_FRAMES} 2019 frames, got {len(frames)}"
+        )
+    pinned_digest = aux.get("dates_s2_sha256")
+    pinned_indices_raw = aux.get("frame_indices")
+    if pinned_digest is not None and str(pinned_digest) != dates_s2_digest(dates):
+        raise ValueError(
+            f"sample {row['sample_id']}: dates_source digest {dates_s2_digest(dates)} "
+            f"!= manifest dates_s2_sha256 {pinned_digest}; refusing drifted date sequence"
+        )
+    if pinned_indices_raw is not None:
+        try:
+            pinned_indices = [
+                int(value) for value in str(pinned_indices_raw).split(",") if value.strip()
+            ]
+        except ValueError as exc:
+            raise ValueError(
+                f"sample {row['sample_id']}: malformed manifest frame_indices "
+                f"{pinned_indices_raw!r}"
+            ) from exc
+        if pinned_indices != frames:
+            raise ValueError(
+                f"sample {row['sample_id']}: dates_source selects frame indices {frames}, "
+                f"but manifest pins {pinned_indices}; refusing shifted frame indices"
+            )
+    # Legacy manifests (before pins) still must not let an unselected date edit
+    # shift an unsorted date sequence underneath the selected frames.
+    if (
+        pinned_digest is None
+        and pinned_indices_raw is None
+        and any(dates[index] >= dates[index + 1] for index in range(len(dates) - 1))
+    ):
+        raise ValueError(
+            f"sample {row['sample_id']}: dates_source is not strictly increasing and "
+            "the manifest records no frame_indices/dates_s2_sha256; refusing"
         )
     selected_dates = [str(dates[index]) for index in frames]
     manifest_dates = [str(value) for value in (row.get("timestamps") or [])]

@@ -17,6 +17,7 @@ import pytest
 
 from rs_backbone_eval.data.datasets.pastis_hd import (
     build_pastis_hd_manifest,
+    dates_s2_digest,
     select_2019_frames,
 )
 from rs_backbone_eval.registry import TaskSpec
@@ -363,6 +364,10 @@ def test_t11p_builder_declares_four_frames_and_six_bands(tmp_path: Path) -> None
     assert len(row.timestamps) == 4
     assert row.aux_paths["max_frames"] == "4"
     assert row.aux_paths["s2_columns"] == "0,1,2,7,8,9"
+    assert row.aux_paths["frame_indices"] == ",".join(
+        str(index) for index in select_2019_frames(dates, 4)
+    )
+    assert row.aux_paths["dates_s2_sha256"] == dates_s2_digest(dates)
     assert row.timestamps == ["20190101", "20190105", "20190108", "20190112"]
 
 

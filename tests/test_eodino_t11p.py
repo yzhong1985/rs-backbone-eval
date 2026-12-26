@@ -13,6 +13,11 @@ import torch  # noqa: E402
 from eodino_worker import t11p  # noqa: E402
 from torch import nn  # noqa: E402
 
+from rs_backbone_eval.data.datasets.pastis_hd import (  # noqa: E402
+    dates_s2_digest,
+    select_2019_frames,
+)
+
 
 class FakeBackbone(nn.Module):
     def __init__(self, side: int = 8) -> None:
@@ -112,6 +117,50 @@ def test_frames_reject_dates_row_count_mismatch_with_stack(tmp_path: Path) -> No
     del payload["dates_s2"][0]
     sidecar.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ValueError, match="dates_source has 4 dates"):
+        t11p._frames(row, tmp_path)
+
+
+def test_frames_reject_pinned_dates_digest_even_if_selected_dates_match(
+    tmp_path: Path,
+) -> None:
+    """Review 2026-12-26 round 3 P2: pin the full date sequence in the manifest."""
+    row = _write_pastis_row(tmp_path)
+    sidecar = tmp_path / row["aux_paths"]["dates_source"]
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    dates = [int(value) for value in payload["dates_s2"]]
+    row["aux_paths"]["frame_indices"] = ",".join(
+        str(index) for index in select_2019_frames(dates, 4)
+    )
+    row["aux_paths"]["dates_s2_sha256"] = dates_s2_digest(dates)
+    # Baseline is accepted.
+    assert float(t11p._frames(row, tmp_path)[0, 0].mean()) == 100.0
+
+    # A strictly increasing edit of an unused 2018 date leaves selected dates
+    # and count unchanged but changes the pinned full-sequence digest.
+    payload["dates_s2"][0] = "20180801"
+    sidecar.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="dates_source digest"):
+        t11p._frames(row, tmp_path)
+
+
+def test_frames_reject_pinned_frame_indices_mismatch(tmp_path: Path) -> None:
+    row = _write_pastis_row(tmp_path)
+    sidecar = tmp_path / row["aux_paths"]["dates_source"]
+    dates = [int(value) for value in json.loads(sidecar.read_text())["dates_s2"]]
+    row["aux_paths"]["frame_indices"] = "0,1,2,3"
+    row["aux_paths"]["dates_s2_sha256"] = dates_s2_digest(dates)
+    with pytest.raises(ValueError, match="manifest pins"):
+        t11p._frames(row, tmp_path)
+
+
+def test_legacy_unpinned_frames_reject_non_increasing_date_shift(tmp_path: Path) -> None:
+    """Legacy rows without pins still reject the 2018->2019 out-of-order shift."""
+    row = _write_pastis_row(tmp_path)
+    sidecar = tmp_path / row["aux_paths"]["dates_source"]
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    payload["dates_s2"][0] = "20190701"
+    sidecar.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="not strictly increasing"):
         t11p._frames(row, tmp_path)
 
 

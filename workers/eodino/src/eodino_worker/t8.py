@@ -218,13 +218,18 @@ def build_model(backbone: nn.Module, *, freeze_backbone: bool = True) -> EOdinot
 
 
 def read_probe_chip(manifest_path: Path) -> tuple[str, np.ndarray]:
-    """First T8 train chip as ``(sample_id, float32 [4, 224, 224])`` for probe."""
+    """First valid T8 train chip as ``(sample_id, float32 [4, 224, 224])`` for probe."""
     rows = load_split(manifest_path, "train")
     if not rows:
         raise ValueError(f"no T8 train rows in {manifest_path}")
-    dataset = Gf2Chips(scene_root(), [rows[0]], bands=len(BANDS))
-    dataset.set_chips(dataset.draw(1, seed=0))
-    return rows[0]["sample_id"], dataset.image_at(0)
+    for row in rows:
+        dataset = Gf2Chips(scene_root(), [row], bands=len(BANDS))
+        chips = dataset.draw(1, seed=0)
+        if not chips:
+            continue
+        dataset.set_chips(chips)
+        return row["sample_id"], dataset.image_at(0)
+    raise ValueError(f"no T8 train scene in {manifest_path} has a {CHIP}x{CHIP} chip")
 
 
 def run_probe(
