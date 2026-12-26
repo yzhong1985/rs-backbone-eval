@@ -104,6 +104,17 @@ def test_frames_reject_dates_file_drift_from_manifest(tmp_path: Path) -> None:
         t11p._frames(row, tmp_path)
 
 
+def test_frames_reject_dates_row_count_mismatch_with_stack(tmp_path: Path) -> None:
+    """Review 2026-12-26 round 2 P2: dropping an unselected date row shifts frames."""
+    row = _write_pastis_row(tmp_path)
+    sidecar = tmp_path / row["aux_paths"]["dates_source"]
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    del payload["dates_s2"][0]
+    sidecar.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="dates_source has 4 dates"):
+        t11p._frames(row, tmp_path)
+
+
 def test_temporal_mean_wrapper_shapes_and_frozen_backbone() -> None:
     backbone = FakeBackbone(side=8)
     model = t11p.EODinoT11P(backbone, freeze_backbone=True)

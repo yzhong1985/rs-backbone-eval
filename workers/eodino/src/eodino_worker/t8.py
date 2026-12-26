@@ -140,6 +140,26 @@ def split_chips(manifest_path: Path, split: str) -> Gf2Chips:
     return FastGf2Chips(scene_root(), rows, bands=len(BANDS))
 
 
+def require_chip_grid(dataset: Gf2Chips, split: str) -> int:
+    """Refuse a split whose scene(s) cannot produce one 224x224 chip."""
+    chips = dataset.full_grid()
+    if not chips:
+        sizes = list(getattr(dataset, "sizes", []))[:5]
+        raise ValueError(
+            f"T8 {split} split has no {CHIP}x{CHIP} chip; "
+            f"scene sizes (w,h)={sizes}; refusing to start"
+        )
+    return len(chips)
+
+
+def require_split_chips(manifest_path: Path) -> dict[str, int]:
+    """Check train/validation/test can each cut at least one 224x224 chip."""
+    return {
+        split: require_chip_grid(split_chips(manifest_path, split), split)
+        for split in ("train", "validation", "test")
+    }
+
+
 def build_backbone(checkpoint: Path, *, freeze: bool = True) -> EODINO:
     """Build EO-DINO and load the user-provided bare ``vit.*`` checkpoint."""
     weights = None if random_init_requested() else str(checkpoint)
@@ -322,8 +342,14 @@ def train_t8(
     audit = audit_eodino_manifest(manifest, task_spec)
     train_ds = split_chips(manifest, "train")
     val_ds = split_chips(manifest, "validation")
-    val_ds.set_chips(val_ds.draw(VALIDATION_CHIPS_PER_SCENE, VALIDATION_DRAW_SEED))
     eval_ds = split_chips(manifest, "test")
+    for split, dataset in (
+        ("train", train_ds),
+        ("validation", val_ds),
+        ("test", eval_ds),
+    ):
+        require_chip_grid(dataset, split)
+    val_ds.set_chips(val_ds.draw(VALIDATION_CHIPS_PER_SCENE, VALIDATION_DRAW_SEED))
     eval_ds.set_chips(eval_ds.full_grid())
     if eval_limit:
         val_ds.set_chips(val_ds.chips[:eval_limit])

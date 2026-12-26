@@ -132,6 +132,27 @@ def probe(request: WorkerRequest, writer: RunWriter, event_log) -> int:
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     try:
+        manifest = Path(request.manifest_path)
+        if hasattr(t8, "require_split_chips"):
+            split_chips = t8.require_split_chips(manifest)
+        elif hasattr(t8, "split_chips"):
+            split_chips = {}
+            for split in ("train", "validation", "test"):
+                dataset = t8.split_chips(manifest, split)
+                count = len(dataset.full_grid())
+                if not count:
+                    raise ValueError(f"T8 {split} split has no 224x224 chip")
+                split_chips[split] = count
+        else:
+            split_chips = {}
+        if split_chips:
+            writer.update(
+                tags={
+                    "split_chips": ",".join(
+                        f"{split}={count}" for split, count in split_chips.items()
+                    )
+                }
+            )
         backbone = t8.build_backbone(checkpoint, freeze=True)
         model = t8.build_model(backbone, freeze_backbone=True).to(device)
         sample_id, chip = t8.read_probe_chip(Path(request.manifest_path))

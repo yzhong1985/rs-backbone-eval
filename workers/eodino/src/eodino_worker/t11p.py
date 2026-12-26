@@ -123,6 +123,11 @@ def _frames(row: dict, data_root: Path) -> np.ndarray:
             f"but manifest timestamps are {manifest_dates}; refusing to read drifted frames"
         )
     stack = np.load(data_root / stack_path, mmap_mode="r")
+    if len(dates) != stack.shape[0]:
+        raise ValueError(
+            f"sample {row['sample_id']}: dates_source has {len(dates)} dates but "
+            f"S2 stack has {stack.shape[0]} frames; refusing misaligned time phases"
+        )
     if stack.shape[1] < len(BANDS) or max(S2_INDICES) >= stack.shape[1]:
         raise ValueError(f"sample {row['sample_id']}: S2 stack has shape {stack.shape}")
     return np.asarray(stack[frames][:, S2_INDICES], dtype=np.float32)

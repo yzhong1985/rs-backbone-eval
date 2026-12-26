@@ -25,14 +25,21 @@ def _task(task_id: str):
     return next(t for t in Registry(ROOT / "configs").tasks() if t.task_id == task_id)
 
 
-def _row(task, sample_id: str, group_id: str, split: str) -> ManifestSample:
+def _row(
+    task,
+    sample_id: str,
+    group_id: str,
+    split: str,
+    *,
+    image_paths: list[str] | None = None,
+) -> ManifestSample:
     return ManifestSample.model_validate(
         {
             "task_id": task.task_id,
             "sample_id": sample_id,
             "group_id": group_id,
             "split": split,
-            "image_paths": ["image.tif"],
+            "image_paths": image_paths or ["image.tif"],
             "label_path": "label.tif",
             "sensor": task.sensor,
             "bands": list(task.bands),
@@ -535,3 +542,94 @@ def test_t8_training_rejects_missing_test_split_before_loading_weights(
     assert writer.message is not None
     assert "missing required split" in writer.message
     assert "test" in writer.message
+
+
+def _write_t8_scene(path: Path, width: int, height: int) -> None:
+    rasterio = pytest.importorskip("rasterio")
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=width,
+        height=height,
+        count=4,
+        dtype="uint8",
+    ) as dst:
+        dst.write(np.zeros((4, height, width), dtype=np.uint8))
+
+
+def _t8_scene_manifest(tmp_path: Path, *, test_width: int, test_height: int) -> Path:
+    task = _task("T8")
+    scenes = [
+        ("train", "scene-train", 224, 224),
+        ("validation", "scene-val", 224, 224),
+        ("test", "scene-test", test_width, test_height),
+    ]
+    rows = []
+    for split, group, width, height in scenes:
+        name = f"{split}.tif"
+        _write_t8_scene(tmp_path / name, width, height)
+        rows.append(_row(task, f"sample-{split}", group, split, image_paths=[name]))
+    manifest = tmp_path / "t8-scenes.jsonl"
+    write_manifest(manifest, rows)
+    return manifest
+
+
+def test_t8_probe_rejects_split_with_no_224_chip(tmp_path: Path, monkeypatch) -> None:
+    manifest = _t8_scene_manifest(tmp_path, test_width=223, test_height=224)
+    checkpoint = tmp_path / "dummy.pt"
+    checkpoint.write_bytes(b"weights")
+    monkeypatch.setenv("EODINO_CHECKPOINT", str(checkpoint))
+    monkeypatch.setenv("RS_EVAL_FBP_ROOT", str(tmp_path))
+    request = _request(
+        tmp_path,
+        task_id="T8",
+        protocol_id="eodino_t8_msi_frozen",
+        manifest=manifest,
+        action="probe",
+    )
+
+    def _loaded(*_args, **_kwargs):
+        raise AssertionError("weights must not load when a split has no 224x224 chip")
+
+    monkeypatch.setattr(t8, "build_backbone", _loaded)
+    writer = _AuditWriter()
+    code = runner.probe(request, writer, lambda *_args, **_kwargs: None)
+    assert code == 1
+    assert writer.message is not None
+    assert "test split has no 224x224 chip" in writer.message
+
+
+def test_t8_training_rejects_split_with_no_224_chip_before_weights(
+    tmp_path: Path, monkeypatch
+) -> None:
+    manifest = _t8_scene_manifest(tmp_path, test_width=223, test_height=224)
+    task_spec = _task("T8")
+    run_dir = tmp_path / "runs" / "review-t8-no-chip"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    writer = _TaskWriter(run_dir)
+    request = SimpleNamespace(run_id="review-t8-no-chip", manifest_path=str(manifest), seed=17)
+    protocol = SimpleNamespace(
+        protocol_id="eodino_t8_msi_frozen",
+        train_backbone=False,
+        epochs=1,
+        learning_rate=0.001,
+        lr_schedule=None,
+    )
+    monkeypatch.setenv("EODINO_WORKER_DEVICE", "cpu")
+    monkeypatch.setenv("RS_EVAL_FBP_ROOT", str(tmp_path))
+
+    def _loaded(*_args, **_kwargs):
+        raise AssertionError("weights must not load when a split has no 224x224 chip")
+
+    monkeypatch.setattr(t8, "build_backbone", _loaded)
+    with pytest.raises(ValueError, match="test split has no 224x224 chip"):
+        t8.train_t8(
+            request,
+            writer,
+            lambda *_args, **_kwargs: None,
+            protocol=protocol,
+            task_spec=task_spec,
+            checkpoint=tmp_path / "dummy.pt",
+            model_id="eodino_vitl16",
+        )
