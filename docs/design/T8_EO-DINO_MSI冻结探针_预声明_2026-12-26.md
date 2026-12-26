@@ -37,7 +37,10 @@
   `regime: frozen_probe`、`train_backbone: false`、`train_head: true`、
   `panel: diagnostic`、`seeds: [17]`、`learning_rate: 0.001`、`epochs: 50`、
   `workers: [eodino]`、`models: [eodino_vitl16]`、`tasks: [T8]`。
-- 数据/抽样/评估：与其它 T8 冻结探针共享 `gf2_chips` 协议——
+- 数据/抽样/评估：与其它 T8 冻结探针共享 `gf2_chips` 协议（GF-2 原始 TIFF
+  为无压缩 YXS uint16 + 1 行 strip；worker 用 `tifffile.memmap` 按窗口切片，
+  与 rasterio 读出的字节/波段序一致，仅避免整条 7300 列 strip 的 I/O 放大，
+  记录 tag `chip_reader`；布局不符时回退 rasterio）——
   train 每 epoch 每景抽 32 chip（108 景 = 3456 chip/epoch）；validation
   12 景 × 64 chip 固定 draw；test 30 景全网格（28,800 chip）。有效 batch
   2，AdamW lr=1e-3、weight_decay=1e-4，常数学习率（无 scheduler）。

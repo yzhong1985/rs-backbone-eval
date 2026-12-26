@@ -12,6 +12,7 @@ dependencies = [
   "torch==2.9.1",
   "numpy>=1.26",
   "rasterio>=1.4",
+  "tifffile>=2024",
 ]
 
 [tool.uv.sources]

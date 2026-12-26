@@ -23,7 +23,10 @@
   label 0 -> ignore(-1)，1..24 保留；沿用 T8 历史 25 列混淆 mIoU 口径。
 - 数据：共享 `rs_backbone_eval.gf2_chips` 协议——train 每 epoch 每景抽 32
   chip，validation 每景固定抽 64 chip，test 全网格；validation 每 5 epoch
-  选 best head，test 只评一次。
+  选 best head，test 只评一次。GF-2 原图为无压缩 pixel-interleaved YXS
+  uint16 + 1 行 strip，worker 用 `tifffile.memmap` 直接切 224×224×4 窗口
+  （与 rasterio 窗口字节一致；布局不符时回退 rasterio），避免每 chip 读
+  224 条 7300 列 strip（约 13 MB）导致 I/O 成为瓶颈。
 - Smoke 环境变量（仅 smoke，notes 会带 `[SMOKE]`）：
   `EODINO_WORKER_LIMIT_BATCHES=4`、`EODINO_WORKER_EVAL_LIMIT=8`、
   `EODINO_WORKER_BATCH_SIZE=2`、`EODINO_WORKER_EVAL_BATCH=4`、

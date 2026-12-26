@@ -119,3 +119,34 @@ def test_runner_train_action_rejects_missing_checkpoint(tmp_path: Path, monkeypa
     assert code == 1
     assert writer.message is not None
     assert "checkpoint missing" in writer.message
+
+
+def test_fast_memmap_reader_matches_rasterio_window(tmp_path: Path) -> None:
+    rasterio = pytest.importorskip("rasterio")
+    from rs_backbone_eval.gf2_chips import Chip, Gf2Chips
+
+    width, height = 320, 320
+    path = tmp_path / "scene.tif"
+    rng = np.random.default_rng(7)
+    data = rng.integers(0, 1000, size=(4, height, width), dtype=np.uint16)
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=width,
+        height=height,
+        count=4,
+        dtype="uint16",
+    ) as dst:
+        dst.write(data)
+    row = {"image_paths": ["scene.tif"], "sample_id": "scene"}
+    base = Gf2Chips(tmp_path, [row], sizes=[(width, height)], bands=4)
+    fast = t8.FastGf2Chips(tmp_path, [row], sizes=[(width, height)], bands=4)
+    chip = Chip(0, 16, 8)
+    base.set_chips([chip])
+    fast.set_chips([chip])
+    expected = base.image_at(0)
+    got = fast.image_at(0)
+    assert got.shape == expected.shape == (4, 224, 224)
+    assert got.dtype == expected.dtype == np.float32
+    assert np.array_equal(got, expected)

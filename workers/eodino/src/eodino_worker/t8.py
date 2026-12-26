@@ -30,6 +30,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
+import tifffile
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -81,9 +82,60 @@ def scene_root() -> Path:
     return Path(os.environ.get("RS_EVAL_FBP_ROOT", "/geodata/Five-Billion-Pixels")).resolve()
 
 
+class FastGf2Chips(Gf2Chips):
+    """Gf2Chips with a memmap image reader for the uncompressed GF-2 TIFFs.
+
+    The raw GF-2 files are pixel-interleaved YXS uint16 with 1-row strips.
+    ``rasterio.read(window=224x224)`` reads 224 full 7300-column strips per
+    chip (~13 MB) because of that strip layout, so a full T8 epoch moved
+    ~45 GB from disk and took ~10 min with two workers.  The TIFF is
+    uncompressed, so a per-scene ``tifffile.memmap`` lets us slice only the
+    requested 224x224x4 pixels (~0.4 MB) with identical values and band order.
+    The synthetic/other-layout path falls back to the shared rasterio reader.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._scene_maps: dict[int, object] = {}
+
+    def _scene_map(self, scene: int):
+        mm = self._scene_maps.get(scene)
+        if mm is not None:
+            return mm
+        row = self.rows[scene]
+        path = self.root / row["image_paths"][0]
+        try:
+            candidate = tifffile.memmap(path, mode="r")
+        except Exception:  # noqa: BLE001 - unusual layout falls back to rasterio
+            return None
+        width, height = self.sizes[scene]
+        if (
+            candidate.ndim != 3
+            or candidate.shape[0] != height
+            or candidate.shape[1] != width
+            or candidate.shape[2] < self.bands
+        ):
+            return None
+        self._scene_maps[scene] = candidate
+        return candidate
+
+    def image_at(self, index: int) -> np.ndarray:
+        chip = self.chips[index]
+        self._check_label_budget(chip)
+        mm = self._scene_map(chip.scene)
+        if mm is None:
+            return super().image_at(index)
+        window = mm[
+            chip.row : chip.row + self.chip,
+            chip.col : chip.col + self.chip,
+            : self.bands,
+        ]
+        return np.ascontiguousarray(window.transpose(2, 0, 1), dtype=np.float32)
+
+
 def split_chips(manifest_path: Path, split: str) -> Gf2Chips:
     rows = load_split(manifest_path, split)
-    return Gf2Chips(scene_root(), rows, bands=len(BANDS))
+    return FastGf2Chips(scene_root(), rows, bands=len(BANDS))
 
 
 def build_backbone(checkpoint: Path, *, freeze: bool = True) -> EODINO:
@@ -329,6 +381,7 @@ def train_t8(
             ),
             "micro_batch": str(batch_size),
             "eval_batch": str(eval_batch),
+            "chip_reader": "tifffile_memmap_yxs_slice (fallback: rasterio window)",
             "checkpoint_identity": "upstream_pretrained",
             "model_id": model_id,
             "smoke": "yes" if (limit or eval_limit) else "no",
