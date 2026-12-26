@@ -1,6 +1,8 @@
 # T11P EO-DINO MSI 六波段冻结探针预声明 — 2026-12-26
 
-> 状态：运行前预声明（探索性诊断）。按用户指定顺序，在 T13（WHU-OPT-SAR）
+> 状态：运行前预声明（探索性诊断）。
+> 审查修订（2026-12-26 第 5 轮）：旧 manifest `3155a8c5…jsonl` 缺少日期 pin 且无法证明未入选日期未改动，已核对全部 2,433 行的 sidecar 日期与 S2 stack 帧数（train 1,455 / validation 482 / test 496）后生成并固定新版清单 `f5d10bed84e176e4f20e3b4a847683b8337493e9b0b15ae0869d637ad6d0f651.jsonl`（仅新增 `frame_indices` 与 `dates_s2_sha256` 两个 aux 字段）。旧清单一律被 audit 拒绝；正式运行请显式 `RS_EVAL_MANIFEST` 指向新清单。
+按用户指定顺序，在 T13（WHU-OPT-SAR）
 > 之后接入的 PASTIS-HD 对比：T11P 六波段 matched pair，与现有 Clay / Prithvi /
 > AnySat 的 `*_t11p_probe_raw` 冻结探针（8 epoch、lr 3e-3、seed 17/42/73）
 > 对齐输入与读出定义；首轮先跑 seed17 诊断。
