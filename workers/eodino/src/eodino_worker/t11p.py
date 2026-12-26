@@ -115,8 +115,28 @@ def _frames(row: dict, data_root: Path) -> np.ndarray:
         raise ValueError(
             f"sample {row['sample_id']}: expected {MAX_FRAMES} 2019 frames, got {len(frames)}"
         )
+    selected_dates = [str(dates[index]) for index in frames]
+    manifest_dates = [str(value) for value in (row.get("timestamps") or [])]
+    if selected_dates != manifest_dates:
+        raise ValueError(
+            f"sample {row['sample_id']}: dates_source selects {selected_dates}, "
+            f"but manifest timestamps are {manifest_dates}; refusing to read drifted frames"
+        )
+    stack = np.load(data_root / stack_path, mmap_mode="r")
+    if len(dates) != stack.shape[0]:
+        raise ValueError(
+            f"sample {row['sample_id']}: dates_source has {len(dates)} dates but "
+            f"S2 stack has {stack.shape[0]} frames; refusing misaligned time phases"
+        )
+    if stack.shape[1] < len(BANDS) or max(S2_INDICES) >= stack.shape[1]:
+        raise ValueError(f"sample {row['sample_id']}: S2 stack has shape {stack.shape}")
     pinned_digest = aux.get("dates_s2_sha256")
     pinned_indices_raw = aux.get("frame_indices")
+    if pinned_digest is None and pinned_indices_raw is None:
+        raise ValueError(
+            f"sample {row['sample_id']}: manifest lacks frame_indices/dates_s2_sha256 "
+            "pins; rebuild the T11P manifest with pinned date provenance before reading"
+        )
     if pinned_digest is not None and str(pinned_digest) != dates_s2_digest(dates):
         raise ValueError(
             f"sample {row['sample_id']}: dates_source digest {dates_s2_digest(dates)} "
@@ -137,32 +157,6 @@ def _frames(row: dict, data_root: Path) -> np.ndarray:
                 f"sample {row['sample_id']}: dates_source selects frame indices {frames}, "
                 f"but manifest pins {pinned_indices}; refusing shifted frame indices"
             )
-    # Legacy manifests (before pins) still must not let an unselected date edit
-    # shift an unsorted date sequence underneath the selected frames.
-    if (
-        pinned_digest is None
-        and pinned_indices_raw is None
-        and any(dates[index] >= dates[index + 1] for index in range(len(dates) - 1))
-    ):
-        raise ValueError(
-            f"sample {row['sample_id']}: dates_source is not strictly increasing and "
-            "the manifest records no frame_indices/dates_s2_sha256; refusing"
-        )
-    selected_dates = [str(dates[index]) for index in frames]
-    manifest_dates = [str(value) for value in (row.get("timestamps") or [])]
-    if selected_dates != manifest_dates:
-        raise ValueError(
-            f"sample {row['sample_id']}: dates_source selects {selected_dates}, "
-            f"but manifest timestamps are {manifest_dates}; refusing to read drifted frames"
-        )
-    stack = np.load(data_root / stack_path, mmap_mode="r")
-    if len(dates) != stack.shape[0]:
-        raise ValueError(
-            f"sample {row['sample_id']}: dates_source has {len(dates)} dates but "
-            f"S2 stack has {stack.shape[0]} frames; refusing misaligned time phases"
-        )
-    if stack.shape[1] < len(BANDS) or max(S2_INDICES) >= stack.shape[1]:
-        raise ValueError(f"sample {row['sample_id']}: S2 stack has shape {stack.shape}")
     return np.asarray(stack[frames][:, S2_INDICES], dtype=np.float32)
 
 

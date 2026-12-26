@@ -12,6 +12,7 @@ import pytest
 pytest.importorskip("torch")
 import torch  # noqa: E402
 from eodino_worker import runner, t8, t13  # noqa: E402
+from eodino_worker import validation as eodino_validation  # noqa: E402
 from torch import nn  # noqa: E402
 
 from rs_backbone_eval.contracts import ManifestSample, WorkerRequest  # noqa: E402
@@ -692,3 +693,29 @@ def test_t8_probe_uses_first_valid_train_scene_when_first_too_small(
     assert code == 0, writer.message
     assert seen == ["sample-train-ok"]
     assert writer.notes and "probe passed" in writer.notes
+
+
+def test_t11p_audit_rejects_unpinned_manifest(tmp_path: Path) -> None:
+    """Review 2026-12-26 round 4 P2: legacy T11P manifests must be rebuilt."""
+    task = _task("T11P")
+    rows = [
+        _row(task, "a", "patch-a", "train"),
+        _row(task, "b", "patch-b", "validation"),
+        _row(task, "c", "patch-c", "test"),
+    ]
+    manifest = tmp_path / "t11p-unpinned.jsonl"
+    write_manifest(manifest, rows)
+    with pytest.raises(ValueError, match="without pinned"):
+        eodino_validation.audit_eodino_manifest(manifest, task)
+
+    pinned = []
+    for row in rows:
+        payload = row.model_dump(mode="json")
+        payload["aux_paths"] = {
+            "frame_indices": "1,2,3,4",
+            "dates_s2_sha256": "a" * 64,
+        }
+        pinned.append(ManifestSample.model_validate(payload))
+    write_manifest(manifest, pinned)
+    audit = eodino_validation.audit_eodino_manifest(manifest, task)
+    assert audit.sample_count == 3

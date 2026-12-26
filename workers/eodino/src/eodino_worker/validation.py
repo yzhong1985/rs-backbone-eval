@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from rs_backbone_eval.data.manifest import (
@@ -51,5 +52,45 @@ def audit_eodino_manifest(path: Path, task_spec: TaskSpec) -> TaskManifestAudit:
                 f"manifest audit failed: {len(audit.leakage)} group(s) span several "
                 f"splits (e.g. {first[0]} in {', '.join(first[1])}); refusing to "
                 "use a leaked split"
+            )
+    if task_spec.task_id == "T11P":
+        missing: list[str] = []
+        invalid: list[str] = []
+        with axis_path.open(encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if row.get("task_id") != "T11P":
+                    continue
+                sample_id = str(row.get("sample_id", "?"))
+                aux = row.get("aux_paths") or {}
+                indices = aux.get("frame_indices")
+                digest = aux.get("dates_s2_sha256")
+                if not indices or not digest:
+                    missing.append(sample_id)
+                    continue
+                try:
+                    parsed = [int(value) for value in str(indices).split(",") if value.strip()]
+                except ValueError:
+                    parsed = []
+                if len(parsed) != 4 or len(set(parsed)) != 4:
+                    invalid.append(f"{sample_id}:frame_indices={indices!r}")
+                if (
+                    not isinstance(digest, str)
+                    or len(digest) != 64
+                    or any(char not in "0123456789abcdef" for char in digest.lower())
+                ):
+                    invalid.append(f"{sample_id}:dates_s2_sha256={digest!r}")
+        if missing:
+            raise ValueError(
+                f"T11P manifest has {len(missing)} row(s) without pinned "
+                f"frame_indices/dates_s2_sha256 (e.g. {missing[:3]}); rebuild it "
+                "from verified sidecar dates and stack frames"
+            )
+        if invalid:
+            raise ValueError(
+                f"T11P manifest has malformed date pins (e.g. {invalid[:3]}); "
+                "rebuild it from verified sidecar dates and stack frames"
             )
     return audit

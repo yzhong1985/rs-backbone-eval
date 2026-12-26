@@ -52,20 +52,16 @@ def _write_pastis_row(root: Path, *, sample_id: str = "10000", split: str = "tra
     label[0, :64, :] = 1
     label[0, 64:, :] = t11p.VOID_CLASS
     np.save(label_path, label)
-    sidecar_path.write_text(
-        json.dumps(
-            {
-                "dates_s2": [
-                    "20180901",
-                    "20190117",
-                    "20190512",
-                    "20190810",
-                    "20191019",
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
+    dates = [
+        "20180901",
+        "20190117",
+        "20190512",
+        "20190810",
+        "20191019",
+    ]
+    sidecar_path.write_text(json.dumps({"dates_s2": dates}), encoding="utf-8")
+    date_values = [int(value) for value in dates]
+    frames = select_2019_frames(date_values, 4)
     return {
         "task_id": "T11P",
         "sample_id": sample_id,
@@ -76,6 +72,8 @@ def _write_pastis_row(root: Path, *, sample_id: str = "10000", split: str = "tra
         "aux_paths": {
             "s2_path": str(stack_path.relative_to(root)),
             "dates_source": str(sidecar_path.relative_to(root)),
+            "frame_indices": ",".join(str(index) for index in frames),
+            "dates_s2_sha256": dates_s2_digest(date_values),
         },
         "bands": t11p.BANDS,
         "timestamps": ["20190117", "20190512", "20190810", "20191019"],
@@ -153,14 +151,12 @@ def test_frames_reject_pinned_frame_indices_mismatch(tmp_path: Path) -> None:
         t11p._frames(row, tmp_path)
 
 
-def test_legacy_unpinned_frames_reject_non_increasing_date_shift(tmp_path: Path) -> None:
-    """Legacy rows without pins still reject the 2018->2019 out-of-order shift."""
+def test_frames_reject_unpinned_legacy_manifest(tmp_path: Path) -> None:
+    """Review 2026-12-26 round 4 P2: old unpinned rows are not trusted."""
     row = _write_pastis_row(tmp_path)
-    sidecar = tmp_path / row["aux_paths"]["dates_source"]
-    payload = json.loads(sidecar.read_text(encoding="utf-8"))
-    payload["dates_s2"][0] = "20190701"
-    sidecar.write_text(json.dumps(payload), encoding="utf-8")
-    with pytest.raises(ValueError, match="not strictly increasing"):
+    del row["aux_paths"]["frame_indices"]
+    del row["aux_paths"]["dates_s2_sha256"]
+    with pytest.raises(ValueError, match="lacks frame_indices/dates_s2_sha256 pins"):
         t11p._frames(row, tmp_path)
 
 
