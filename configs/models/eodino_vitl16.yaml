@@ -1,0 +1,15 @@
+model_id: eodino_vitl16
+display_name: EO-DINO (ViT-L/16)
+# EO-DINO is a frozen ViT-L/16 backbone with dynamic-wavelength RGB / MSI /
+# SAR patchify heads. There is no upstream segmentation head: T8 attaches the
+# shared LiteSpatialHead and trains it on the 4096-d concatenated tokens from
+# layers 4/11/17/23. The checkpoint is the bare vit.* file supplied locally
+# (eodino_vitl16.pt); the worker vendors EODINOModel.py (45 KB model code from
+# the provided extraction, sha256 cf90065a...) and never copies the 1.2 GB
+# weights into git.
+worker_id: eodino
+checkpoint_env: EODINO_CHECKPOINT
+upstream_url: local:~/rs_models/EO-DINO_extracted
+enabled: true
+protocols: [eodino_t8_msi_frozen]
+worker_command: [uv, run, --project, workers/eodino, python, workers/eodino/src/eodino_worker/runner.py]

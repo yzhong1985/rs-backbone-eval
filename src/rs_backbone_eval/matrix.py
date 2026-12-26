@@ -122,6 +122,8 @@ PROTOCOL_TRACKS = {
     "clay_rgbn_t8_raw": "BRT",
     "clay_rgbn_t8_a64": "BRTA",
     "clay_rgbn_t8_oe128": "BRTE",
+    # EO-DINO ViT-L/16 frozen MSI four-band probe on FBP/T8 (domain-out diagnostic).
+    "eodino_t8_msi_frozen": "EODT8",
     # Six-band matched pair (T11P, 4 frames). Clay and Prithvi use the same
     # readouts and budget, one track each so neither is averaged across models.
     "clay_s2six_probe_raw": "B6R",
@@ -334,6 +336,7 @@ TRACK_NAMES = {
     "BRT": "RGB+NIR 冻结 F + 新头迁移到 FBP/T8（T11D→T8，诊断）",
     "BRTA": "RGB+NIR AEF64 蒸馏投影 + 新头迁移到 FBP/T8（诊断）",
     "BRTE": "RGB+NIR OE128 蒸馏投影 + 新头迁移到 FBP/T8（诊断）",
+    "EODT8": "EO-DINO ViT-L/16 冻结 MSI 四波段 + LiteSpatialHead 迁移到 FBP/T8（域外诊断）",
     "W0": "WHU 冻结 LIM + UPerNet 头，纯 CE（T13 B0，诊断）",
     "W0L": "WHU B0 学习率扫描（T13，诊断）",
     "WR": "WHU 真 AEF 2019 深层注入参考（T13 R，部署需 AEF，诊断）",
@@ -447,6 +450,7 @@ TRACK_ORDER = [
     "BRT",
     "BRTA",
     "BRTE",
+    "EODT8",
     "BRNC",
     "BRZS",
     "BRO64N20",
@@ -611,6 +615,8 @@ DIAGNOSTIC_TRACKS = {
     # T14 change baseline: diagnostic until a gate promotes it. Its runs stay in the
     # report's detail tables but not in the matrix, scorecard, Pareto or portal.
     "change",
+    # EO-DINO T8 is an out-of-domain diagnostic; promoted only by a later gate.
+    "EODT8",
     # T16 Hebei forestry: out-of-domain RGB diagnostic (single sensor, single
     # worker). All four arms stay diagnostic and never feed headline/scorecard/D1.
     "H0",

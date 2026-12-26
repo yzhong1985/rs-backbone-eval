@@ -51,6 +51,7 @@ ENV_PREFIXES = (
     "LIM_WORKER_",
     "AEF_WORKER_",
     "OLMOEARTH_WORKER_",
+    "EODINO_WORKER_",
 )
 
 

@@ -41,6 +41,7 @@ def test_registry_contains_expected_matrix() -> None:
         "aef_annual_2024",
         "anysat_base",
         "clay_v1_5",
+        "eodino_vitl16",
         "olmoearth_v1_2_tiny",
         "olmoearth_v1_2_base",
         "olmoearth_v13_embedding",
@@ -222,6 +223,7 @@ def test_registry_contains_expected_matrix() -> None:
         "clay_rgbn_t8_a64",
         "clay_rgbn_t8_oe128",
         "clay_rgbn_t8_raw",
+        "eodino_t8_msi_frozen",
         "clay_s2_20bin",
         "clay_s2_single",
         "clay_s2six_distill_o128",
@@ -511,3 +513,35 @@ def test_t8_aef_e_group_protocol():
     p = by_id["lim_t8_gid5_adaln_a56_l12"]
     assert p.aef_size == 56
     assert p.aef_levels == [1, 2]
+
+
+def test_eodino_t8_protocol_and_model_pairing() -> None:
+    import pytest
+
+    from rs_backbone_eval.registry import validate_model_protocol_pairing
+
+    registry = Registry(ROOT / "configs")
+    models = {spec.model_id: spec for spec in registry.models()}
+    protocols = {spec.protocol_id: spec for spec in registry.protocols()}
+    model = models["eodino_vitl16"]
+    protocol = protocols["eodino_t8_msi_frozen"]
+    assert model.worker_id == "eodino"
+    assert model.checkpoint_env == "EODINO_CHECKPOINT"
+    assert model.worker_command[:3] == ["uv", "run", "--project"]
+    assert "workers/eodino" in model.worker_command
+    assert model.protocols == ["eodino_t8_msi_frozen"]
+    assert protocol.regime == "frozen_probe"
+    assert protocol.train_backbone is False
+    assert protocol.train_head is True
+    assert protocol.panel == "diagnostic"
+    assert protocol.seeds == [17]
+    assert protocol.epochs == 50
+    assert protocol.learning_rate == pytest.approx(0.001)
+    assert protocol.workers == ["eodino"]
+    assert protocol.models == ["eodino_vitl16"]
+    assert protocol.tasks == ["T8"]
+    validate_model_protocol_pairing(model, protocol)
+    with pytest.raises(ValueError, match="configured only for protocols"):
+        validate_model_protocol_pairing(model, protocols["lim_t8_gid5_frozen"])
+    with pytest.raises(ValueError, match="implemented only for models"):
+        validate_model_protocol_pairing(models["lim_mit_huge"], protocol)
