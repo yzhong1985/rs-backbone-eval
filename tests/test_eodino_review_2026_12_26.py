@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,7 +11,7 @@ import pytest
 
 pytest.importorskip("torch")
 import torch  # noqa: E402
-from eodino_worker import runner, t8  # noqa: E402
+from eodino_worker import runner, t8, t13  # noqa: E402
 from torch import nn  # noqa: E402
 
 from rs_backbone_eval.contracts import ManifestSample, WorkerRequest  # noqa: E402
@@ -247,6 +248,8 @@ class _TaskWriter:
         self.notes: str | None = None
         self.completed = False
         self.training: dict = {}
+        self.input_fields: dict = {}
+        self.curves: list[tuple] = []
 
     def update(self, **changes) -> None:
         if isinstance(changes.get("tags"), dict):
@@ -256,10 +259,10 @@ class _TaskWriter:
         self.training.update(fields)
 
     def update_input(self, **fields) -> None:
-        return None
+        self.input_fields.update(fields)
 
-    def add_curve(self, *_args, **_kwargs) -> None:
-        return None
+    def add_curve(self, *args) -> None:
+        self.curves.append(args)
 
     def add_metrics(self, *_args, **_kwargs) -> None:
         return None
@@ -275,12 +278,20 @@ class _TaskWriter:
         self.completed = True
 
 
-def _train_t8_for_test(tmp_path: Path, monkeypatch, *, mode: str, train_label: int, batch: int = 2):
+def _train_t8_for_test(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    mode: str,
+    train_label: int,
+    batch: int = 2,
+    norm_scenes: int | None = None,
+):
     manifest = _valid_t8_manifest(tmp_path)
     task_spec = _task("T8")
     run_id = "review-t8"
     run_dir = tmp_path / "runs" / run_id
-    run_dir.mkdir(parents=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
     writer = _TaskWriter(run_dir)
     request = SimpleNamespace(run_id=run_id, manifest_path=str(manifest), seed=17)
     protocol = SimpleNamespace(
@@ -308,6 +319,10 @@ def _train_t8_for_test(tmp_path: Path, monkeypatch, *, mode: str, train_label: i
     monkeypatch.setenv("EODINO_WORKER_DEVICE", "cpu")
     monkeypatch.setenv("EODINO_WORKER_NUM_WORKERS", "0")
     monkeypatch.setenv("EODINO_WORKER_BATCH_SIZE", str(batch))
+    if norm_scenes is None:
+        monkeypatch.delenv("EODINO_WORKER_NORM_SCENES", raising=False)
+    else:
+        monkeypatch.setenv("EODINO_WORKER_NORM_SCENES", str(norm_scenes))
     monkeypatch.delenv("EODINO_WORKER_LIMIT_BATCHES", raising=False)
     monkeypatch.delenv("EODINO_WORKER_EVAL_LIMIT", raising=False)
     code = t8.train_t8(
@@ -338,3 +353,185 @@ def test_t8_batch_override_is_tagged_non_formal(tmp_path: Path, monkeypatch) -> 
     assert writer.tags["batch_override"] == "8"
     assert writer.completed is True
     assert writer.notes and "REDUCED-BUDGET" in writer.notes
+
+
+def test_t8_norm_scenes_override_is_tagged_and_changes_preprocessing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    code, writer = _train_t8_for_test(
+        tmp_path, monkeypatch, mode="zeros", train_label=1, norm_scenes=1
+    )
+    assert code == 0
+    assert writer.tags["normalization_scenes"] == "1"
+    assert writer.tags["preprocessing_override"] == "norm_scenes=1"
+    assert writer.input_fields["preprocessing_id"] == ("gf2_train_stats_four_band_eodino_msi_norm1")
+    assert writer.completed is True
+    assert writer.notes and "REDUCED-BUDGET" in writer.notes
+
+    default_code, default_writer = _train_t8_for_test(
+        tmp_path, monkeypatch, mode="zeros", train_label=1
+    )
+    assert default_code == 0
+    assert default_writer.tags["normalization_scenes"] == "20"
+    assert "preprocessing_override" not in default_writer.tags
+    assert default_writer.input_fields["preprocessing_id"] == (
+        "gf2_train_stats_four_band_eodino_msi"
+    )
+
+
+@pytest.mark.parametrize("missing", ["validation", "test"])
+def test_t8_probe_rejects_missing_split_before_loading_weights(
+    tmp_path: Path, monkeypatch, missing: str
+) -> None:
+    task = _task("T8")
+    splits = [split for split in ("train", "validation", "test") if split != missing]
+    manifest = tmp_path / f"t8-missing-{missing}.jsonl"
+    write_manifest(
+        manifest,
+        [_row(task, f"s-{split}", f"scene-{split}", split) for split in splits],
+    )
+    checkpoint = tmp_path / "dummy.pt"
+    checkpoint.write_bytes(b"weights")
+    monkeypatch.setenv("EODINO_CHECKPOINT", str(checkpoint))
+    request = _request(
+        tmp_path,
+        task_id="T8",
+        protocol_id="eodino_t8_msi_frozen",
+        manifest=manifest,
+        action="probe",
+    )
+
+    def _loaded(*_args, **_kwargs):
+        raise AssertionError("weights must not be loaded before split validation")
+
+    monkeypatch.setattr(t8, "build_backbone", _loaded)
+    writer = _AuditWriter()
+    code = runner.probe(request, writer, lambda *_args, **_kwargs: None)
+    assert code == 1
+    assert writer.message is not None
+    assert "missing required split" in writer.message
+    assert missing in writer.message
+
+
+def _write_t13_manifest(tmp_path: Path) -> Path:
+    task = _task("T13")
+    rows = [_row(task, f"train-{index}", "sheet-train", "train") for index in range(8)]
+    rows.append(_row(task, "val-0", "sheet-val", "validation"))
+    rows.append(_row(task, "test-0", "sheet-test", "test"))
+    manifest = tmp_path / "t13-valid.jsonl"
+    write_manifest(manifest, rows)
+    return manifest
+
+
+class _FakeT13Tiles:
+    def __init__(self, rows, _data_root, *, augment: bool, seed: int) -> None:
+        self.rows = rows
+
+    def set_epoch(self, _epoch: int) -> None:
+        return None
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, _index: int) -> dict:
+        return {
+            "image": torch.zeros(4, 512, 512, dtype=torch.uint8),
+            "label": torch.ones(512, 512, dtype=torch.long),
+        }
+
+
+class _FakeT13Model(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.head = nn.Linear(1, 1, bias=False)
+
+    def forward(self, images: torch.Tensor, _waves: torch.Tensor) -> torch.Tensor:
+        batch = images.shape[0]
+        shape = (batch, t13.NUM_CLASSES, t13.TILE, t13.TILE)
+        return torch.zeros(shape) + self.head.weight.sum() * 0.0
+
+
+def test_t13_gradient_accumulation_logs_per_epoch_loss(tmp_path: Path, monkeypatch) -> None:
+    manifest = _write_t13_manifest(tmp_path)
+    task_spec = _task("T13")
+    run_id = "review-t13"
+    run_dir = tmp_path / "runs" / run_id
+    run_dir.mkdir(parents=True)
+    writer = _TaskWriter(run_dir)
+    request = SimpleNamespace(
+        run_id=run_id, manifest_path=str(manifest), data_root=str(tmp_path), seed=17
+    )
+    protocol = SimpleNamespace(
+        protocol_id="eodino_t13_msi_frozen",
+        train_backbone=False,
+        epochs=3,
+        learning_rate=0.001,
+        lr_schedule=None,
+    )
+    monkeypatch.setattr(t13, "T13Tiles", _FakeT13Tiles)
+    monkeypatch.setattr(
+        t13,
+        "band_statistics",
+        lambda *_a, **_k: (np.ones(4, dtype=np.float32), np.ones(4, dtype=np.float32)),
+    )
+    monkeypatch.setattr(t13, "build_backbone", lambda *_a, **_k: nn.Module())
+    monkeypatch.setattr(t13, "EOdinot13", lambda *_a, **_k: _FakeT13Model().to("cpu"))
+    monkeypatch.setattr(
+        t13,
+        "score_sheets",
+        lambda *_a, **_k: ({"mean_iou": 0.5, "macro_f1": 0.5}, {"sheet": []}),
+    )
+    monkeypatch.setenv("EODINO_WORKER_DEVICE", "cpu")
+    monkeypatch.setenv("EODINO_WORKER_MICRO_BATCH", "2")
+    monkeypatch.setenv("EODINO_WORKER_GRAD_ACCUM", "4")
+    monkeypatch.setenv("EODINO_WORKER_LIMIT_BATCHES", "8")
+    monkeypatch.setenv("EODINO_WORKER_NUM_WORKERS", "0")
+    code = t13.train_t13(
+        request,
+        writer,
+        lambda *_a, **_k: None,
+        protocol=protocol,
+        task_spec=task_spec,
+        checkpoint=tmp_path / "dummy.pt",
+        model_id="eodino_vitl16",
+    )
+    assert code == 0
+    losses = [value for name, _split, _step, value in writer.curves if name == "loss"]
+    assert len(losses) == 3
+    expected = math.log(t13.NUM_CLASSES)
+    assert all(value == pytest.approx(expected, rel=1e-3) for value in losses)
+
+
+def test_t8_training_rejects_missing_test_split_before_loading_weights(
+    tmp_path: Path, monkeypatch
+) -> None:
+    task = _task("T8")
+    manifest = tmp_path / "t8-missing-test.jsonl"
+    write_manifest(
+        manifest,
+        [
+            _row(task, "s-train", "scene-train", "train"),
+            _row(task, "s-val", "scene-val", "validation"),
+        ],
+    )
+    checkpoint = tmp_path / "dummy.pt"
+    checkpoint.write_bytes(b"weights")
+    monkeypatch.setenv("EODINO_CHECKPOINT", str(checkpoint))
+    request = _request(
+        tmp_path,
+        task_id="T8",
+        protocol_id="eodino_t8_msi_frozen",
+        manifest=manifest,
+        action="train",
+    )
+
+    def _loaded(*_args, **_kwargs):
+        raise AssertionError("weights must not be loaded before split validation")
+
+    monkeypatch.setattr(t8, "build_backbone", _loaded)
+    writer = _AuditWriter()
+    code = runner.train_action(request, writer, lambda *_args, **_kwargs: None)
+    assert code == 1
+    assert writer.message is not None
+    assert "missing required split" in writer.message
+    assert "test" in writer.message

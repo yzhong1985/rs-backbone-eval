@@ -203,6 +203,7 @@ def validate_t16_aef_grid(
     *,
     source_ids: list[str] | tuple[str, ...] | None = None,
     grid_mode: str = AEF_GRID_FIXED64,
+    allow_unmarked_sources: bool = False,
 ) -> tuple[str, ...]:
     """Raise a descriptive ``ValueError`` when cached grid identity is stale.
 
@@ -287,6 +288,12 @@ def validate_t16_aef_grid(
             raise ValueError(
                 f"{sample_id}: AEF cache source COG {source_id} is from AEF "
                 f"year(s) {sorted(years)}, not requested AEF {int(year)}; "
+                "re-extract with scripts/t16_aef_extract.py"
+            )
+        if not years and source_ids is None and not allow_unmarked_sources:
+            raise ValueError(
+                f"{sample_id}: AEF cache source COG {source_id} has no "
+                "t16-aef<year> marker and no validated source-year evidence; "
                 "re-extract with scripts/t16_aef_extract.py"
             )
     if source_ids is not None and got_ids != tuple(sorted(str(value) for value in source_ids)):

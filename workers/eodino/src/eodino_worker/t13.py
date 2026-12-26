@@ -449,7 +449,6 @@ def train_t13(
         total_loss = 0.0
         batches = 0
         pending = 0
-        pending_loss = 0.0
         for batch in loader:
             labels = batch["label"].to(device, non_blocking=True)
             logits = forward_logits(batch["image"])
@@ -460,7 +459,7 @@ def train_t13(
                 raise RuntimeError("non-finite training loss; refusing to continue")
             (loss / accumulation).backward()
             pending += 1
-            pending_loss += float(loss.detach())
+            total_loss += float(loss.detach())
             batches += 1
             if pending == accumulation:
                 optimizer.step()
@@ -468,17 +467,15 @@ def train_t13(
                     scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 optimizer_steps += 1
-                total_loss += pending_loss
                 pending = 0
-                pending_loss = 0.0
             if limit and batches >= limit:
                 break
         # Match the T13 reference: a trailing partial accumulation group takes no step.
         if pending:
             optimizer.zero_grad(set_to_none=True)
-        mean_loss = total_loss / max(optimizer_steps if accumulation > 1 else batches, 1)
-        if not total_loss and batches:
-            mean_loss = (total_loss + pending_loss) / max(batches, 1)
+        # Report this epoch's mean micro-batch loss, not a cumulative sum divided
+        # by all optimizer steps since epoch 0 (review 2026-12-26 P2).
+        mean_loss = total_loss / max(batches, 1)
         writer.add_curve("loss", "train", epoch, mean_loss)
         emit(
             run_id,

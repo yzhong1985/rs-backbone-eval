@@ -93,6 +93,17 @@ def test_frames_select_four_2019_frames_and_six_bands(tmp_path: Path) -> None:
     assert all(value > 0 for value in std)
 
 
+def test_frames_reject_dates_file_drift_from_manifest(tmp_path: Path) -> None:
+    """Review 2026-12-26 P2: dates_source must select the manifest timestamps."""
+    row = _write_pastis_row(tmp_path)
+    sidecar = tmp_path / row["aux_paths"]["dates_source"]
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    payload["dates_s2"][-1] = "20191201"
+    sidecar.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="manifest timestamps"):
+        t11p._frames(row, tmp_path)
+
+
 def test_temporal_mean_wrapper_shapes_and_frozen_backbone() -> None:
     backbone = FakeBackbone(side=8)
     model = t11p.EODinoT11P(backbone, freeze_backbone=True)

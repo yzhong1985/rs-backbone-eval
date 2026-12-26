@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from rs_backbone_eval.contracts import RunRecord
-from rs_backbone_eval.matrix import condition_checkpoint, variant_key
+from rs_backbone_eval.matrix import condition_checkpoint, is_reduced_run, variant_key
 from rs_backbone_eval.t16_aef import aef_input_identity
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -124,6 +124,16 @@ def test_aef_input_identity_ignores_extraction_timing_and_bookkeeping() -> None:
     assert aef_input_identity(summary) != aef_input_identity(dict(summary, tiles=8581))
     assert aef_input_identity(summary) != aef_input_identity(dict(summary, aef_size=32))
     assert aef_input_identity(summary) != aef_input_identity(dict(summary, grid_mode="native10m"))
+
+
+def test_preprocessing_override_is_not_a_formal_run() -> None:
+    record = _lim_t8_record(
+        "preprocessing-override",
+        tags={"preprocessing_override": "norm_scenes=1"},
+    )
+    assert is_reduced_run(record)
+    default = _lim_t8_record("preprocessing-default")
+    assert not is_reduced_run(default)
 
 
 def test_lim_t8_worker_records_runtime_provenance_and_init_sha(tmp_path: Path) -> None:

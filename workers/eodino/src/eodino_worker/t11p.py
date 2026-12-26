@@ -115,6 +115,13 @@ def _frames(row: dict, data_root: Path) -> np.ndarray:
         raise ValueError(
             f"sample {row['sample_id']}: expected {MAX_FRAMES} 2019 frames, got {len(frames)}"
         )
+    selected_dates = [str(dates[index]) for index in frames]
+    manifest_dates = [str(value) for value in (row.get("timestamps") or [])]
+    if selected_dates != manifest_dates:
+        raise ValueError(
+            f"sample {row['sample_id']}: dates_source selects {selected_dates}, "
+            f"but manifest timestamps are {manifest_dates}; refusing to read drifted frames"
+        )
     stack = np.load(data_root / stack_path, mmap_mode="r")
     if stack.shape[1] < len(BANDS) or max(S2_INDICES) >= stack.shape[1]:
         raise ValueError(f"sample {row['sample_id']}: S2 stack has shape {stack.shape}")

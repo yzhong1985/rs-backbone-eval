@@ -15,7 +15,11 @@ import time
 from pathlib import Path
 
 from rs_backbone_eval.contracts import WorkerRequest
-from rs_backbone_eval.data.manifest import audit_task_manifest, manifest_sha256
+from rs_backbone_eval.data.manifest import (
+    audit_task_manifest,
+    manifest_sha256,
+    require_no_group_leakage,
+)
 from rs_backbone_eval.registry import (
     ModelSpec,
     ProtocolSpec,
@@ -27,6 +31,7 @@ from rs_backbone_eval.worker_runtime import RunWriter, emit_event
 
 if __package__ in (None, ""):  # executed as a plain script
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import lim_worker.t16 as t16_module
     from lim_worker.mit import load_encoder, mit_huge
     from lim_worker.t8 import T8_TRAIN_PROTOCOLS
     from lim_worker.t9 import LimSegmentation, load_rows, tile_geometry, train_t9
@@ -36,6 +41,7 @@ if __package__ in (None, ""):  # executed as a plain script
 else:
     from rs_backbone_eval.data.isaid_io import read_rgb
 
+    from . import t16 as t16_module
     from .mit import load_encoder, mit_huge
     from .t8 import T8_TRAIN_PROTOCOLS
     from .t9 import LimSegmentation, load_rows, tile_geometry, train_t9
@@ -178,6 +184,124 @@ def probe_t14(
     return 0
 
 
+def probe_t16_aef_only(
+    request: WorkerRequest,
+    writer: RunWriter,
+    event_log,
+    task_spec: TaskSpec,
+    protocol_spec: ProtocolSpec,
+) -> int:
+    """T16 AEF-only probe: validate the AEF cache and run one direct UPerNet forward.
+
+    This path intentionally does not require ``AEF_T16_CHECKPOINT`` /
+    ``LIM_CHECKPOINT``: the AEF-only protocol trains a fresh UPerNet head on
+    cached AEF features and never loads LIM weights (review 2026-12-26 P3).
+    """
+    import torch
+
+    run_id = request.run_id
+    run_dir = Path(request.runs_root) / run_id
+    manifest = Path(request.manifest_path)
+    data_root = Path(request.data_root)
+    try:
+        require_no_group_leakage(manifest, task_spec.task_id)
+        aef_year = int(protocol_spec.aef_year or t16_module.AEF_YEAR)
+        aef_grid = str(protocol_spec.aef_grid or t16_module.AEF_GRID_FIXED64)
+        if aef_grid != t16_module.AEF_GRID_FIXED64:
+            raise ValueError(
+                f"{protocol_spec.protocol_id}: AEF-only probe supports fixed64 only, "
+                f"got {aef_grid!r}"
+            )
+        train_rows = t16_module.load_rows(manifest, "train")
+        val_rows = t16_module.load_rows(manifest, "validation")
+        test_rows = t16_module.load_rows(manifest, "test")
+        if not (train_rows and val_rows and test_rows):
+            raise ValueError("T16 manifest needs train, validation and test tiles")
+        summary_path = (
+            data_root / "derived" / t16_module.aef_dir_name(aef_year, aef_grid) / "summary.json"
+        )
+        if not summary_path.is_file():
+            raise FileNotFoundError(f"missing AEF summary {summary_path}")
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        declared_source_ids = t16_module.validate_aef_summary(
+            summary, summary_path, aef_year, aef_grid
+        )
+        verified_year = summary.get("source_year_verified")
+        source_ids = t16_module.preflight_aef_grids(
+            train_rows + val_rows + test_rows,
+            data_root,
+            aef_year,
+            source_ids=declared_source_ids,
+            grid_mode=aef_grid,
+            source_year_verified=int(verified_year) if verified_year is not None else None,
+        )
+        identity = t16_module.aef_input_identity(summary, source_ids=source_ids)
+    except Exception as exc:  # noqa: BLE001 - probe records AEF/cache failures
+        return _fail(writer, run_id, "probe.aef", f"{type(exc).__name__}: {exc}")
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    writer.update(model_checkpoint_sha256=identity)
+    writer.update(
+        tags={
+            "device": device,
+            "torch": torch.__version__,
+            "aef_year": str(aef_year),
+            "aef_grid": aef_grid,
+            "aef_head": "upernet_single_level",
+            "checkpoint_identity": "aef2024_input_identity",
+            "aef_input_sha256": identity,
+        }
+    )
+    event_log(
+        run_id,
+        "probe.aef",
+        f"AEF cache OK: {len(train_rows) + len(val_rows) + len(test_rows)} tiles, "
+        f"year {aef_year}, identity {identity[:12]}",
+        progress=0.5,
+    )
+    try:
+        row = test_rows[0]
+        codes = t16_module.read_aef(data_root, row, aef_year, aef_grid, source_ids=source_ids)
+        model = (
+            t16_module.UPerNetHead([t16_module.AEF_DIM], t16_module.NUM_CLASSES).to(device).eval()
+        )
+        tensor = torch.from_numpy(codes[None]).to(device)
+        with torch.inference_mode():
+            logits = t16_module.aef_only_logits(model, tensor).float().cpu()
+        finite = bool(torch.isfinite(logits).all().item())
+        report = {
+            "sample_id": row["sample_id"],
+            "task": "T16 AEF-only direct UPerNet",
+            "aef_year": aef_year,
+            "aef_grid": aef_grid,
+            "aef_input_sha256": identity,
+            "codes_shape": list(codes.shape),
+            "logits_shape": list(logits.shape),
+            "finite": finite,
+            "logits_min": float(logits.min().item()),
+            "logits_max": float(logits.max().item()),
+        }
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "probe_report.json").write_text(
+            json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        writer.add_artifact("report", "probe_report.json", "T16 AEF-only UPerNet probe report")
+    except Exception as exc:  # noqa: BLE001 - probe records forward failures
+        return _fail(writer, run_id, "probe.forward", f"{type(exc).__name__}: {exc}")
+    if not finite:
+        return _fail(
+            writer,
+            run_id,
+            "probe.forward",
+            f"non-finite AEF-only logits on {row['sample_id']} (shape {report['logits_shape']})",
+        )
+    writer.complete(
+        f"probe passed: T16 AEF-only UPerNet on {row['sample_id']} -> "
+        f"logits {report['logits_shape']}, finite={finite}"
+    )
+    return 0
+
+
 def probe(request: WorkerRequest, writer: RunWriter, event_log) -> int:
     import torch
 
@@ -185,6 +309,11 @@ def probe(request: WorkerRequest, writer: RunWriter, event_log) -> int:
     run_dir = Path(request.runs_root) / run_id
     task_spec: TaskSpec = load_yaml_spec(Path(request.task_config_path), TaskSpec)
     model_spec: ModelSpec = load_yaml_spec(Path(request.model_config_path), ModelSpec)
+    protocol_spec: ProtocolSpec = load_yaml_spec(Path(request.protocol_config_path), ProtocolSpec)
+    try:
+        validate_model_protocol_pairing(model_spec, protocol_spec)
+    except ValueError as exc:
+        return _fail(writer, run_id, "probe.protocol", str(exc))
 
     event_log(run_id, "probe.start", "validating manifest, checkpoint, environment")
     audit = audit_task_manifest(Path(request.manifest_path), task_spec)
@@ -203,6 +332,12 @@ def probe(request: WorkerRequest, writer: RunWriter, event_log) -> int:
         f"manifest OK: {audit.sample_count} samples, splits {dict(audit.split_counts)}",
         progress=0.2,
     )
+
+    if (
+        task_spec.task_id == "T16"
+        and T16_PROTOCOLS.get(protocol_spec.protocol_id, {}).get("arm") == "AEF"
+    ):
+        return probe_t16_aef_only(request, writer, event_log, task_spec, protocol_spec)
 
     checkpoint_value = os.environ.get(model_spec.checkpoint_env)
     if not checkpoint_value or not Path(checkpoint_value).is_file():

@@ -5,6 +5,7 @@ uv run --project workers/lim --with pytest python -m pytest tests/test_lim_t16.p
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -14,11 +15,13 @@ pytest.importorskip("torch")
 pytest.importorskip("rasterio")
 import rasterio  # noqa: E402
 import torch  # noqa: E402
-from lim_worker import t16  # noqa: E402
+from lim_worker import runner, t16  # noqa: E402
 from lim_worker.arms import ArmModel  # noqa: E402
 from lim_worker.runner import TASK_IDS, TASK_PROTOCOLS  # noqa: E402
 from PIL import Image  # noqa: E402
 
+from rs_backbone_eval.contracts import ManifestSample, WorkerRequest  # noqa: E402
+from rs_backbone_eval.data.manifest import write_manifest  # noqa: E402
 from rs_backbone_eval.registry import Registry  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -680,3 +683,141 @@ def test_preflight_source_lock_rejects_cache_swap_after_preflight(tmp_path: Path
             aef_year=2024,
             source_ids=locked,
         )
+
+
+def test_aef_summary_requires_source_year_evidence(tmp_path: Path) -> None:
+    """Review 2026-12-26 P2: year+grid alone cannot prove the source year."""
+    path = tmp_path / "summary.json"
+    with pytest.raises(ValueError, match="source year evidence"):
+        t16.validate_aef_summary({"year": 2024, "aef_size": 64}, path, 2024)
+    with pytest.raises(ValueError, match="source_year_verified"):
+        t16.validate_aef_summary(
+            {
+                "year": 2024,
+                "aef_size": 64,
+                "source_cog_ids": ["/cache/zone.tiff:1:1"],
+            },
+            path,
+            2024,
+        )
+    # An explicit verified year attestation remains valid without path markers.
+    t16.validate_aef_summary(
+        {"year": 2024, "aef_size": 64, "source_year_verified": 2024}, path, 2024
+    )
+
+
+def test_preflight_rejects_unmarked_tile_without_source_lock(tmp_path: Path) -> None:
+    """Review 2026-12-26 P2: unmarked cog ids need a validated source lock."""
+    row = _write_tile(tmp_path)
+    path = tmp_path / "derived" / "t16-aef2024" / f"{row['sample_id']}.npz"
+    with np.load(path) as payload:
+        data = {key: payload[key] for key in payload.files}
+    data["cog_ids"] = np.asarray(["/cache/zone.tiff:1:1"], dtype=str)
+    np.savez_compressed(path, **data)
+    with pytest.raises(ValueError, match="no t16-aef<year> marker"):
+        t16.preflight_aef_grids([row], tmp_path, 2024)
+    with pytest.raises(ValueError, match="no t16-aef<year> marker"):
+        t16.read_aef(tmp_path, row, 2024)
+    # A locked set coming from a validated summary (which may be attested by
+    # source_year_verified) is allowed to carry unmarked paths.
+    locked = t16.preflight_aef_grids([row], tmp_path, 2024, source_ids=["/cache/zone.tiff:1:1"])
+    assert locked == ["/cache/zone.tiff:1:1"]
+
+
+def _t16_manifest_row(tmp_path: Path, sample_id: str, group_id: str, split: str) -> dict:
+    task = _task()
+    row = _write_tile(tmp_path, sample_id)
+    row.update(
+        {
+            "task_id": "T16",
+            "sample_id": sample_id,
+            "group_id": group_id,
+            "split": split,
+            "sensor": task.sensor,
+            "bands": list(task.bands),
+            "timestamps": ["2024-01-01"],
+            "temporal_mask": [True],
+            "gsd_m": 5.0,
+            "checksum": "a" * 64,
+        }
+    )
+    return ManifestSample.model_validate(row).model_dump(mode="json")
+
+
+class _T16ProbeWriter:
+    def __init__(self) -> None:
+        self.tags: dict[str, str] = {}
+        self.message: str | None = None
+        self.notes: str | None = None
+        self.checkpoint_sha: str | None = None
+
+    def update(self, **changes) -> None:
+        if isinstance(changes.get("tags"), dict):
+            self.tags.update(changes["tags"])
+        if "model_checkpoint_sha256" in changes:
+            self.checkpoint_sha = changes["model_checkpoint_sha256"]
+
+    def fail(self, message: str) -> None:
+        self.message = message
+
+    def complete(self, notes: str | None = None) -> None:
+        self.notes = notes
+
+    def add_artifact(self, *_args, **_kwargs) -> None:
+        return None
+
+
+def test_t16_aef_only_probe_needs_no_lim_checkpoint(tmp_path: Path, monkeypatch) -> None:
+    """Review 2026-12-26 P3: AEF-only probe must not load/require LIM weights."""
+    rows = [
+        _t16_manifest_row(tmp_path, "neiqiu_00000001", "neiqiu_b00_01", "train"),
+        _t16_manifest_row(tmp_path, "neiqiu_00000002", "neiqiu_b00_02", "validation"),
+        _t16_manifest_row(tmp_path, "neiqiu_00000003", "neiqiu_b00_03", "test"),
+    ]
+    manifest = tmp_path / "manifest.jsonl"
+    write_manifest(manifest, [ManifestSample.model_validate(row) for row in rows])
+    summary_path = tmp_path / "derived" / "t16-aef2024" / "summary.json"
+    summary_path.write_text(
+        json.dumps(
+            {
+                "task_id": "T16",
+                "year": 2024,
+                "source_year_verified": 2024,
+                "grid_mode": "fixed64",
+                "aef_size": 64,
+                "tiles": 3,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("AEF_T16_CHECKPOINT", raising=False)
+    monkeypatch.delenv("LIM_CHECKPOINT", raising=False)
+    registry = Registry(ROOT / "configs")
+    request = WorkerRequest(
+        action="probe",
+        run_id="t16-aef-only-probe",
+        task_config_path=registry.task_paths()["T16"].resolve().as_posix(),
+        model_config_path=registry.model_paths()["aef_annual_2024"].resolve().as_posix(),
+        protocol_config_path=(
+            registry.protocol_paths()["aef_t16_only_upernet"].resolve().as_posix()
+        ),
+        manifest_path=manifest.as_posix(),
+        data_root=tmp_path.as_posix(),
+        weights_root=(tmp_path / "weights").as_posix(),
+        cache_root=(tmp_path / "cache").as_posix(),
+        runs_root=(tmp_path / "runs").as_posix(),
+        seed=17,
+    )
+    writer = _T16ProbeWriter()
+    code = runner.probe(request, writer, lambda *_args, **_kwargs: None)
+    assert code == 0, writer.message
+    assert writer.message is None
+    assert writer.notes and "probe passed" in writer.notes
+    assert writer.tags["checkpoint_identity"] == "aef2024_input_identity"
+    assert writer.tags["aef_grid"] == "fixed64"
+    assert writer.checkpoint_sha is not None and len(writer.checkpoint_sha) == 64
+    report = json.loads(
+        (tmp_path / "runs" / request.run_id / "probe_report.json").read_text(encoding="utf-8")
+    )
+    assert report["finite"] is True
+    assert report["logits_shape"][-2:] == [t16.CROP, t16.CROP]

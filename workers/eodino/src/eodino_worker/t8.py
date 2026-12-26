@@ -68,6 +68,7 @@ IGNORE_INDEX = -1
 GSD_M = 4.0
 OFFICIAL_EPOCHS = 50
 OFFICIAL_BATCH_SIZE = 2
+OFFICIAL_NORM_SCENES = 20
 OFFICIAL_LR = 1e-3
 FEATURE_DIM = 4096
 
@@ -303,6 +304,9 @@ def train_t8(
     batch_size = _int_env("EODINO_WORKER_BATCH_SIZE", OFFICIAL_BATCH_SIZE)
     if batch_size <= 0:
         raise ValueError(f"EODINO_WORKER_BATCH_SIZE must be positive, got {batch_size}")
+    norm_scenes = _int_env("EODINO_WORKER_NORM_SCENES", OFFICIAL_NORM_SCENES)
+    if norm_scenes <= 0:
+        raise ValueError(f"EODINO_WORKER_NORM_SCENES must be positive, got {norm_scenes}")
     eval_batch = _int_env("EODINO_WORKER_EVAL_BATCH", 8)
     workers = _int_env("EODINO_WORKER_NUM_WORKERS", 2)
     limit = _int_env("EODINO_WORKER_LIMIT_BATCHES", 0) or None
@@ -325,9 +329,7 @@ def train_t8(
         val_ds.set_chips(val_ds.chips[:eval_limit])
         eval_ds.set_chips(eval_ds.chips[:eval_limit])
     norm_chips = [
-        chip
-        for chip in train_ds.draw(4, VALIDATION_DRAW_SEED)
-        if chip.scene < _int_env("EODINO_WORKER_NORM_SCENES", 20)
+        chip for chip in train_ds.draw(4, VALIDATION_DRAW_SEED) if chip.scene < norm_scenes
     ]
     mean_array, std_array = channel_statistics(train_ds, norm_chips)
     means = torch.tensor(mean_array, device=device).view(1, -1, 1, 1)
@@ -353,7 +355,10 @@ def train_t8(
         trainable_parameters=trainable_params,
         total_parameters=total_params,
     )
-    writer.update_input(preprocessing_id="gf2_train_stats_four_band_eodino_msi")
+    preprocessing_id = "gf2_train_stats_four_band_eodino_msi"
+    if norm_scenes != OFFICIAL_NORM_SCENES:
+        preprocessing_id += f"_norm{norm_scenes}"
+    writer.update_input(preprocessing_id=preprocessing_id)
     host = torch.cuda.get_device_name(0).lower().replace(" ", "-") if device == "cuda" else "cpu"
     writer.update(
         tags={
@@ -369,6 +374,7 @@ def train_t8(
             "backbone_frozen": str(freeze),
             "bands": ",".join(BANDS),
             "wavelengths_nm": ",".join(f"{value:g}" for value in WAVELENGTHS_NM),
+            "normalization_scenes": str(norm_scenes),
             "normalization": f"train-scene mean {mean_array.tolist()} std {std_array.tolist()}",
             "normalization_domain": (
                 "GF-2 16-bit raw DN standardized per channel with train-scene mean/std "
@@ -397,6 +403,11 @@ def train_t8(
             "model_id": model_id,
             "smoke": "yes" if (limit or eval_limit) else "no",
             **({"batch_override": str(batch_size)} if batch_size != OFFICIAL_BATCH_SIZE else {}),
+            **(
+                {"preprocessing_override": f"norm_scenes={norm_scenes}"}
+                if norm_scenes != OFFICIAL_NORM_SCENES
+                else {}
+            ),
         }
     )
 
@@ -566,7 +577,11 @@ def train_t8(
     )
     if limit or eval_limit:
         summary += " [SMOKE]"
-    elif epochs != OFFICIAL_EPOCHS:
+    elif (
+        epochs != OFFICIAL_EPOCHS
+        or batch_size != OFFICIAL_BATCH_SIZE
+        or norm_scenes != OFFICIAL_NORM_SCENES
+    ):
         summary += " [REDUCED-BUDGET]"
     writer.complete(summary)
     emit(request.run_id, "train.metrics", summary)

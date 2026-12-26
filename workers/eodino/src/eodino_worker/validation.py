@@ -16,15 +16,18 @@ from rs_backbone_eval.registry import TaskSpec
 # train and test; this is a documented property of the official split, not a
 # green light for arbitrary leaked manifests (review 2026-12-26 P1).
 T8_OFFICIAL_MANIFEST_SHA256 = "56bfce995f768c80ab600bf3bff95b9b48cd6f650baf1674d7e8235a154b4c85"
+REQUIRED_EO_DINO_SPLITS = ("train", "validation", "test")
 
 
 def audit_eodino_manifest(path: Path, task_spec: TaskSpec) -> TaskManifestAudit:
     """Validate a manifest before any checkpoint or backbone weights are loaded.
 
-    Schema/band/sensor/time/split errors are always rejected. Group leakage is
-    rejected for every task except the pinned official T8 manifest, whose
-    documented train/test footprint overlap is retained and recorded in run
-    tags instead of silently failing all T8 runs.
+    Schema/band/sensor/time/split errors are always rejected. EO-DINO probe and
+    training need all three train/validation/test splits even when the task
+    registry only declares ``train`` as required. Group leakage is rejected for
+    every task except the pinned official T8 manifest, whose documented
+    train/test footprint overlap is retained and recorded in run tags instead
+    of silently failing all T8 runs.
     """
     axis_path = Path(path)
     audit = audit_task_manifest(axis_path, task_spec)
@@ -32,6 +35,12 @@ def audit_eodino_manifest(path: Path, task_spec: TaskSpec) -> TaskManifestAudit:
     if strict_errors:
         raise ValueError(
             f"manifest audit failed with {strict_errors} errors: {audit.all_errors()[:3]}"
+        )
+    missing = [split for split in REQUIRED_EO_DINO_SPLITS if audit.split_counts.get(split, 0) == 0]
+    if missing:
+        raise ValueError(
+            f"manifest audit failed: missing required split(s): {', '.join(missing)} "
+            f"(got {dict(audit.split_counts)})"
         )
     if audit.leakage:
         digest = manifest_sha256(axis_path)

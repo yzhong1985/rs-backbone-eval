@@ -876,7 +876,11 @@ def is_reduced_run(record: RunRecord) -> bool:
     # instead of 1.4k), which the epoch/step counters cannot see. Overrides
     # exist only on the diagnostic path, so their presence alone means the
     # run is not formal.
-    if record.tags.get("epochs_override") or record.tags.get("batch_override"):
+    if (
+        record.tags.get("epochs_override")
+        or record.tags.get("batch_override")
+        or record.tags.get("preprocessing_override")
+    ):
         return True
     # Prefer the structured counter; older workers record it only in tags.
     # Neither path trusts the run's self-declared total_steps_budget, and the

@@ -269,6 +269,11 @@ def validate_aef_summary(
                     f"{summary_path}: source COG identity {source_id} is from AEF "
                     f"year(s) {sorted(years)}, not requested AEF {aef_year}"
                 )
+            if not years and verified_year is None:
+                raise ValueError(
+                    f"{summary_path}: source COG identity {source_id} has no "
+                    "t16-aef<year> marker and the summary records no source_year_verified"
+                )
     source_paths = [str(source) for source in summary.get("source_cogs", [])]
     for source in source_paths:
         years = source_path_years(source)
@@ -285,6 +290,11 @@ def validate_aef_summary(
                 f"{summary_path}: source COG {source} has no t16-aef<year> marker and "
                 "the summary records no source_year_verified"
             )
+    if expected_ids is None and source_ids is None and not source_paths and verified_year is None:
+        raise ValueError(
+            f"{summary_path}: no source year evidence; summary must record "
+            "source_cogs/source_cog_ids with t16-aef<year> markers or source_year_verified"
+        )
     if expected_ids is None and source_paths and all(Path(p).is_file() for p in source_paths):
         # Legacy summaries recorded the logical source paths (possibly through a
         # host symlink alias) without source_cog_ids. Keep the recorded alias
@@ -336,6 +346,7 @@ def preflight_aef_grids(
     year: int = AEF_YEAR,
     source_ids: list[str] | tuple[str, ...] | None = None,
     grid_mode: str = AEF_GRID_FIXED64,
+    source_year_verified: int | None = None,
 ) -> list[str]:
     """Validate every AEF cache's affine/window/year/source before training starts.
 
@@ -372,6 +383,10 @@ def preflight_aef_grids(
                 AEF_SIZE,
                 source_ids=expected,
                 grid_mode=grid_mode,
+                allow_unmarked_sources=(
+                    expected is not None
+                    or (source_year_verified is not None and int(source_year_verified) == int(year))
+                ),
             )
         if expected is None:
             if seen_source is None:
@@ -757,12 +772,14 @@ def train_t16(
             raise FileNotFoundError(f"missing AEF summary {summary_path}")
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         declared_source_ids = validate_aef_summary(summary, summary_path, aef_year, aef_grid)
+        verified_year = summary.get("source_year_verified")
         source_ids = preflight_aef_grids(
             train_rows + val_rows + test_rows,
             data_root,
             aef_year,
             source_ids=declared_source_ids,
             grid_mode=aef_grid,
+            source_year_verified=int(verified_year) if verified_year is not None else None,
         )
         if is_aef_only:
             # There is no model checkpoint for a direct feature probe; record the
