@@ -1,0 +1,17 @@
+protocol_id: eodino_t13_msi_frozen
+# T13 (WHU-OPT-SAR optical, GF-1 R/G/B/NIR 512 px tiles): frozen EO-DINO
+# ViT-L/16 MSI four-band probe matching the whu_b0 baseline recipe (20 epochs,
+# warmup1-cosine, effective batch 8). Diagnostic panel, seed17 first; see
+# docs/design/T13_EO-DINO_MSI冻结探针_预声明_2026-12-26.md.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+seeds: [17]
+learning_rate: 0.001
+epochs: 20
+lr_schedule: warmup1-cosine
+workers: [eodino]
+models: [eodino_vitl16]
+tasks: [T13]

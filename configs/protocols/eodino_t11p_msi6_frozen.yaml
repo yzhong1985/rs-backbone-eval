@@ -1,0 +1,18 @@
+protocol_id: eodino_t11p_msi6_frozen
+# T11P (PASTIS-HD six-band matched pair): frozen EO-DINO ViT-L/16 MSI head on
+# B02/B03/B04/B8A/B11/B12 raw DN, four 2019 frames, temporal-mean tokens,
+# 128 px patch (8x8 tokens), shared 1x1-conv head. 8 epochs lr 3e-3 constant,
+# batch 2 patches, matching the Clay/Prithvi/AnySat T11P raw probe budget.
+# Diagnostic panel, seed17 first; see
+# docs/design/T11P_EO-DINO_MSI六波段冻结探针_预声明_2026-12-26.md.
+regime: frozen_probe
+train_backbone: false
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+seeds: [17]
+learning_rate: 0.003
+epochs: 8
+workers: [eodino]
+models: [eodino_vitl16]
+tasks: [T11P]

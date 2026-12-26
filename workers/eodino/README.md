@@ -6,7 +6,14 @@
 `cf90065a3d1d2b1c367cbda92fd069413d2edf63c8a943d598f620a36b6b1b57`）；
 1.2 GB 权重 `eodino_vitl16.pt` 不入库，通过 `EODINO_CHECKPOINT` 指向。
 
-当前已接：**T8（Five-Billion-Pixels / GF-2）冻结 MSI 四波段探针**。
+当前已接：
+- **T8（Five-Billion-Pixels / GF-2）冻结 MSI 四波段探针**；输入 GF-2 16-bit
+  B/G/R/NIR，波长 480/560/660/830 nm，train-scene per-channel mean/std，
+  `LiteSpatialHead(4096,25)`，50 epoch，seed17 诊断。
+- **T13（WHU-OPT-SAR 光学）冻结 MSI 四波段探针**；输入 uint8 R/G/B/NIR
+  （文件顺序，波长 660/560/480/830 nm），train-fold per-channel z-score，
+  `UPerNetHead([4096],8)`，20 epoch warmup1-cosine，整图幅拼接评测 7 类 mIoU。
+
 
 - `probe`：校验 manifest、checkpoint、torch，用第一块 T8 train chip 做一次
   MSI 前向，落 `probe_report.json`。
@@ -41,3 +48,25 @@ uv run --project workers/eodino --with pytest python -m pytest tests/test_eodino
 
 其余任务（T16 RGB 3-band、T13 4-band、T9/T10 RGB 等）尚未接入；下一步按
 数据可用性与头类型逐个声明协议，复用同一 worker 的 backbone/head 适配。
+
+## T13（WHU-OPT-SAR）
+
+- 协议：`eodino_t13_msi_frozen`（frozen_probe，diagnostic，seed17 首跑，
+  20 epoch，lr 1e-3，warmup1-cosine，有效 batch 8，与 `whu_b0` 同预算）。
+- 数据：T13 manifest `93483483b9a7f8b29ad8896010eebe3b7963a78dd240c4512389a1b7fdfce91e.jsonl`，
+  512×512 tile，4 通道 uint8 R/G/B/NIR；标签 raw//10，0 为 ignore，指标统计 1..7。
+- 头：`UPerNetHead([4096], 8)`；输出 512×512；评测按图幅平均重叠 logits，
+  背景 logit 0 置 -inf。
+- 预声明：`docs/design/T13_EO-DINO_MSI冻结探针_预声明_2026-12-26.md`。
+
+## T11P（PASTIS-HD 六波段）
+
+- 协议：`eodino_t11p_msi6_frozen`（frozen_probe，diagnostic，seed17 首跑，
+  8 epoch，lr 3e-3 常数，batch 2 patch；与 Clay/Prithvi/AnySat T11P raw 探针
+  同预算同读出定义）。
+- 输入：PASTIS-HD `S2_<patch>.npy` 的 B02/B03/B04/B8A/B11/B12（列
+  0/1/2/7/8/9），`select_2019_frames` 取 4 个 2019 时相，train-split 40 patch
+  逐波段 raw DN mean/std；4 帧独立过冻结主干后在 token 空间取平均；1×1 conv
+  头 4096→128→20，上采样到 128×128；void 19 ignore。
+- 头 checkpoint：`head.pt`（仅训练头，冻结主干通过 `EODINO_CHECKPOINT` 重建）。
+- 预声明：`docs/design/T11P_EO-DINO_MSI六波段冻结探针_预声明_2026-12-26.md`。

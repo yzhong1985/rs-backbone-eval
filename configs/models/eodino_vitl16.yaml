@@ -11,5 +11,5 @@ worker_id: eodino
 checkpoint_env: EODINO_CHECKPOINT
 upstream_url: local:~/rs_models/EO-DINO_extracted
 enabled: true
-protocols: [eodino_t8_msi_frozen]
+protocols: [eodino_t8_msi_frozen, eodino_t13_msi_frozen, eodino_t11p_msi6_frozen]
 worker_command: [uv, run, --project, workers/eodino, python, workers/eodino/src/eodino_worker/runner.py]

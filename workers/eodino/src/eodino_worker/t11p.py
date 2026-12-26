@@ -1,0 +1,489 @@
+"""T11P (PASTIS-HD six-band) frozen MSI probe for EO-DINO ViT-L/16.
+
+Matched-pair counterpart to the Clay/Prithvi/AnySat T11P raw probe: PASTIS-HD
+patches at 10 m, six Sentinel-2 bands B02/B03/B04/B8A/B11/B12 (columns
+0/1/2/7/8/9 of the 10-band S2 stack), four 2019 dates selected by the shared
+``select_2019_frames`` rule, 128x128 patches, 20 classes (void 19 ignored).
+
+EO-DINO is single-frame, so each of the four frames passes the frozen
+hierarchical backbone independently (layers 4/11/17/23 -> 4096-d at stride 16,
+8x8 tokens on 128 px) and the token features are averaged over time before the
+shared 1x1-conv head (4096 -> 128 -> 20) and bilinear 128 px readout.  This is
+the same temporal-mean readout definition as the matched-pair probes.
+Normalisation is the PASTIS train-split per-band mean/std over raw DN (fixed
+40-patch sample, seed 17), as in the Prithvi/Clay T11P probes.
+
+The six bands go through EO-DINO's dynamic-wavelength MSI head with
+490/560/665/865/1610/2190 nm; no resizing to 224 (EO-DINO RoPE accepts the
+128 px patch, 8x8 tokens).  ``probe_raw`` recipe: 8 epochs, lr 3e-3, AdamW
+weight_decay 1e-4, effective batch 2 patches, constant LR; validation and test
+are evaluated once after training (no epoch selection), matching the existing
+matched-pair raw probes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import socket
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from rs_backbone_eval.contracts import WorkerRequest
+from rs_backbone_eval.data.datasets.pastis_hd import select_2019_frames
+from rs_backbone_eval.evaluation import to_metric_records
+from rs_backbone_eval.evaluation.groups import GroupedSegmentation
+from rs_backbone_eval.evaluation.segmentation import multiclass_metrics
+from rs_backbone_eval.matrix import (
+    OFFICIAL_TEST_SAMPLES,
+    OFFICIAL_VALIDATION_SAMPLES,
+)
+from rs_backbone_eval.repro import random_init_requested
+from rs_backbone_eval.schedule import build_scheduler, resolve_budget
+from rs_backbone_eval.worker_runtime import RunWriter
+
+from .EODINOModel import build_eodino
+
+TASK_ID = "T11P"
+BANDS = ["BLUE", "GREEN", "RED", "NIR_NARROW", "SWIR_1", "SWIR_2"]
+S2_INDICES = [0, 1, 2, 7, 8, 9]
+MAX_FRAMES = 4
+CHIP = 128
+GRID = CHIP // 16  # 8x8 tokens, 160 m token spacing
+NUM_CLASSES = 20
+IGNORE_INDEX = 19
+VOID_CLASS = 19
+WAVELENGTHS_NM = (490.0, 560.0, 665.0, 865.0, 1610.0, 2190.0)
+FEATURE_DIM = 4096
+OFFICIAL_EPOCHS = 8
+OFFICIAL_LR = 3e-3
+OFFICIAL_BATCH_SIZE = 2
+
+
+def _int_env(name: str, default: int = 0) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def _float_env(name: str, default: float = 0.0) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def _load_manifest(manifest: Path) -> list[dict]:
+    rows: list[dict] = []
+    with Path(manifest).open(encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                rows.append(json.loads(line))
+    return rows
+
+
+def _labels(row: dict, data_root: Path) -> np.ndarray:
+    labels = np.load(data_root / row["label_path"])[0].astype(np.int64)
+    if labels.max(initial=0) >= NUM_CLASSES:
+        raise ValueError(f"{row['sample_id']}: label values outside 0..19")
+    return labels
+
+
+def _frames(row: dict, data_root: Path) -> np.ndarray:
+    """``(T=4, 6, 128, 128)`` float32 raw DN for the four 2019 frames."""
+    aux = row.get("aux_paths") or {}
+    stack_path = aux.get("s2_path") or row["image_paths"][0]
+    dates_source = aux.get("dates_source")
+    if not dates_source:
+        raise ValueError(f"sample {row['sample_id']}: aux_paths has no dates_source")
+    dates = [
+        int(date)
+        for date in json.loads((data_root / dates_source).read_text(encoding="utf-8"))["dates_s2"]
+    ]
+    frames = select_2019_frames(dates, MAX_FRAMES)
+    if len(frames) != MAX_FRAMES:
+        raise ValueError(
+            f"sample {row['sample_id']}: expected {MAX_FRAMES} 2019 frames, got {len(frames)}"
+        )
+    stack = np.load(data_root / stack_path, mmap_mode="r")
+    if stack.shape[1] < len(BANDS) or max(S2_INDICES) >= stack.shape[1]:
+        raise ValueError(f"sample {row['sample_id']}: S2 stack has shape {stack.shape}")
+    return np.asarray(stack[frames][:, S2_INDICES], dtype=np.float32)
+
+
+def channel_statistics(
+    rows: list[dict], data_root: Path, samples: int = 40
+) -> tuple[list[float], list[float]]:
+    """Per-band mean/std of raw DN over a fixed, seeded train sample."""
+    rng = np.random.default_rng(17)
+    chosen = rows if len(rows) <= samples else [rows[i] for i in rng.choice(len(rows), samples)]
+    total = 0.0
+    squares = 0.0
+    pixels = 0
+    for row in chosen:
+        frames = _frames(row, data_root)
+        total += frames.sum(axis=(0, 2, 3), dtype=np.float64)
+        squares += np.square(frames, dtype=np.float64).sum(axis=(0, 2, 3))
+        pixels += frames.shape[0] * frames.shape[2] * frames.shape[3]
+    mean = total / pixels
+    std = np.sqrt(np.maximum(squares / pixels - mean**2, 1e-6))
+    return [float(value) for value in mean], [float(value) for value in std]
+
+
+def build_backbone(checkpoint: Path, *, freeze: bool = True):
+    weights = None if random_init_requested() else str(checkpoint)
+    backbone = build_eodino(weights_path=weights, state_key=None, strict=True)
+    for parameter in backbone.parameters():
+        parameter.requires_grad_(not freeze)
+    backbone.return_hierarchical = True
+    if freeze:
+        backbone.eval()
+    return backbone
+
+
+def build_head(in_channels: int = FEATURE_DIM, hidden: int = 128) -> nn.Module:
+    return nn.Sequential(
+        nn.Conv2d(in_channels, hidden, 1),
+        nn.GroupNorm(8, hidden),
+        nn.GELU(),
+        nn.Conv2d(hidden, NUM_CLASSES, 1),
+    )
+
+
+class EODinoT11P(nn.Module):
+    """Frozen EO-DINO MSI backbone + temporal-mean tokens + 1x1-conv head."""
+
+    def __init__(self, backbone: nn.Module, *, freeze_backbone: bool = True) -> None:
+        super().__init__()
+        self.backbone = backbone
+        self.head = build_head()
+        self.freeze_backbone = freeze_backbone
+        if freeze_backbone:
+            for parameter in self.backbone.parameters():
+                parameter.requires_grad = False
+            self.backbone.eval()
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if self.freeze_backbone:
+            self.backbone.eval()
+        return self
+
+    def encode(self, images: torch.Tensor, waves: torch.Tensor) -> torch.Tensor:
+        """(B,T,6,128,128) normalised -> (B,4096,8,8) temporal-mean tokens."""
+        batch, time, channels, height, width = images.shape
+        flat = images.reshape(batch * time, channels, height, width)
+        flat_waves = waves.unsqueeze(0).expand(batch * time, -1)
+        device_type = images.device.type
+        context = torch.no_grad() if self.freeze_backbone else torch.enable_grad()
+        with (
+            context,
+            torch.autocast(
+                device_type=device_type,
+                dtype=torch.bfloat16,
+                enabled=device_type == "cuda",
+            ),
+        ):
+            tokens = self.backbone(flat, wvs=flat_waves)
+        tokens = tokens.float()
+        count = tokens.shape[1]
+        side = math.isqrt(count)
+        if side * side != count or tokens.shape[2] != FEATURE_DIM:
+            raise ValueError(f"unexpected EO-DINO token shape {tuple(tokens.shape)}")
+        features = tokens.reshape(batch, time, count, FEATURE_DIM).mean(dim=1)
+        return features.transpose(1, 2).reshape(batch, FEATURE_DIM, side, side)
+
+    def forward(self, images: torch.Tensor, waves: torch.Tensor) -> torch.Tensor:
+        features = self.encode(images, waves)
+        logits = self.head(features)
+        return F.interpolate(logits, size=(CHIP, CHIP), mode="bilinear", align_corners=False)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _evaluate(
+    model: EODinoT11P,
+    rows: list[dict],
+    data_root: Path,
+    means: torch.Tensor,
+    stds: torch.Tensor,
+    waves: torch.Tensor,
+    device: str,
+    *,
+    batch_size: int,
+) -> tuple[dict[str, float], dict[str, list[list[int]]]]:
+    collector = GroupedSegmentation(num_classes=NUM_CLASSES, ignore_index=IGNORE_INDEX)
+    model.eval()
+    with torch.inference_mode():
+        for start in range(0, len(rows), batch_size):
+            chunk = rows[start : start + batch_size]
+            images = torch.from_numpy(np.stack([_frames(row, data_root) for row in chunk])).to(
+                device
+            )
+            images = (images - means) / stds
+            labels = np.stack([_labels(row, data_root) for row in chunk])
+            logits = model(images, waves)
+            collector.update(
+                [row["group_id"] for row in chunk],
+                labels,
+                logits.argmax(dim=1).cpu().numpy(),
+            )
+    return multiclass_metrics(collector.global_matrix), collector.group_confusion()
+
+
+def train_t11p(
+    request: WorkerRequest,
+    writer: RunWriter,
+    emit: Callable[..., None],
+    *,
+    protocol,
+    task_spec,
+    checkpoint: Path,
+    model_id: str,
+) -> int:
+    if task_spec.task_id != TASK_ID:
+        raise ValueError(f"eodino T11P worker got task {task_spec.task_id}")
+    epochs, lr, lr_schedule = resolve_budget(
+        protocol,
+        official_epochs=OFFICIAL_EPOCHS,
+        default_lr=OFFICIAL_LR,
+        epochs_override=os.environ.get("EODINO_WORKER_EPOCHS"),
+        lr_override=os.environ.get("EODINO_WORKER_LR"),
+    )
+    device = os.environ.get("EODINO_WORKER_DEVICE") or (
+        "cuda" if torch.cuda.is_available() else "cpu"
+    )
+    batch_size = _int_env("EODINO_WORKER_BATCH_SIZE", OFFICIAL_BATCH_SIZE)
+    eval_limit = _int_env("EODINO_WORKER_EVAL_LIMIT", 0)
+    train_limit = _int_env("EODINO_WORKER_TRAIN_LIMIT", 0)
+    limit = _int_env("EODINO_WORKER_LIMIT_BATCHES", 0) or None
+    smoke = bool(limit or eval_limit or train_limit)
+    freeze = not protocol.train_backbone
+    if not freeze:
+        raise ValueError(
+            "EO-DINO T11P first pass implements the frozen-probe protocol only "
+            f"(train_backbone=false), got {protocol.protocol_id} with train_backbone=true"
+        )
+    run_id, seed = request.run_id, request.seed
+    data_root = Path(request.data_root)
+    manifest = Path(request.manifest_path)
+    rows = _load_manifest(manifest)
+    train_rows = [row for row in rows if row["split"] == "train"]
+    val_rows = [row for row in rows if row["split"] == "validation"]
+    test_rows = [row for row in rows if row["split"] == "test"]
+    if not smoke and (
+        len(val_rows) != OFFICIAL_VALIDATION_SAMPLES[TASK_ID]
+        or len(test_rows) != OFFICIAL_TEST_SAMPLES[TASK_ID]
+        or len(train_rows) < 1200
+    ):
+        raise ValueError(
+            f"T11P formal run needs full folds (>=1200 train / "
+            f"{OFFICIAL_VALIDATION_SAMPLES[TASK_ID]} val / "
+            f"{OFFICIAL_TEST_SAMPLES[TASK_ID]} test), got "
+            f"{len(train_rows)}/{len(val_rows)}/{len(test_rows)}"
+        )
+    if train_limit:
+        train_rows = train_rows[:train_limit]
+    if eval_limit:
+        val_rows = val_rows[:eval_limit]
+        test_rows = test_rows[:eval_limit]
+
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    mean, std = channel_statistics([row for row in rows if row["split"] == "train"], data_root)
+    means = torch.tensor(mean, device=device).view(1, 1, -1, 1, 1)
+    stds = torch.tensor(std, device=device).view(1, 1, -1, 1, 1)
+    waves = torch.tensor(WAVELENGTHS_NM, dtype=torch.float32, device=device)
+
+    backbone = build_backbone(checkpoint, freeze=freeze)
+    model = EODinoT11P(backbone, freeze_backbone=freeze).to(device)
+    head_params = sum(p.numel() for p in model.head.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total_params = sum(p.numel() for p in model.parameters())
+    emit(
+        run_id,
+        "train.prepare",
+        f"EO-DINO T11P (freeze={freeze}): {len(train_rows)} train / "
+        f"{len(val_rows)} val / {len(test_rows)} test patches, head {head_params} params, "
+        f"{NUM_CLASSES} classes, bands {BANDS}, wavelengths_nm {WAVELENGTHS_NM}",
+    )
+    writer.update_training(
+        head_id="conv1x1_eodino_t11p",
+        trainable_parameters=trainable_params,
+        total_parameters=total_params,
+    )
+    writer.update_input(preprocessing_id="pastis_s2_sixband_train_stats_eodino_msi")
+    host = torch.cuda.get_device_name(0).lower().replace(" ", "-") if device == "cuda" else "cpu"
+    writer.update(
+        tags={
+            "host": host,
+            "hostname": socket.gethostname(),
+            "torch": torch.__version__,
+            "device": device,
+            "arm": "B0",
+            "eodino_backbone": "vit_large_patch16",
+            "eodino_head": "msi_dynamic_patchify",
+            "eodino_model_py_sha256": _sha256_file(Path(__file__).with_name("EODINOModel.py")),
+            "feature_dim": str(FEATURE_DIM),
+            "head_parameters": str(head_params),
+            "backbone_frozen": str(freeze),
+            "bands": ",".join(BANDS),
+            "wavelengths_nm": ",".join(f"{value:g}" for value in WAVELENGTHS_NM),
+            "normalization": "PASTIS train-split per-band mean/std (raw DN)",
+            "normalization_mean": ",".join(f"{value:.2f}" for value in mean),
+            "normalization_std": ",".join(f"{value:.2f}" for value in std),
+            "normalization_domain": (
+                "PASTIS S2 raw DN standardised per band with train-split mean/std; "
+                "not remapped to S2 scene reflectance DN"
+            ),
+            "temporal_aggregation": "mean of frozen per-frame 4096-d tokens over 4 x 2019 frames",
+            "token_grid": f"{GRID}x{GRID}",
+            "label_mapping": "0..19 kept; void 19 ignored",
+            "learning_rate": f"{lr:g}",
+            "lr_schedule": lr_schedule or "constant",
+            "epochs_budget": str(epochs),
+            "micro_batch": str(batch_size),
+            "effective_batch_patches": str(batch_size),
+            "checkpoint_identity": "upstream_pretrained",
+            "model_id": model_id,
+            "smoke": "yes" if smoke else "no",
+            "validation_samples_evaluated": str(len(val_rows)),
+            "validation_manifest_samples": str(len(val_rows)),
+            "validation_expected_samples": str(OFFICIAL_VALIDATION_SAMPLES[TASK_ID]),
+            "test_samples_evaluated": str(len(test_rows)),
+            "test_manifest_samples": str(len(test_rows)),
+            "test_expected_samples": str(OFFICIAL_TEST_SAMPLES[TASK_ID]),
+        }
+    )
+
+    criterion = nn.CrossEntropyLoss(ignore_index=IGNORE_INDEX)
+    optimizer = torch.optim.AdamW(model.head.parameters(), lr=lr, weight_decay=1e-4)
+    steps_per_epoch = math.ceil(len(train_rows) / batch_size)
+    if limit:
+        steps_per_epoch = min(steps_per_epoch, limit)
+    scheduler = (
+        build_scheduler(optimizer, epochs * steps_per_epoch, steps_per_epoch)
+        if lr_schedule == "warmup1-cosine"
+        else None
+    )
+    started = time.time()
+    optimizer_steps = 0
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+
+    for epoch in range(epochs):
+        model.train()
+        order = torch.randperm(
+            len(train_rows),
+            generator=torch.Generator().manual_seed(1_000 * seed + epoch),
+        ).tolist()
+        total_loss, steps = 0.0, 0
+        for start in range(0, len(order), batch_size):
+            chunk = [train_rows[i] for i in order[start : start + batch_size]]
+            images = torch.from_numpy(np.stack([_frames(row, data_root) for row in chunk])).to(
+                device
+            )
+            images = (images - means) / stds
+            labels = torch.from_numpy(np.stack([_labels(row, data_root) for row in chunk])).to(
+                device
+            )
+            logits = model(images, waves)
+            loss = criterion(logits.float(), labels)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            if scheduler is not None:
+                scheduler.step()
+            optimizer_steps += 1
+            total_loss += float(loss.detach())
+            steps += 1
+            if limit and steps >= limit:
+                break
+        writer.add_curve("loss", "train", epoch, total_loss / max(steps, 1))
+        emit(
+            run_id,
+            "train.epoch",
+            f"epoch {epoch + 1}/{epochs} loss={total_loss / max(steps, 1):.4f}",
+            progress=(epoch + 1) / epochs,
+        )
+
+    wall = time.time() - started
+    peak_mb = torch.cuda.max_memory_allocated() / (1024**2) if device == "cuda" else 0.0
+    path = writer.run_dir / "head.pt"
+    torch.save(
+        {
+            "state_dict": model.head.state_dict(),
+            "checkpoint_scope": "head_only_frozen_backbone",
+            "head_id": "conv1x1_eodino_t11p",
+            "feature_dim": FEATURE_DIM,
+            "protocol": "eodino_t11p_msi6_frozen",
+        },
+        path,
+    )
+    writer.add_artifact(
+        "checkpoint",
+        "head.pt",
+        "EO-DINO T11P temporal-mean head weights (frozen backbone)",
+    )
+    validation, _ = _evaluate(
+        model, val_rows, data_root, means, stds, waves, device, batch_size=max(batch_size, 2)
+    )
+    test, test_groups = _evaluate(
+        model, test_rows, data_root, means, stds, waves, device, batch_size=max(batch_size, 2)
+    )
+    writer.add_curve("mean_iou", "validation", epochs, validation["mean_iou"])
+    writer.add_metrics(
+        to_metric_records(test, primary_name="mean_iou", direction="maximize", split="test")
+    )
+    writer.add_metrics(
+        to_metric_records(
+            validation,
+            primary_name="mean_iou",
+            direction="maximize",
+            split="validation",
+            primary=False,
+        )
+    )
+    writer.add_confusion(test_groups, NUM_CLASSES)
+    writer.update_training(
+        epochs_completed=epochs,
+        optimizer_steps=optimizer_steps,
+        wall_time_seconds=wall,
+        peak_gpu_memory_mb=peak_mb,
+    )
+    writer.update(
+        tags={
+            "selection": "final_epoch",
+            "selected_epoch": str(epochs),
+            "validation_selection_score": f"{validation['mean_iou']:.4f}",
+            "optimizer_steps": str(optimizer_steps),
+            "peak_gpu_memory_mb": f"{peak_mb:.1f}",
+        }
+    )
+    summary = (
+        f"mean_iou={test['mean_iou']:.4f} macro_f1={test['macro_f1']:.4f} "
+        f"({protocol.protocol_id}, {epochs} epochs, frozen temporal-mean, "
+        f"head {head_params} params, {wall / 60:.1f} min)"
+    )
+    if smoke:
+        summary += " [SMOKE]"
+    elif epochs != OFFICIAL_EPOCHS:
+        summary += " [REDUCED-BUDGET]"
+    writer.complete(summary)
+    emit(run_id, "train.metrics", summary)
+    return 0

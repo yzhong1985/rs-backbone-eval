@@ -28,7 +28,7 @@ from rs_backbone_eval.worker_runtime import RunWriter, emit_event
 if __package__ in (None, ""):  # executed as a plain script
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-TASK_IDS = {"T8"}
+TASK_IDS = {"T8", "T13", "T11P"}
 T8_PROTOCOLS = {
     "eodino_t8_msi_frozen": {
         "head": "lite_spatial_head",
@@ -36,14 +36,30 @@ T8_PROTOCOLS = {
         "head_channels": 4096,
     },
 }
+T13_PROTOCOLS = {
+    "eodino_t13_msi_frozen": {
+        "head": "upernet",
+        "feature_dim": 4096,
+        "head_channels": 4096,
+    },
+}
+T11P_PROTOCOLS = {
+    "eodino_t11p_msi6_frozen": {
+        "head": "conv1x1",
+        "feature_dim": 4096,
+        "head_channels": 4096,
+    },
+}
+
+
+def _load_module(name: str):
+    if __package__ in (None, ""):
+        return __import__(f"eodino_worker.{name}", fromlist=[name])
+    return __import__(f"{__package__}.{name}", fromlist=[name])
 
 
 def _load_t8():
-    if __package__ in (None, ""):
-        from eodino_worker import t8
-    else:
-        from . import t8
-    return t8
+    return _load_module("t8")
 
 
 def emit(
@@ -64,12 +80,12 @@ def probe(request: WorkerRequest, writer: RunWriter, event_log) -> int:
     model_spec: ModelSpec = load_yaml_spec(Path(request.model_config_path), ModelSpec)
     protocol_spec: ProtocolSpec = load_yaml_spec(Path(request.protocol_config_path), ProtocolSpec)
 
-    if task_spec.task_id not in TASK_IDS:
+    if task_spec.task_id != "T8":
         return _fail(
             writer,
             run_id,
             "probe.task",
-            f"eodino worker implements {sorted(TASK_IDS)} only, got {task_spec.task_id}",
+            f"eodino probe currently validates T8 only, got {task_spec.task_id}",
         )
     try:
         validate_model_protocol_pairing(model_spec, protocol_spec)
@@ -80,7 +96,7 @@ def probe(request: WorkerRequest, writer: RunWriter, event_log) -> int:
             writer,
             run_id,
             "probe.protocol",
-            f"eodino worker has no recipe for {protocol_spec.protocol_id}",
+            f"eodino worker has no T8 recipe for {protocol_spec.protocol_id}",
         )
 
     checkpoint_value = os.environ.get(model_spec.checkpoint_env)
@@ -149,12 +165,17 @@ def train_action(request: WorkerRequest, writer: RunWriter, event_log) -> int:
         validate_model_protocol_pairing(model_spec, protocol)
     except ValueError as exc:
         return _fail(writer, run_id, "train.protocol", str(exc))
-    if protocol.protocol_id not in T8_PROTOCOLS:
+    recipes = {
+        "T8": T8_PROTOCOLS,
+        "T13": T13_PROTOCOLS,
+        "T11P": T11P_PROTOCOLS,
+    }[task_spec.task_id]
+    if protocol.protocol_id not in recipes:
         return _fail(
             writer,
             run_id,
             "train.protocol",
-            f"eodino worker has no recipe for {protocol.protocol_id}",
+            f"eodino worker has no {task_spec.task_id} recipe for {protocol.protocol_id}",
         )
     checkpoint_value = os.environ.get(model_spec.checkpoint_env)
     if not checkpoint_value or not Path(checkpoint_value).is_file():
@@ -167,8 +188,30 @@ def train_action(request: WorkerRequest, writer: RunWriter, event_log) -> int:
     checkpoint = Path(checkpoint_value)
     writer.attach_checkpoint(checkpoint)
     try:
-        t8 = _load_t8()
-        return t8.train_t8(
+        if task_spec.task_id == "T8":
+            t8 = _load_t8()
+            return t8.train_t8(
+                request,
+                writer,
+                event_log,
+                protocol=protocol,
+                task_spec=task_spec,
+                checkpoint=checkpoint,
+                model_id=model_spec.model_id,
+            )
+        if task_spec.task_id == "T13":
+            t13 = _load_module("t13")
+            return t13.train_t13(
+                request,
+                writer,
+                event_log,
+                protocol=protocol,
+                task_spec=task_spec,
+                checkpoint=checkpoint,
+                model_id=model_spec.model_id,
+            )
+        t11p = _load_module("t11p")
+        return t11p.train_t11p(
             request,
             writer,
             event_log,
