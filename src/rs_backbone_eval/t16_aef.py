@@ -19,9 +19,11 @@ script must not import torch/rasterio for metadata checks.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -294,3 +296,38 @@ def validate_t16_aef_grid(
             "re-extract with scripts/t16_aef_extract.py"
         )
     return got_ids
+
+
+def aef_input_identity(
+    summary: Mapping[str, Any],
+    source_ids: Iterable[str] | None = None,
+) -> str:
+    """Stable SHA-256 identity of the AEF cache *input* (review 2026-12-26 P2).
+
+    ``summary.json`` also records extraction bookkeeping (``seconds``,
+    ``new_tiles``, ...). Hashing the whole file made the experimental-condition
+    key change when two extractions of identical inputs merely took a different
+    amount of time. The grouping identity is instead built from the declared
+    source year/grid/size, the resolved source COG identities and the tile
+    count; timing and derived statistics never enter it.
+    """
+    raw_ids = source_ids if source_ids is not None else summary.get("source_cog_ids")
+    if raw_ids is None:
+        raw_ids = summary.get("source_cogs") or []
+    ids = sorted(str(value) for value in raw_ids)
+    if not ids:
+        raise ValueError("AEF input identity requires at least one source COG identity")
+    tiles = summary.get("tiles")
+    if isinstance(tiles, bool) or not isinstance(tiles, int):
+        tiles = None
+    payload = {
+        "task_id": str(summary.get("task_id") or "T16"),
+        "year": int(summary["year"]),
+        "source_year_verified": summary.get("source_year_verified"),
+        "grid_mode": str(summary.get("grid_mode") or AEF_GRID_FIXED64),
+        "aef_size": summary.get("aef_size"),
+        "source_cog_ids": ids,
+        "tiles": tiles,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

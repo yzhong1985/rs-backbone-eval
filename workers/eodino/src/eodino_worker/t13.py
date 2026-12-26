@@ -49,6 +49,7 @@ from rs_backbone_eval.selection import BestCheckpoint, validation_every
 from rs_backbone_eval.worker_runtime import RunWriter
 
 from .EODINOModel import build_eodino
+from .validation import audit_eodino_manifest
 
 TASK_ID = "T13"
 BANDS = ["RED", "GREEN", "BLUE", "NIR_BROAD"]
@@ -253,6 +254,8 @@ def score_sheets(
             chunk = tiles[start : start + batch]
             image = torch.from_numpy(np.stack([read_image(data_root, r) for r in chunk]))
             logits = predict(image).float().cpu().numpy()
+            if not np.isfinite(logits).all():
+                raise RuntimeError("non-finite evaluation logits; refusing to score")
             for row, tile_logits in zip(chunk, logits, strict=True):
                 x, y, w, h = (int(v) for v in row["window"])
                 canvas[:, y : y + h, x : x + w] += tile_logits
@@ -264,6 +267,8 @@ def score_sheets(
         collector.update(key, label, prediction, ignore_index=IGNORE_INDEX)
     metrics = multiclass_metrics(collector.combined())
     metrics["uncovered_pixels"] = float(uncovered)
+    if not all(math.isfinite(float(value)) for value in metrics.values()):
+        raise RuntimeError(f"non-finite evaluation metrics: {metrics}")
     return metrics, collector.to_json()
 
 
@@ -317,6 +322,7 @@ def train_t13(
     run_id, seed = request.run_id, request.seed
     data_root = Path(request.data_root)
     manifest = Path(request.manifest_path)
+    audit = audit_eodino_manifest(manifest, task_spec)
 
     train_rows = load_rows(manifest, "train")
     val_rows = load_rows(manifest, "validation")
@@ -384,6 +390,8 @@ def train_t13(
             "grad_accum": str(accumulation),
             "effective_batch": str(EFFECTIVE_BATCH),
             "checkpoint_identity": "upstream_pretrained",
+            "manifest_samples": str(audit.sample_count),
+            "manifest_leakage_groups": str(len(audit.leakage)),
             "model_id": model_id,
             "smoke": "yes" if smoke else "no",
         }
@@ -445,7 +453,11 @@ def train_t13(
         for batch in loader:
             labels = batch["label"].to(device, non_blocking=True)
             logits = forward_logits(batch["image"])
+            if not torch.isfinite(logits).all():
+                raise RuntimeError("non-finite training logits; refusing to continue")
             loss = criterion(logits.float(), labels)
+            if not torch.isfinite(loss):
+                raise RuntimeError("non-finite training loss; refusing to continue")
             (loss / accumulation).backward()
             pending += 1
             pending_loss += float(loss.detach())
@@ -482,6 +494,15 @@ def train_t13(
             if device == "cuda":
                 torch.cuda.empty_cache()
 
+    if optimizer_steps == 0:
+        raise RuntimeError(
+            "no valid optimizer updates: accumulation never completed a step "
+            "or every training batch had only ignored labels"
+        )
+    if best.state is None or not math.isfinite(best.score):
+        raise RuntimeError(
+            "no finite validation selection result; refusing to save or evaluate the model"
+        )
     wall = time.time() - started
     peak_mb = torch.cuda.max_memory_allocated() / (1024**2) if device == "cuda" else 0.0
     if best.state is not None:

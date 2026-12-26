@@ -51,6 +51,7 @@ from rs_backbone_eval.schedule import build_scheduler, resolve_budget
 from rs_backbone_eval.worker_runtime import RunWriter
 
 from .EODINOModel import build_eodino
+from .validation import audit_eodino_manifest
 
 TASK_ID = "T11P"
 BANDS = ["BLUE", "GREEN", "RED", "NIR_NARROW", "SWIR_1", "SWIR_2"]
@@ -238,12 +239,17 @@ def _evaluate(
             images = (images - means) / stds
             labels = np.stack([_labels(row, data_root) for row in chunk])
             logits = model(images, waves)
+            if not torch.isfinite(logits).all():
+                raise RuntimeError("non-finite evaluation logits; refusing to score")
             collector.update(
                 [row["group_id"] for row in chunk],
                 labels,
                 logits.argmax(dim=1).cpu().numpy(),
             )
-    return multiclass_metrics(collector.global_matrix), collector.group_confusion()
+    metrics = multiclass_metrics(collector.global_matrix)
+    if not all(math.isfinite(float(value)) for value in metrics.values()):
+        raise RuntimeError(f"non-finite evaluation metrics: {metrics}")
+    return metrics, collector.group_confusion()
 
 
 def train_t11p(
@@ -269,6 +275,8 @@ def train_t11p(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
     batch_size = _int_env("EODINO_WORKER_BATCH_SIZE", OFFICIAL_BATCH_SIZE)
+    if batch_size <= 0:
+        raise ValueError(f"EODINO_WORKER_BATCH_SIZE must be positive, got {batch_size}")
     eval_limit = _int_env("EODINO_WORKER_EVAL_LIMIT", 0)
     train_limit = _int_env("EODINO_WORKER_TRAIN_LIMIT", 0)
     limit = _int_env("EODINO_WORKER_LIMIT_BATCHES", 0) or None
@@ -282,6 +290,7 @@ def train_t11p(
     run_id, seed = request.run_id, request.seed
     data_root = Path(request.data_root)
     manifest = Path(request.manifest_path)
+    audit = audit_eodino_manifest(manifest, task_spec)
     rows = _load_manifest(manifest)
     train_rows = [row for row in rows if row["split"] == "train"]
     val_rows = [row for row in rows if row["split"] == "validation"]
@@ -360,8 +369,11 @@ def train_t11p(
             "micro_batch": str(batch_size),
             "effective_batch_patches": str(batch_size),
             "checkpoint_identity": "upstream_pretrained",
+            "manifest_samples": str(audit.sample_count),
+            "manifest_leakage_groups": str(len(audit.leakage)),
             "model_id": model_id,
             "smoke": "yes" if smoke else "no",
+            **({"batch_override": str(batch_size)} if batch_size != OFFICIAL_BATCH_SIZE else {}),
             "validation_samples_evaluated": str(len(val_rows)),
             "validation_manifest_samples": str(len(val_rows)),
             "validation_expected_samples": str(OFFICIAL_VALIDATION_SAMPLES[TASK_ID]),
@@ -403,7 +415,11 @@ def train_t11p(
                 device
             )
             logits = model(images, waves)
+            if not torch.isfinite(logits).all():
+                raise RuntimeError("non-finite training logits; refusing to continue")
             loss = criterion(logits.float(), labels)
+            if not torch.isfinite(loss):
+                raise RuntimeError("non-finite training loss; refusing to continue")
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
@@ -422,6 +438,10 @@ def train_t11p(
             progress=(epoch + 1) / epochs,
         )
 
+    if optimizer_steps == 0:
+        raise RuntimeError(
+            "no valid optimizer updates: every training batch contained only ignored labels"
+        )
     wall = time.time() - started
     peak_mb = torch.cuda.max_memory_allocated() / (1024**2) if device == "cuda" else 0.0
     path = writer.run_dir / "head.pt"
@@ -446,6 +466,10 @@ def train_t11p(
     test, test_groups = _evaluate(
         model, test_rows, data_root, means, stds, waves, device, batch_size=max(batch_size, 2)
     )
+    if not (
+        math.isfinite(float(validation["mean_iou"])) and math.isfinite(float(test["mean_iou"]))
+    ):
+        raise RuntimeError("non-finite validation/test selection result; refusing to complete")
     writer.add_curve("mean_iou", "validation", epochs, validation["mean_iou"])
     writer.add_metrics(
         to_metric_records(test, primary_name="mean_iou", direction="maximize", split="test")

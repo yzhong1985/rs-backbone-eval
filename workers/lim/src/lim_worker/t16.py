@@ -55,6 +55,7 @@ from rs_backbone_eval.selection import BestCheckpoint, validation_every
 from rs_backbone_eval.t16_aef import (
     AEF_GRID_FIXED64,
     AEF_GRID_NATIVE10M,
+    aef_input_identity,
     source_path_years,
     validate_t16_aef_grid,
 )
@@ -765,8 +766,10 @@ def train_t16(
         )
         if is_aef_only:
             # There is no model checkpoint for a direct feature probe; record the
-            # validated AEF cache summary as the upstream feature-product identity.
-            writer.update(model_checkpoint_sha256=_file_sha256(summary_path))
+            # stable validated AEF input identity as the upstream feature-product
+            # identity (review 2026-12-26 P2: extraction timing is not part of it).
+            aef_identity = aef_input_identity(summary, source_ids=source_ids)
+            writer.update(model_checkpoint_sha256=aef_identity)
 
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -888,7 +891,8 @@ def train_t16(
         tags["aef_grid"] = aef_grid
         if is_aef_only:
             tags["aef_head"] = "upernet_single_level"
-            tags["checkpoint_identity"] = "aef2024_summary_json_sha256"
+            tags["checkpoint_identity"] = "aef2024_input_identity"
+            tags["aef_input_sha256"] = aef_identity
         else:
             tags["aef_levels"] = ",".join(str(level) for level in deep_levels)
     if ft:

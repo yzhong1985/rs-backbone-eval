@@ -20,6 +20,7 @@ import hashlib
 import io
 import json
 import os
+import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -52,6 +53,7 @@ from rs_backbone_eval.gf2_chips import (
     load_split,
     sample_oriented,
 )
+from rs_backbone_eval.repro import random_init_requested
 from rs_backbone_eval.schedule import build_scheduler
 
 from .arms import AEF_DIM, ArmModel, decode_aef
@@ -307,6 +309,46 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def runtime_provenance() -> dict[str, str]:
+    """Training/evaluation host + device tags (review 2026-12-26 P2)."""
+    if torch.cuda.is_available():
+        host = torch.cuda.get_device_name(0).lower().replace(" ", "-")
+        device = "cuda"
+    else:
+        host, device = "cpu", "cpu"
+    return {
+        "device": device,
+        "host": host,
+        "hostname": socket.gethostname(),
+        "torch": torch.__version__,
+    }
+
+
+def initial_checkpoint_sha(writer, checkpoint: Path) -> str:
+    """The loaded upstream LIM checkpoint identity, before ``best.pt`` replaces it."""
+    record = getattr(writer, "record", None)
+    digest = getattr(record, "model_checkpoint_sha256", None)
+    return str(digest) if digest else _sha256_file(checkpoint)
+
+
+def inherited_provenance(tags: dict) -> dict[str, str]:
+    """Carry the training condition tags onto a locked-evaluate record.
+
+    Missing legacy tags stay missing (instead of being filled with the current
+    evaluation host), so an old training record and its evaluate record keep
+    sharing the same variant key while new records separate machines.
+    """
+    provenance: dict[str, str] = {"init": str(tags.get("init") or "pretrained")}
+    for key in ("host", "hostname", "device", "torch"):
+        value = tags.get(key)
+        if value:
+            provenance[key] = str(value)
+    init_sha = tags.get("init_checkpoint_sha256") or tags.get("pretrained_checkpoint_sha256")
+    if init_sha:
+        provenance["init_checkpoint_sha256"] = str(init_sha)
+    return provenance
 
 
 LABEL_LIST_ENV = "RS_EVAL_T8_LABEL_LIST"
@@ -1449,6 +1491,19 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
             model_id=model_id,
         )
     run_id = request.run_id
+    if random_init_requested():
+        raise ValueError(
+            "LIM T8 loads the pretrained LIM encoder; RS_EVAL_INIT=random is not supported"
+        )
+    provenance = runtime_provenance()
+    init_sha = initial_checkpoint_sha(writer, checkpoint)
+    writer.update(
+        tags={
+            **provenance,
+            "init": "pretrained",
+            "init_checkpoint_sha256": init_sha,
+        }
+    )
     smoke_epochs = os.environ.get("LIM_WORKER_EPOCHS", "")
     epochs = _int_env("LIM_WORKER_EPOCHS", protocol.epochs or 0)
     micro = _int_env("LIM_WORKER_MICRO_BATCH", 2)
@@ -1548,6 +1603,9 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
     )
     writer.update(
         tags={
+            **provenance,
+            "init": "pretrained",
+            "init_checkpoint_sha256": init_sha,
             "selection": "best_validation_mean_iou",
             "selected_epoch": str(summary["best_epoch"]),
             "lr_schedule": protocol.lr_schedule or "constant",
@@ -1889,6 +1947,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     smoke = bool(os.environ.get("LIM_WORKER_LIMIT_SCENES"))
     writer.update(
         tags={
+            **inherited_provenance(tags),
             "test_evaluated": "yes",
             "checkpoint_identity": "trained_best_pt",
             "train_run": train_run,

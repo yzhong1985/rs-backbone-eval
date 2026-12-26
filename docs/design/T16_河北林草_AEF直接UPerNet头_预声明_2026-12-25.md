@@ -19,7 +19,7 @@
 
 ## 协议、轨道与配方
 
-- 新增 model `aef_annual_2024`：`AEF Annual Embedding (2024, T16 direct probe)`；无外部权重，run 的 `model_checkpoint_sha256` 记录校验后的 AEF `summary.json` SHA-256（tag 注明 `checkpoint_identity=aef2024_summary_json_sha256`）。
+- 新增 model `aef_annual_2024`：`AEF Annual Embedding (2024, T16 direct probe)`；无外部权重，run 的 `model_checkpoint_sha256` 记录校验后的 AEF 输入稳定标识（`year`/`grid_mode`/`aef_size`/`source_cog_ids`/`tiles` 的规范 JSON SHA-256；不含提取耗时等记账字段，tag 注明 `checkpoint_identity=aef2024_input_identity` 与 `aef_input_sha256`；review 2026-12-26 P2 修正）。
 - 新增 protocol `aef_t16_only_upernet`：
   - `regime: frozen_probe`，`train_backbone: false`，`train_head: true`，`train_input_adapter: false`；
   - `aef_year: 2024`，`aef_grid: fixed64`（本档只支持固定 64 格；native10m 另议）；

@@ -57,6 +57,7 @@ from rs_backbone_eval.selection import BestCheckpoint, validation_every
 from rs_backbone_eval.worker_runtime import RunWriter
 
 from .EODINOModel import EODINO, build_eodino
+from .validation import audit_eodino_manifest
 
 BANDS = ["BLUE", "GREEN", "RED", "NIR_BROAD"]
 # GF-2 PMS spectral centres (µm -> nm); the MSI head uses these only to select
@@ -254,12 +255,17 @@ def _evaluate(
             labels = batch["label"].numpy()
             batch_waves = waves.expand(images.shape[0], -1)
             logits = model(images, batch_waves)
+            if not torch.isfinite(logits).all():
+                raise RuntimeError("non-finite evaluation logits; refusing to score")
             collector.update(
                 list(batch["group"]),
                 labels,
                 logits.argmax(dim=1).cpu().numpy(),
             )
-    return multiclass_metrics(collector.global_matrix), collector.group_confusion()
+    metrics = multiclass_metrics(collector.global_matrix)
+    if not all(math.isfinite(float(value)) for value in metrics.values()):
+        raise RuntimeError(f"non-finite evaluation metrics: {metrics}")
+    return metrics, collector.group_confusion()
 
 
 def _sha256_file(path: Path) -> str:
@@ -295,6 +301,8 @@ def train_t8(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
     batch_size = _int_env("EODINO_WORKER_BATCH_SIZE", OFFICIAL_BATCH_SIZE)
+    if batch_size <= 0:
+        raise ValueError(f"EODINO_WORKER_BATCH_SIZE must be positive, got {batch_size}")
     eval_batch = _int_env("EODINO_WORKER_EVAL_BATCH", 8)
     workers = _int_env("EODINO_WORKER_NUM_WORKERS", 2)
     limit = _int_env("EODINO_WORKER_LIMIT_BATCHES", 0) or None
@@ -307,6 +315,7 @@ def train_t8(
         )
 
     manifest = Path(request.manifest_path)
+    audit = audit_eodino_manifest(manifest, task_spec)
     train_ds = split_chips(manifest, "train")
     val_ds = split_chips(manifest, "validation")
     val_ds.set_chips(val_ds.draw(VALIDATION_CHIPS_PER_SCENE, VALIDATION_DRAW_SEED))
@@ -383,8 +392,11 @@ def train_t8(
             "eval_batch": str(eval_batch),
             "chip_reader": "tifffile_memmap_yxs_slice (fallback: rasterio window)",
             "checkpoint_identity": "upstream_pretrained",
+            "manifest_samples": str(audit.sample_count),
+            "manifest_leakage_groups": str(len(audit.leakage)),
             "model_id": model_id,
             "smoke": "yes" if (limit or eval_limit) else "no",
+            **({"batch_override": str(batch_size)} if batch_size != OFFICIAL_BATCH_SIZE else {}),
         }
     )
 
@@ -420,7 +432,11 @@ def train_t8(
             if int((labels != IGNORE_INDEX).sum()) == 0:
                 continue
             logits = model(images, waves.expand(images.shape[0], -1))
+            if not torch.isfinite(logits).all():
+                raise RuntimeError("non-finite training logits; refusing to continue")
             loss = criterion(logits.float(), labels)
+            if not torch.isfinite(loss):
+                raise RuntimeError("non-finite training loss; refusing to continue")
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
@@ -456,6 +472,14 @@ def train_t8(
             if device == "cuda":
                 torch.cuda.empty_cache()
 
+    if optimizer_steps == 0:
+        raise RuntimeError(
+            "no valid optimizer updates: every training batch contained only ignored labels"
+        )
+    if best.state is None or not math.isfinite(best.score):
+        raise RuntimeError(
+            "no finite validation selection result; refusing to save or evaluate the model"
+        )
     wall = time.time() - started
     peak_mb = torch.cuda.max_memory_allocated() / (1024**2) if device == "cuda" else 0.0
     if best.state is not None:

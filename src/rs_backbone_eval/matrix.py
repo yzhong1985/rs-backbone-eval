@@ -724,12 +724,17 @@ def checkpoint_is_run_artifact(record: RunRecord) -> bool:
 def condition_checkpoint(record: RunRecord) -> str:
     """Checkpoint identity that belongs to a grouping key.
 
-    Only ignore a hash that identifies a run-produced checkpoint (LIM T8's
-    validation-selected ``best.pt``); keep upstream pretrained weights as an
-    experimental condition axis so records with different loaded weights never
-    share a cell (review 2026-12-24/25 P2).
+    Ignore a hash that identifies a run-produced checkpoint (LIM T8's
+    validation-selected ``best.pt``), but keep the *initial* upstream weight
+    identity when the worker records it (review 2026-12-26 P2) and keep
+    upstream pretrained weights as an experimental condition axis so records
+    with different loaded weights never share a cell (review 2026-12-24/25 P2).
     """
     if checkpoint_is_run_artifact(record):
+        for key in ("init_checkpoint_sha256", "pretrained_checkpoint_sha256"):
+            value = str(record.tags.get(key) or "").strip()
+            if value:
+                return value
         return "-"
     return record.model_checkpoint_sha256 or "-"
 

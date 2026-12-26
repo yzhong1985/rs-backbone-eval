@@ -62,6 +62,10 @@ def _load_t8():
     return _load_module("t8")
 
 
+def _audit_manifest(path: Path, task_spec: TaskSpec):
+    return _load_module("validation").audit_eodino_manifest(path, task_spec)
+
+
 def emit(
     run_id: str, event: str, message: str, level: str = "info", progress: float | None = None
 ) -> None:
@@ -98,6 +102,16 @@ def probe(request: WorkerRequest, writer: RunWriter, event_log) -> int:
             "probe.protocol",
             f"eodino worker has no T8 recipe for {protocol_spec.protocol_id}",
         )
+    try:
+        audit = _audit_manifest(Path(request.manifest_path), task_spec)
+    except Exception as exc:  # noqa: BLE001 - probe must report manifest failures
+        return _fail(writer, run_id, "probe.manifest", str(exc))
+    writer.update(
+        tags={
+            "manifest_samples": str(audit.sample_count),
+            "manifest_leakage_groups": str(len(audit.leakage)),
+        }
+    )
 
     checkpoint_value = os.environ.get(model_spec.checkpoint_env)
     if not checkpoint_value or not Path(checkpoint_value).is_file():
@@ -128,6 +142,13 @@ def probe(request: WorkerRequest, writer: RunWriter, event_log) -> int:
         json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     writer.add_artifact("report", "probe_report.json", "EO-DINO T8 probe report")
+    if not report["finite"]:
+        return _fail(
+            writer,
+            run_id,
+            "probe.forward",
+            f"non-finite EO-DINO logits on {report['sample_id']} (shape {report['logits_shape']})",
+        )
     writer.update(
         tags={
             "device": device,
@@ -186,6 +207,16 @@ def train_action(request: WorkerRequest, writer: RunWriter, event_log) -> int:
             f"checkpoint missing via {model_spec.checkpoint_env}: {checkpoint_value}",
         )
     checkpoint = Path(checkpoint_value)
+    try:
+        audit = _audit_manifest(Path(request.manifest_path), task_spec)
+    except Exception as exc:  # noqa: BLE001 - manifest is validated before loading weights
+        return _fail(writer, run_id, "train.manifest", str(exc))
+    writer.update(
+        tags={
+            "manifest_samples": str(audit.sample_count),
+            "manifest_leakage_groups": str(len(audit.leakage)),
+        }
+    )
     writer.attach_checkpoint(checkpoint)
     try:
         if task_spec.task_id == "T8":

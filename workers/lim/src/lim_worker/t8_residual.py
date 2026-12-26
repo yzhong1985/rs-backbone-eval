@@ -36,6 +36,7 @@ from rs_backbone_eval.gf2_chips import (
     VALIDATION_DRAW_SEED,
     epoch_seed,
 )
+from rs_backbone_eval.repro import random_init_requested
 from rs_backbone_eval.schedule import build_scheduler
 
 from .arms import AEF_DIM, ArmModel, decode_aef
@@ -54,8 +55,10 @@ from .t8 import (
     embedding_pool,
     embedding_root,
     embedding_source,
+    inherited_provenance,
     normalise,
     requires_aef_fingerprint,
+    runtime_provenance,
 )
 
 
@@ -373,6 +376,21 @@ def train_t8_residual_run(request, writer, emit, *, protocol, task_spec, model_i
         manifest_path=Path(request.manifest_path),
         config_root=Path(request.task_config_path).parents[1],
     )
+    if random_init_requested():
+        raise ValueError(
+            "LIM T8 residual rebuilds its pretrained base; RS_EVAL_INIT=random is not supported"
+        )
+    base_tags = (base_record or {}).get("tags") or {}
+    provenance = runtime_provenance()
+    init_sha = str(
+        base_tags.get("init_checkpoint_sha256")
+        or base_tags.get("pretrained_checkpoint_sha256")
+        or ""
+    )
+    init_tags = {"init": str(base_tags.get("init") or "pretrained")}
+    if init_sha:
+        init_tags["init_checkpoint_sha256"] = init_sha
+    writer.update(tags={**provenance, **init_tags})
     epochs = _int_env("LIM_WORKER_EPOCHS", protocol.epochs or 0)
     micro = _int_env("LIM_WORKER_MICRO_BATCH", 2)
     workers = _int_env("LIM_WORKER_NUM_WORKERS", 6)
@@ -567,6 +585,8 @@ def train_t8_residual_run(request, writer, emit, *, protocol, task_spec, model_i
     )
     writer.update(
         tags={
+            **provenance,
+            **init_tags,
             "selection": "best_validation_mean_iou",
             "selected_epoch": str(best_epoch),
             "lr_schedule": protocol.lr_schedule or "constant",
@@ -810,6 +830,7 @@ def evaluate_t8_residual_run(request, writer, emit, *, protocol, task_spec, mode
     smoke = bool(os.environ.get("LIM_WORKER_LIMIT_SCENES"))
     writer.update(
         tags={
+            **inherited_provenance(tags),
             "test_evaluated": "yes",
             "checkpoint_identity": "trained_best_pt",
             "train_run": train_run,

@@ -1,0 +1,340 @@
+"""EO-DINO review 2026-12-26 regressions (worker env with torch)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+pytest.importorskip("torch")
+import torch  # noqa: E402
+from eodino_worker import runner, t8  # noqa: E402
+from torch import nn  # noqa: E402
+
+from rs_backbone_eval.contracts import ManifestSample, WorkerRequest  # noqa: E402
+from rs_backbone_eval.data.manifest import write_manifest  # noqa: E402
+from rs_backbone_eval.registry import Registry  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _task(task_id: str):
+    return next(t for t in Registry(ROOT / "configs").tasks() if t.task_id == task_id)
+
+
+def _row(task, sample_id: str, group_id: str, split: str) -> ManifestSample:
+    return ManifestSample.model_validate(
+        {
+            "task_id": task.task_id,
+            "sample_id": sample_id,
+            "group_id": group_id,
+            "split": split,
+            "image_paths": ["image.tif"],
+            "label_path": "label.tif",
+            "sensor": task.sensor,
+            "bands": list(task.bands),
+            "timestamps": ["2020-01-01"] * task.time_steps,
+            "temporal_mask": [True] * task.time_steps,
+            "gsd_m": 4.0,
+            "checksum": "a" * 64,
+        }
+    )
+
+
+def _valid_t8_manifest(tmp_path: Path) -> Path:
+    task = _task("T8")
+    manifest = tmp_path / "t8-valid.jsonl"
+    write_manifest(
+        manifest,
+        [
+            _row(task, "a", "scene-a", "train"),
+            _row(task, "b", "scene-b", "validation"),
+            _row(task, "c", "scene-c", "test"),
+        ],
+    )
+    return manifest
+
+
+def _leaked_manifest(tmp_path: Path, task_id: str) -> Path:
+    task = _task(task_id)
+    manifest = tmp_path / f"{task_id}-leaked.jsonl"
+    write_manifest(
+        manifest,
+        [
+            _row(task, "a", "scene-leak", "train"),
+            _row(task, "b", "scene-leak", "validation"),
+            _row(task, "c", "scene-leak", "test"),
+        ],
+    )
+    return manifest
+
+
+def _request(
+    tmp_path: Path,
+    *,
+    task_id: str,
+    protocol_id: str,
+    manifest: Path,
+    action: str = "train",
+) -> WorkerRequest:
+    registry = Registry(ROOT / "configs")
+    return WorkerRequest(
+        action=action,
+        run_id=f"review-{task_id}-{action}",
+        task_config_path=registry.task_paths()[task_id].resolve().as_posix(),
+        model_config_path=registry.model_paths()["eodino_vitl16"].resolve().as_posix(),
+        protocol_config_path=registry.protocol_paths()[protocol_id].resolve().as_posix(),
+        manifest_path=manifest.as_posix(),
+        data_root=tmp_path.as_posix(),
+        weights_root=(tmp_path / "weights").as_posix(),
+        cache_root=(tmp_path / "cache").as_posix(),
+        runs_root=(tmp_path / "runs").as_posix(),
+        seed=17,
+    )
+
+
+class _AuditWriter:
+    def __init__(self) -> None:
+        self.message: str | None = None
+        self.tags: dict[str, str] = {}
+        self.notes: str | None = None
+
+    def update(self, **changes) -> None:
+        if isinstance(changes.get("tags"), dict):
+            self.tags.update(changes["tags"])
+
+    def fail(self, message: str) -> None:
+        self.message = message
+
+    def complete(self, notes: str | None = None) -> None:
+        self.notes = notes
+
+    def add_artifact(self, *_args, **_kwargs) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    ("task_id", "protocol_id"),
+    [
+        ("T8", "eodino_t8_msi_frozen"),
+        ("T13", "eodino_t13_msi_frozen"),
+        ("T11P", "eodino_t11p_msi6_frozen"),
+    ],
+)
+def test_training_rejects_leaked_manifest_before_loading_weights(
+    tmp_path: Path, monkeypatch, task_id: str, protocol_id: str
+) -> None:
+    manifest = _leaked_manifest(tmp_path, task_id)
+    checkpoint = tmp_path / "dummy.pt"
+    checkpoint.write_bytes(b"weights")
+    monkeypatch.setenv("EODINO_CHECKPOINT", str(checkpoint))
+    request = _request(tmp_path, task_id=task_id, protocol_id=protocol_id, manifest=manifest)
+    writer = _AuditWriter()
+    code = runner.train_action(request, writer, lambda *_args, **_kwargs: None)
+    assert code == 1
+    assert writer.message is not None
+    assert "manifest audit failed" in writer.message
+    assert "leaked split" in writer.message
+
+
+def test_probe_rejects_leaked_manifest_before_loading_weights(tmp_path: Path, monkeypatch) -> None:
+    manifest = _leaked_manifest(tmp_path, "T8")
+    checkpoint = tmp_path / "dummy.pt"
+    checkpoint.write_bytes(b"weights")
+    monkeypatch.setenv("EODINO_CHECKPOINT", str(checkpoint))
+    request = _request(
+        tmp_path,
+        task_id="T8",
+        protocol_id="eodino_t8_msi_frozen",
+        manifest=manifest,
+        action="probe",
+    )
+
+    def _loaded(*_args, **_kwargs):
+        raise AssertionError("weights must not be loaded before the manifest audit")
+
+    monkeypatch.setattr(t8, "build_backbone", _loaded)
+    writer = _AuditWriter()
+    code = runner.probe(request, writer, lambda *_args, **_kwargs: None)
+    assert code == 1
+    assert writer.message is not None
+    assert "manifest audit failed" in writer.message
+
+
+def test_probe_rejects_non_finite_logits(tmp_path: Path, monkeypatch) -> None:
+    manifest = _valid_t8_manifest(tmp_path)
+    checkpoint = tmp_path / "dummy.pt"
+    checkpoint.write_bytes(b"weights")
+    monkeypatch.setenv("EODINO_CHECKPOINT", str(checkpoint))
+    request = _request(
+        tmp_path,
+        task_id="T8",
+        protocol_id="eodino_t8_msi_frozen",
+        manifest=manifest,
+        action="probe",
+    )
+    run_dir = Path(request.runs_root) / request.run_id
+    run_dir.mkdir(parents=True)
+    fake_t8 = SimpleNamespace(
+        BANDS=t8.BANDS,
+        WAVELENGTHS_NM=t8.WAVELENGTHS_NM,
+        build_backbone=lambda *_a, **_k: object(),
+        build_model=lambda *_a, **_k: SimpleNamespace(to=lambda _device: object()),
+        read_probe_chip=lambda _manifest: ("sample", np.zeros((4, 224, 224), dtype=np.float32)),
+        run_probe=lambda *_a, **_k: {
+            "sample_id": "sample",
+            "bands": t8.BANDS,
+            "wavelengths_nm": list(t8.WAVELENGTHS_NM),
+            "chip_shape": [1, 4, 224, 224],
+            "logits_shape": [1, 25, 224, 224],
+            "finite": False,
+            "logits_min": float("nan"),
+            "logits_max": float("nan"),
+        },
+    )
+    monkeypatch.setattr(runner, "_load_t8", lambda: fake_t8)
+    writer = _AuditWriter()
+    code = runner.probe(request, writer, lambda *_args, **_kwargs: None)
+    assert code == 1
+    assert writer.message is not None
+    assert "non-finite" in writer.message
+    assert writer.notes is None
+
+
+class _FakeT8Dataset:
+    def __init__(self, label_value: int) -> None:
+        self.rows = [{"sample_id": "a"}]
+        self.label_value = label_value
+
+    def set_chips(self, _chips) -> None:
+        return None
+
+    def draw(self, count: int, _seed: int):
+        return [SimpleNamespace(scene=i) for i in range(count)]
+
+    def full_grid(self):
+        return [SimpleNamespace(scene=0)]
+
+    def __len__(self) -> int:
+        return 2
+
+    def __getitem__(self, index: int) -> dict:
+        return {
+            "image": torch.zeros(4, 224, 224),
+            "label": torch.full((224, 224), self.label_value, dtype=torch.long),
+            "group": f"scene-{index}",
+        }
+
+
+class _FakeT8Model(nn.Module):
+    def __init__(self, mode: str) -> None:
+        super().__init__()
+        self.mode = mode
+        self.head = nn.Linear(1, 1, bias=False)
+
+    def forward(self, images: torch.Tensor, _waves: torch.Tensor) -> torch.Tensor:
+        shape = (images.shape[0], 25, 224, 224)
+        value = float("nan") if self.mode == "nan" else 0.0
+        return torch.full(shape, value) + self.head.weight.sum() * 0.0
+
+
+class _TaskWriter:
+    def __init__(self, run_dir: Path) -> None:
+        self.run_dir = run_dir
+        self.tags: dict[str, str] = {}
+        self.notes: str | None = None
+        self.completed = False
+        self.training: dict = {}
+
+    def update(self, **changes) -> None:
+        if isinstance(changes.get("tags"), dict):
+            self.tags.update(changes["tags"])
+
+    def update_training(self, **fields) -> None:
+        self.training.update(fields)
+
+    def update_input(self, **fields) -> None:
+        return None
+
+    def add_curve(self, *_args, **_kwargs) -> None:
+        return None
+
+    def add_metrics(self, *_args, **_kwargs) -> None:
+        return None
+
+    def add_confusion(self, *_args, **_kwargs) -> None:
+        return None
+
+    def add_artifact(self, *_args, **_kwargs) -> None:
+        return None
+
+    def complete(self, notes: str | None = None) -> None:
+        self.notes = notes
+        self.completed = True
+
+
+def _train_t8_for_test(tmp_path: Path, monkeypatch, *, mode: str, train_label: int, batch: int = 2):
+    manifest = _valid_t8_manifest(tmp_path)
+    task_spec = _task("T8")
+    run_id = "review-t8"
+    run_dir = tmp_path / "runs" / run_id
+    run_dir.mkdir(parents=True)
+    writer = _TaskWriter(run_dir)
+    request = SimpleNamespace(run_id=run_id, manifest_path=str(manifest), seed=17)
+    protocol = SimpleNamespace(
+        protocol_id="eodino_t8_msi_frozen",
+        train_backbone=False,
+        epochs=1,
+        learning_rate=0.001,
+        lr_schedule=None,
+    )
+    train_ds = _FakeT8Dataset(train_label)
+    val_ds = _FakeT8Dataset(1)
+    eval_ds = _FakeT8Dataset(1)
+    monkeypatch.setattr(
+        t8,
+        "split_chips",
+        lambda _manifest, split: {"train": train_ds, "validation": val_ds, "test": eval_ds}[split],
+    )
+    monkeypatch.setattr(
+        t8,
+        "channel_statistics",
+        lambda *_a, **_k: (np.ones(4, dtype=np.float32), np.ones(4, dtype=np.float32)),
+    )
+    monkeypatch.setattr(t8, "build_backbone", lambda *_a, **_k: nn.Module())
+    monkeypatch.setattr(t8, "build_model", lambda *_a, **k: _FakeT8Model(mode).to("cpu"))
+    monkeypatch.setenv("EODINO_WORKER_DEVICE", "cpu")
+    monkeypatch.setenv("EODINO_WORKER_NUM_WORKERS", "0")
+    monkeypatch.setenv("EODINO_WORKER_BATCH_SIZE", str(batch))
+    monkeypatch.delenv("EODINO_WORKER_LIMIT_BATCHES", raising=False)
+    monkeypatch.delenv("EODINO_WORKER_EVAL_LIMIT", raising=False)
+    code = t8.train_t8(
+        request,
+        writer,
+        lambda *_a, **_k: None,
+        protocol=protocol,
+        task_spec=task_spec,
+        checkpoint=tmp_path / "dummy.pt",
+        model_id="eodino_vitl16",
+    )
+    return code, writer
+
+
+def test_t8_training_rejects_non_finite_logits(tmp_path: Path, monkeypatch) -> None:
+    with pytest.raises(RuntimeError, match="non-finite training logits"):
+        _train_t8_for_test(tmp_path, monkeypatch, mode="nan", train_label=1)
+
+
+def test_t8_training_rejects_zero_optimizer_updates(tmp_path: Path, monkeypatch) -> None:
+    with pytest.raises(RuntimeError, match="no valid optimizer updates"):
+        _train_t8_for_test(tmp_path, monkeypatch, mode="zeros", train_label=t8.IGNORE_INDEX)
+
+
+def test_t8_batch_override_is_tagged_non_formal(tmp_path: Path, monkeypatch) -> None:
+    code, writer = _train_t8_for_test(tmp_path, monkeypatch, mode="zeros", train_label=1, batch=8)
+    assert code == 0
+    assert writer.tags["batch_override"] == "8"
+    assert writer.completed is True
+    assert writer.notes and "REDUCED-BUDGET" in writer.notes
