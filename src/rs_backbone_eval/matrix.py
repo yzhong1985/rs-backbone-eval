@@ -124,6 +124,8 @@ PROTOCOL_TRACKS = {
     "clay_rgbn_t8_oe128": "BRTE",
     # EO-DINO ViT-L/16 frozen MSI four-band probe on FBP/T8 (domain-out diagnostic).
     "eodino_t8_msi_frozen": "EODT8",
+    # EO-DINO ViT-L/16 full fine-tune on the same T8 track (diagnostic, seed17 first).
+    "eodino_t8_msi_ft": "EODT8F",
     # Six-band matched pair (T11P, 4 frames). Clay and Prithvi use the same
     # readouts and budget, one track each so neither is averaged across models.
     "clay_s2six_probe_raw": "B6R",
@@ -185,8 +187,12 @@ PROTOCOL_TRACKS = {
     "whu_b0_lr3e3": "W0L",
     # EO-DINO frozen MSI four-band probe on WHU-OPT-SAR (T13 B0 diagnostic).
     "eodino_t13_msi_frozen": "EODW0",
+    # EO-DINO full fine-tune on the same WHU-OPT-SAR arm (diagnostic, seed17 first).
+    "eodino_t13_msi_ft": "EODW0F",
     # EO-DINO frozen MSI six-band temporal-mean probe on PASTIS-HD (T11P diagnostic).
     "eodino_t11p_msi6_frozen": "EODB6R",
+    # EO-DINO full fine-tune six-band temporal-mean probe (diagnostic, seed17 first).
+    "eodino_t11p_msi6_ft": "EODB6F",
     "whu_r": "WR",
     "whu_r_null_zero": "WRN0",
     "whu_r_null_shuffle": "WRNS",
@@ -341,9 +347,12 @@ TRACK_NAMES = {
     "BRTA": "RGB+NIR AEF64 蒸馏投影 + 新头迁移到 FBP/T8（诊断）",
     "BRTE": "RGB+NIR OE128 蒸馏投影 + 新头迁移到 FBP/T8（诊断）",
     "EODT8": "EO-DINO ViT-L/16 冻结 MSI 四波段 + LiteSpatialHead 迁移到 FBP/T8（域外诊断）",
+    "EODT8F": "EO-DINO ViT-L/16 全量微调 MSI 四波段 + LiteSpatialHead，FBP/T8（域外诊断）",
     "W0": "WHU 冻结 LIM + UPerNet 头，纯 CE（T13 B0，诊断）",
     "EODW0": "WHU 冻结 EO-DINO ViT-L/16 MSI 四波段 + UPerNet 头，纯 CE（T13 B0，诊断）",
+    "EODW0F": "WHU 全量微调 EO-DINO ViT-L/16 MSI 四波段 + UPerNet 头，纯 CE（T13 FT，诊断）",
     "EODB6R": "六波段 S2 冻结 EO-DINO MSI + temporal-mean token 头（T11P，诊断）",
+    "EODB6F": "六波段 S2 全量微调 EO-DINO MSI + temporal-mean token 头（T11P FT，诊断）",
     "W0L": "WHU B0 学习率扫描（T13，诊断）",
     "WR": "WHU 真 AEF 2019 深层注入参考（T13 R，部署需 AEF，诊断）",
     "WRN0": "WHU R_null：AEF 置零（T13，诊断）",
@@ -457,7 +466,9 @@ TRACK_ORDER = [
     "BRTA",
     "BRTE",
     "EODT8",
+    "EODT8F",
     "EODB6R",
+    "EODB6F",
     "BRNC",
     "BRZS",
     "BRO64N20",
@@ -473,6 +484,7 @@ TRACK_ORDER = [
     "WRN0",
     "WRNS",
     "EODW0",
+    "EODW0F",
     "WD",
     "WBC",
     "WP",
@@ -616,7 +628,9 @@ DIAGNOSTIC_TRACKS = {
     "WRN0",
     "WRNS",
     "EODW0",
+    "EODW0F",
     "EODB6R",
+    "EODB6F",
     "WD",
     "WBC",
     "WP",
@@ -627,6 +641,7 @@ DIAGNOSTIC_TRACKS = {
     "change",
     # EO-DINO T8 is an out-of-domain diagnostic; promoted only by a later gate.
     "EODT8",
+    "EODT8F",
     # T16 Hebei forestry: out-of-domain RGB diagnostic (single sensor, single
     # worker). All four arms stay diagnostic and never feed headline/scorecard/D1.
     "H0",

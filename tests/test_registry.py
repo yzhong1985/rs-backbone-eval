@@ -226,6 +226,9 @@ def test_registry_contains_expected_matrix() -> None:
         "eodino_t8_msi_frozen",
         "eodino_t13_msi_frozen",
         "eodino_t11p_msi6_frozen",
+        "eodino_t8_msi_ft",
+        "eodino_t13_msi_ft",
+        "eodino_t11p_msi6_ft",
         "clay_s2_20bin",
         "clay_s2_single",
         "clay_s2six_distill_o128",
@@ -535,6 +538,9 @@ def test_eodino_t8_protocol_and_model_pairing() -> None:
         "eodino_t8_msi_frozen",
         "eodino_t13_msi_frozen",
         "eodino_t11p_msi6_frozen",
+        "eodino_t8_msi_ft",
+        "eodino_t13_msi_ft",
+        "eodino_t11p_msi6_ft",
     ]
     assert protocol.regime == "frozen_probe"
     assert protocol.train_backbone is False
@@ -567,6 +573,9 @@ def test_eodino_t13_protocol_contract() -> None:
         "eodino_t8_msi_frozen",
         "eodino_t13_msi_frozen",
         "eodino_t11p_msi6_frozen",
+        "eodino_t8_msi_ft",
+        "eodino_t13_msi_ft",
+        "eodino_t11p_msi6_ft",
     ]
     assert protocol.regime == "frozen_probe"
     assert protocol.train_backbone is False
@@ -598,6 +607,9 @@ def test_eodino_t11p_protocol_contract() -> None:
         "eodino_t8_msi_frozen",
         "eodino_t13_msi_frozen",
         "eodino_t11p_msi6_frozen",
+        "eodino_t8_msi_ft",
+        "eodino_t13_msi_ft",
+        "eodino_t11p_msi6_ft",
     ]
     assert protocol.regime == "frozen_probe"
     assert protocol.train_backbone is False
@@ -613,3 +625,38 @@ def test_eodino_t11p_protocol_contract() -> None:
     validate_model_protocol_pairing(model, protocol)
     with pytest.raises(ValueError, match="configured only for protocols"):
         validate_model_protocol_pairing(model, protocols["clay_s2six_probe_raw"])
+
+
+def test_eodino_ft_protocol_contracts() -> None:
+    import pytest
+
+    from rs_backbone_eval.matrix import DIAGNOSTIC_TRACKS, PROTOCOL_TRACKS
+    from rs_backbone_eval.registry import validate_model_protocol_pairing
+
+    registry = Registry(ROOT / "configs")
+    models = {spec.model_id: spec for spec in registry.models()}
+    protocols = {spec.protocol_id: spec for spec in registry.protocols()}
+    model = models["eodino_vitl16"]
+    cases = {
+        "eodino_t8_msi_ft": ("T8", 50, "warmup1-cosine", 0.001, 0.00005, "EODT8F"),
+        "eodino_t13_msi_ft": ("T13", 20, "warmup1-cosine", 0.001, 0.00005, "EODW0F"),
+        "eodino_t11p_msi6_ft": ("T11P", 8, None, 0.003, 0.0001, "EODB6F"),
+    }
+    for protocol_id, (task, epochs, schedule, lr, backbone_lr, track) in cases.items():
+        protocol = protocols[protocol_id]
+        assert protocol.regime == "full_finetune"
+        assert protocol.train_backbone is True
+        assert protocol.train_head is True
+        assert protocol.train_input_adapter is False
+        assert protocol.panel == "diagnostic"
+        assert protocol.seeds == [17]
+        assert protocol.epochs == epochs
+        assert protocol.lr_schedule == schedule
+        assert protocol.learning_rate == pytest.approx(lr)
+        assert protocol.backbone_learning_rate == pytest.approx(backbone_lr)
+        assert protocol.workers == ["eodino"]
+        assert protocol.models == ["eodino_vitl16"]
+        assert protocol.tasks == [task]
+        validate_model_protocol_pairing(model, protocol)
+        assert PROTOCOL_TRACKS[protocol_id] == track
+        assert track in DIAGNOSTIC_TRACKS

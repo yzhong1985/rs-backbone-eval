@@ -1,0 +1,19 @@
+protocol_id: eodino_t13_msi_ft
+# T13 (WHU-OPT-SAR optical, GF-1 R/G/B/NIR 512 px tiles): full fine-tune of
+# EO-DINO ViT-L/16 through its MSI head with the single-level UPerNet head.
+# Matches the whu_b0 / whu_ft_b0_4band recipe: 20 epochs, warmup1-cosine,
+# effective batch 8, head lr 1e-3, backbone lr 5e-5. Diagnostic panel, seed17
+# first; see docs/design/EO-DINO_MSI全量微调FT_预声明_2026-12-28.md.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+seeds: [17]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 20
+lr_schedule: warmup1-cosine
+workers: [eodino]
+models: [eodino_vitl16]
+tasks: [T13]

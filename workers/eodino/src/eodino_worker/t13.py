@@ -49,6 +49,7 @@ from rs_backbone_eval.selection import BestCheckpoint, validation_every
 from rs_backbone_eval.worker_runtime import RunWriter
 
 from .EODINOModel import build_eodino
+from .hierarchical import hierarchical_tokens
 from .validation import audit_eodino_manifest
 
 TASK_ID = "T13"
@@ -188,13 +189,25 @@ def build_backbone(checkpoint: Path, *, freeze: bool = True):
 
 
 class EOdinot13(nn.Module):
-    """Frozen EO-DINO ViT-L/16 + single-level UPerNet head for T13."""
+    """EO-DINO ViT-L/16 + single-level UPerNet head for T13.
 
-    def __init__(self, backbone: nn.Module, *, freeze_backbone: bool = True) -> None:
+    ``freeze_backbone=True`` is the frozen probe; full fine-tuning unfreezes
+    the whole ViT-L and defaults to per-block gradient checkpointing for the
+    512 px tiles.
+    """
+
+    def __init__(
+        self,
+        backbone: nn.Module,
+        *,
+        freeze_backbone: bool = True,
+        grad_checkpoint: bool = False,
+    ) -> None:
         super().__init__()
         self.backbone = backbone
         self.head = UPerNetHead(FEATURE_DIM, NUM_CLASSES)
         self.freeze_backbone = freeze_backbone
+        self.grad_checkpoint = grad_checkpoint
         if freeze_backbone:
             for parameter in self.backbone.parameters():
                 parameter.requires_grad = False
@@ -209,6 +222,7 @@ class EOdinot13(nn.Module):
     def forward(self, images: torch.Tensor, waves: torch.Tensor) -> torch.Tensor:
         device_type = images.device.type
         context = torch.no_grad() if self.freeze_backbone else torch.enable_grad()
+        checkpoint_blocks = self.grad_checkpoint and not self.freeze_backbone and self.training
         with (
             context,
             torch.autocast(
@@ -217,7 +231,9 @@ class EOdinot13(nn.Module):
                 enabled=device_type == "cuda",
             ),
         ):
-            tokens = self.backbone(images, wvs=waves)
+            tokens = hierarchical_tokens(
+                self.backbone, images, waves, checkpoint_blocks=checkpoint_blocks
+            )
         tokens = tokens.float()
         batch, count, dim = tokens.shape
         side = math.isqrt(count)
@@ -302,9 +318,29 @@ def train_t13(
     device = os.environ.get("EODINO_WORKER_DEVICE") or (
         "cuda" if torch.cuda.is_available() else "cpu"
     )
-    micro = _int_env("EODINO_WORKER_MICRO_BATCH", EFFECTIVE_BATCH)
+    freeze = not protocol.train_backbone
+    ft = not freeze
+    regime = getattr(protocol, "regime", None)
+    if ft:
+        if regime not in (None, "full_finetune"):
+            raise ValueError(
+                f"{protocol.protocol_id}: train_backbone=true requires full_finetune, got {regime}"
+            )
+        backbone_lr = float(getattr(protocol, "backbone_learning_rate", None) or 0)
+        if not backbone_lr:
+            raise ValueError(
+                f"{protocol.protocol_id}: full fine-tune must declare backbone_learning_rate"
+            )
+    else:
+        if regime == "full_finetune":
+            raise ValueError(
+                f"{protocol.protocol_id}: full_finetune protocol must set train_backbone=true"
+            )
+        backbone_lr = None
+    grad_checkpoint = ft and _int_env("EODINO_WORKER_GRAD_CHECKPOINT", 1) == 1
+    micro = _int_env("EODINO_WORKER_MICRO_BATCH", 2 if ft else EFFECTIVE_BATCH)
     accumulation = _int_env("EODINO_WORKER_GRAD_ACCUM", EFFECTIVE_BATCH // max(micro, 1))
-    if micro * accumulation != EFFECTIVE_BATCH:
+    if micro <= 0 or accumulation <= 0 or micro * accumulation != EFFECTIVE_BATCH:
         raise ValueError(
             f"T13 needs effective batch {EFFECTIVE_BATCH}; got {micro} x {accumulation}"
         )
@@ -313,12 +349,6 @@ def train_t13(
     workers = _int_env("EODINO_WORKER_NUM_WORKERS", 4)
     eval_batch = _int_env("EODINO_WORKER_EVAL_BATCH", micro)
     smoke = bool(limit or eval_sheets)
-    freeze = not protocol.train_backbone
-    if not freeze:
-        raise ValueError(
-            "EO-DINO T13 first pass implements the frozen-probe protocol only "
-            f"(train_backbone=false), got {protocol.protocol_id} with train_backbone=true"
-        )
     run_id, seed = request.run_id, request.seed
     data_root = Path(request.data_root)
     manifest = Path(request.manifest_path)
@@ -339,15 +369,27 @@ def train_t13(
     waves = torch.tensor(WAVELENGTHS_NM, dtype=torch.float32, device=device).unsqueeze(0)
 
     backbone = build_backbone(checkpoint, freeze=freeze)
-    model = EOdinot13(backbone, freeze_backbone=freeze).to(device)
+    model = EOdinot13(backbone, freeze_backbone=freeze, grad_checkpoint=grad_checkpoint).to(device)
     head_params = count_parameters(model.head)
+    head_trainable = sum(p.numel() for p in model.head.parameters() if p.requires_grad)
+    backbone_trainable = (
+        sum(
+            p.numel()
+            for p in getattr(model, "backbone", nn.Module()).parameters()
+            if p.requires_grad
+        )
+        if hasattr(model, "backbone")
+        else 0
+    )
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total_params = count_parameters(model)
     emit(
         run_id,
         "train.prepare",
-        f"EO-DINO T13 (freeze={freeze}): {len(train_rows)} train / {len(val_rows)} val / "
-        f"{len(test_rows)} test tiles, head {head_params} params, {NUM_CLASSES} classes, "
+        f"EO-DINO T13 (freeze={freeze}, ft={ft}, grad_ckpt={grad_checkpoint}): "
+        f"{len(train_rows)} train / {len(val_rows)} val / "
+        f"{len(test_rows)} test tiles, head {head_params} params, "
+        f"{trainable_params} trainable, {NUM_CLASSES} classes, "
         f"bands {BANDS}, wavelengths_nm {WAVELENGTHS_NM}",
     )
     writer.update_training(
@@ -394,6 +436,19 @@ def train_t13(
             "manifest_leakage_groups": str(len(audit.leakage)),
             "model_id": model_id,
             "smoke": "yes" if smoke else "no",
+            **(
+                {
+                    "backbone_learning_rate": f"{backbone_lr:g}",
+                    "amp": (
+                        "bf16 autocast (CUDA only; fp32 on CPU), fp32 master weights, no GradScaler"
+                    ),
+                    "gradient_checkpointing": ("on (per ViT block)" if grad_checkpoint else "off"),
+                    "trainable_parameters_backbone": str(backbone_trainable),
+                    "trainable_parameters_head": str(head_trainable),
+                }
+                if ft
+                else {}
+            ),
         }
     )
 
@@ -414,9 +469,21 @@ def train_t13(
                 limit=eval_sheets,
             )
 
-    optimizer = torch.optim.AdamW(
-        [p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=1e-4
-    )
+    if ft:
+        backbone_parameters = [p for p in model.backbone.parameters() if p.requires_grad]
+        head_parameters = [p for p in model.head.parameters() if p.requires_grad]
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": backbone_parameters, "lr": backbone_lr},
+                {"params": head_parameters, "lr": lr},
+            ],
+            weight_decay=1e-4,
+        )
+    else:
+        optimizer = torch.optim.AdamW(
+            [p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=1e-4
+        )
+    holder: nn.Module = model if ft else model.head
     dataset = T13Tiles(train_rows, data_root, augment=True, seed=seed)
     loader = DataLoader(
         dataset,
@@ -486,7 +553,7 @@ def train_t13(
         if (epoch + 1) % val_every == 0 or epoch + 1 == epochs:
             validation, _ = evaluate(val_rows)
             writer.add_curve("mean_iou", "validation", epoch, validation["mean_iou"])
-            if best.offer(validation["mean_iou"], epoch + 1, model.head):
+            if best.offer(validation["mean_iou"], epoch + 1, holder):
                 best_metrics = validation
             if device == "cuda":
                 torch.cuda.empty_cache()
@@ -503,31 +570,37 @@ def train_t13(
     wall = time.time() - started
     peak_mb = torch.cuda.max_memory_allocated() / (1024**2) if device == "cuda" else 0.0
     if best.state is not None:
-        model.head.load_state_dict(best.state)
+        holder.load_state_dict(best.state)
+        checkpoint_scope = "full_model" if ft else "head_only_frozen_backbone"
         path = writer.run_dir / "best_checkpoint.pt"
         torch.save(
             {
                 "epoch": best.epoch,
                 "score": best.score,
                 "state_dict": best.state,
-                "checkpoint_scope": "head_only_frozen_backbone",
+                "checkpoint_scope": checkpoint_scope,
                 "head_id": "upernet_eodino_msi",
                 "feature_dim": FEATURE_DIM,
-                "protocol": "eodino_t13_msi_frozen",
+                "protocol": protocol.protocol_id,
+                **({"backbone_learning_rate": backbone_lr} if backbone_lr is not None else {}),
             },
             path,
         )
         writer.add_artifact(
             "checkpoint",
             "best_checkpoint.pt",
-            "validation-selected EO-DINO T13 head weights (frozen backbone)",
+            (
+                "validation-selected EO-DINO T13 full model weights (full fine-tune)"
+                if ft
+                else "validation-selected EO-DINO T13 head weights (frozen backbone)"
+            ),
         )
         writer.update(
             tags={
                 "selection": "best_validation_mean_iou",
                 "selected_epoch": str(best.epoch),
                 "validation_selection_score": f"{best.score:.4f}",
-                "checkpoint_scope": "head_only_frozen_backbone",
+                "checkpoint_scope": checkpoint_scope,
             }
         )
         if best_metrics is not None:
@@ -568,7 +641,8 @@ def train_t13(
     )
     summary = (
         f"mean_iou={metrics['mean_iou']:.4f} macro_f1={metrics['macro_f1']:.4f} "
-        f"({protocol.protocol_id}, {epochs} epochs, frozen, head {head_params} params, "
+        f"({protocol.protocol_id}, {epochs} epochs, "
+        f"{'full fine-tune' if ft else 'frozen'}, trainable {trainable_params} params, "
         f"{wall / 60:.1f} min)"
     )
     if limit or eval_sheets:

@@ -51,6 +51,7 @@ from rs_backbone_eval.schedule import build_scheduler, resolve_budget
 from rs_backbone_eval.worker_runtime import RunWriter
 
 from .EODINOModel import build_eodino
+from .hierarchical import hierarchical_tokens
 from .validation import audit_eodino_manifest
 
 TASK_ID = "T11P"
@@ -200,13 +201,20 @@ def build_head(in_channels: int = FEATURE_DIM, hidden: int = 128) -> nn.Module:
 
 
 class EODinoT11P(nn.Module):
-    """Frozen EO-DINO MSI backbone + temporal-mean tokens + 1x1-conv head."""
+    """EO-DINO MSI backbone + temporal-mean tokens + 1x1-conv head."""
 
-    def __init__(self, backbone: nn.Module, *, freeze_backbone: bool = True) -> None:
+    def __init__(
+        self,
+        backbone: nn.Module,
+        *,
+        freeze_backbone: bool = True,
+        grad_checkpoint: bool = False,
+    ) -> None:
         super().__init__()
         self.backbone = backbone
         self.head = build_head()
         self.freeze_backbone = freeze_backbone
+        self.grad_checkpoint = grad_checkpoint
         if freeze_backbone:
             for parameter in self.backbone.parameters():
                 parameter.requires_grad = False
@@ -225,6 +233,7 @@ class EODinoT11P(nn.Module):
         flat_waves = waves.unsqueeze(0).expand(batch * time, -1)
         device_type = images.device.type
         context = torch.no_grad() if self.freeze_backbone else torch.enable_grad()
+        checkpoint_blocks = self.grad_checkpoint and not self.freeze_backbone and self.training
         with (
             context,
             torch.autocast(
@@ -233,7 +242,9 @@ class EODinoT11P(nn.Module):
                 enabled=device_type == "cuda",
             ),
         ):
-            tokens = self.backbone(flat, wvs=flat_waves)
+            tokens = hierarchical_tokens(
+                self.backbone, flat, flat_waves, checkpoint_blocks=checkpoint_blocks
+            )
         tokens = tokens.float()
         count = tokens.shape[1]
         side = math.isqrt(count)
@@ -316,16 +327,36 @@ def train_t11p(
     batch_size = _int_env("EODINO_WORKER_BATCH_SIZE", OFFICIAL_BATCH_SIZE)
     if batch_size <= 0:
         raise ValueError(f"EODINO_WORKER_BATCH_SIZE must be positive, got {batch_size}")
+    accumulation = _int_env("EODINO_WORKER_GRAD_ACCUM", max(1, OFFICIAL_BATCH_SIZE // batch_size))
+    if accumulation <= 0:
+        raise ValueError(f"EODINO_WORKER_GRAD_ACCUM must be positive, got {accumulation}")
+    effective_batch = batch_size * accumulation
     eval_limit = _int_env("EODINO_WORKER_EVAL_LIMIT", 0)
     train_limit = _int_env("EODINO_WORKER_TRAIN_LIMIT", 0)
     limit = _int_env("EODINO_WORKER_LIMIT_BATCHES", 0) or None
     smoke = bool(limit or eval_limit or train_limit)
     freeze = not protocol.train_backbone
-    if not freeze:
-        raise ValueError(
-            "EO-DINO T11P first pass implements the frozen-probe protocol only "
-            f"(train_backbone=false), got {protocol.protocol_id} with train_backbone=true"
-        )
+    ft = not freeze
+    regime = getattr(protocol, "regime", None)
+    if ft:
+        if regime not in (None, "full_finetune"):
+            raise ValueError(
+                f"{protocol.protocol_id}: train_backbone=true requires full_finetune, got {regime}"
+            )
+        backbone_lr = float(getattr(protocol, "backbone_learning_rate", None) or 0)
+        if not backbone_lr:
+            raise ValueError(
+                f"{protocol.protocol_id}: full fine-tune must declare backbone_learning_rate"
+            )
+    else:
+        if regime == "full_finetune":
+            raise ValueError(
+                f"{protocol.protocol_id}: full_finetune protocol must set train_backbone=true"
+            )
+        backbone_lr = None
+    # T11P patches are 128 px (8x8 tokens), so per-block checkpointing is off
+    # by default; it can be enabled if the memory budget is tightened.
+    grad_checkpoint = ft and _int_env("EODINO_WORKER_GRAD_CHECKPOINT", 0) == 1
     run_id, seed = request.run_id, request.seed
     data_root = Path(request.data_root)
     manifest = Path(request.manifest_path)
@@ -359,16 +390,28 @@ def train_t11p(
     waves = torch.tensor(WAVELENGTHS_NM, dtype=torch.float32, device=device)
 
     backbone = build_backbone(checkpoint, freeze=freeze)
-    model = EODinoT11P(backbone, freeze_backbone=freeze).to(device)
+    model = EODinoT11P(backbone, freeze_backbone=freeze, grad_checkpoint=grad_checkpoint).to(device)
     head_params = sum(p.numel() for p in model.head.parameters())
+    head_trainable = sum(p.numel() for p in model.head.parameters() if p.requires_grad)
+    backbone_trainable = (
+        sum(
+            p.numel()
+            for p in getattr(model, "backbone", nn.Module()).parameters()
+            if p.requires_grad
+        )
+        if hasattr(model, "backbone")
+        else 0
+    )
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in model.parameters())
     emit(
         run_id,
         "train.prepare",
-        f"EO-DINO T11P (freeze={freeze}): {len(train_rows)} train / "
+        f"EO-DINO T11P (freeze={freeze}, ft={ft}, grad_ckpt={grad_checkpoint}): "
+        f"{len(train_rows)} train / "
         f"{len(val_rows)} val / {len(test_rows)} test patches, head {head_params} params, "
-        f"{NUM_CLASSES} classes, bands {BANDS}, wavelengths_nm {WAVELENGTHS_NM}",
+        f"{trainable_params} trainable, {NUM_CLASSES} classes, "
+        f"bands {BANDS}, wavelengths_nm {WAVELENGTHS_NM}",
     )
     writer.update_training(
         head_id="conv1x1_eodino_t11p",
@@ -406,7 +449,9 @@ def train_t11p(
             "lr_schedule": lr_schedule or "constant",
             "epochs_budget": str(epochs),
             "micro_batch": str(batch_size),
-            "effective_batch_patches": str(batch_size),
+            "grad_accum": str(accumulation),
+            "effective_batch_patches": str(effective_batch),
+            "checkpoint_scope": "full_model" if ft else "head_only_frozen_backbone",
             "checkpoint_identity": "upstream_pretrained",
             "manifest_samples": str(audit.sample_count),
             "manifest_leakage_groups": str(len(audit.leakage)),
@@ -419,14 +464,39 @@ def train_t11p(
             "test_samples_evaluated": str(len(test_rows)),
             "test_manifest_samples": str(len(test_rows)),
             "test_expected_samples": str(OFFICIAL_TEST_SAMPLES[TASK_ID]),
+            **(
+                {
+                    "backbone_learning_rate": f"{backbone_lr:g}",
+                    "amp": (
+                        "bf16 autocast (CUDA only; fp32 on CPU), fp32 master weights, no GradScaler"
+                    ),
+                    "gradient_checkpointing": ("on (per ViT block)" if grad_checkpoint else "off"),
+                    "trainable_parameters_backbone": str(backbone_trainable),
+                    "trainable_parameters_head": str(head_trainable),
+                }
+                if ft
+                else {}
+            ),
         }
     )
 
     criterion = nn.CrossEntropyLoss(ignore_index=IGNORE_INDEX)
-    optimizer = torch.optim.AdamW(model.head.parameters(), lr=lr, weight_decay=1e-4)
-    steps_per_epoch = math.ceil(len(train_rows) / batch_size)
+    if ft:
+        backbone_parameters = [p for p in model.backbone.parameters() if p.requires_grad]
+        head_parameters = [p for p in model.head.parameters() if p.requires_grad]
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": backbone_parameters, "lr": backbone_lr},
+                {"params": head_parameters, "lr": lr},
+            ],
+            weight_decay=1e-4,
+        )
+    else:
+        optimizer = torch.optim.AdamW(model.head.parameters(), lr=lr, weight_decay=1e-4)
+    micro_steps_per_epoch = math.ceil(len(train_rows) / batch_size)
     if limit:
-        steps_per_epoch = min(steps_per_epoch, limit)
+        micro_steps_per_epoch = min(micro_steps_per_epoch, limit)
+    steps_per_epoch = max(1, math.ceil(micro_steps_per_epoch / accumulation))
     scheduler = (
         build_scheduler(optimizer, epochs * steps_per_epoch, steps_per_epoch)
         if lr_schedule == "warmup1-cosine"
@@ -443,6 +513,8 @@ def train_t11p(
             len(train_rows),
             generator=torch.Generator().manual_seed(1_000 * seed + epoch),
         ).tolist()
+        optimizer.zero_grad(set_to_none=True)
+        pending = 0
         total_loss, steps = 0.0, 0
         for start in range(0, len(order), batch_size):
             chunk = [train_rows[i] for i in order[start : start + batch_size]]
@@ -459,16 +531,22 @@ def train_t11p(
             loss = criterion(logits.float(), labels)
             if not torch.isfinite(loss):
                 raise RuntimeError("non-finite training loss; refusing to continue")
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
-            if scheduler is not None:
-                scheduler.step()
-            optimizer_steps += 1
+            (loss / accumulation).backward()
+            pending += 1
             total_loss += float(loss.detach())
             steps += 1
+            if pending == accumulation:
+                optimizer.step()
+                if scheduler is not None:
+                    scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                optimizer_steps += 1
+                pending = 0
             if limit and steps >= limit:
                 break
+        # A trailing partial accumulation group takes no optimizer step.
+        if pending:
+            optimizer.zero_grad(set_to_none=True)
         writer.add_curve("loss", "train", epoch, total_loss / max(steps, 1))
         emit(
             run_id,
@@ -483,22 +561,41 @@ def train_t11p(
         )
     wall = time.time() - started
     peak_mb = torch.cuda.max_memory_allocated() / (1024**2) if device == "cuda" else 0.0
-    path = writer.run_dir / "head.pt"
-    torch.save(
-        {
-            "state_dict": model.head.state_dict(),
-            "checkpoint_scope": "head_only_frozen_backbone",
-            "head_id": "conv1x1_eodino_t11p",
-            "feature_dim": FEATURE_DIM,
-            "protocol": "eodino_t11p_msi6_frozen",
-        },
-        path,
-    )
-    writer.add_artifact(
-        "checkpoint",
-        "head.pt",
-        "EO-DINO T11P temporal-mean head weights (frozen backbone)",
-    )
+    if ft:
+        checkpoint_name = "model.pt"
+        torch.save(
+            {
+                "state_dict": model.state_dict(),
+                "checkpoint_scope": "full_model",
+                "head_id": "conv1x1_eodino_t11p",
+                "feature_dim": FEATURE_DIM,
+                "protocol": protocol.protocol_id,
+                "backbone_learning_rate": backbone_lr,
+            },
+            writer.run_dir / checkpoint_name,
+        )
+        writer.add_artifact(
+            "checkpoint",
+            checkpoint_name,
+            "EO-DINO T11P temporal-mean full model weights (full fine-tune)",
+        )
+    else:
+        checkpoint_name = "head.pt"
+        torch.save(
+            {
+                "state_dict": model.head.state_dict(),
+                "checkpoint_scope": "head_only_frozen_backbone",
+                "head_id": "conv1x1_eodino_t11p",
+                "feature_dim": FEATURE_DIM,
+                "protocol": protocol.protocol_id,
+            },
+            writer.run_dir / checkpoint_name,
+        )
+        writer.add_artifact(
+            "checkpoint",
+            checkpoint_name,
+            "EO-DINO T11P temporal-mean head weights (frozen backbone)",
+        )
     validation, _ = _evaluate(
         model, val_rows, data_root, means, stds, waves, device, batch_size=max(batch_size, 2)
     )
@@ -540,12 +637,13 @@ def train_t11p(
     )
     summary = (
         f"mean_iou={test['mean_iou']:.4f} macro_f1={test['macro_f1']:.4f} "
-        f"({protocol.protocol_id}, {epochs} epochs, frozen temporal-mean, "
-        f"head {head_params} params, {wall / 60:.1f} min)"
+        f"({protocol.protocol_id}, {epochs} epochs, "
+        f"{'full fine-tune' if ft else 'frozen'} temporal-mean, "
+        f"trainable {trainable_params} params, {wall / 60:.1f} min)"
     )
     if smoke:
         summary += " [SMOKE]"
-    elif epochs != OFFICIAL_EPOCHS:
+    elif epochs != OFFICIAL_EPOCHS or effective_batch != OFFICIAL_BATCH_SIZE:
         summary += " [REDUCED-BUDGET]"
     writer.complete(summary)
     emit(run_id, "train.metrics", summary)

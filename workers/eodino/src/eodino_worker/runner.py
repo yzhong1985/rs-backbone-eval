@@ -35,6 +35,11 @@ T8_PROTOCOLS = {
         "feature_dim": 4096,
         "head_channels": 4096,
     },
+    "eodino_t8_msi_ft": {
+        "head": "lite_spatial_head",
+        "feature_dim": 4096,
+        "head_channels": 4096,
+    },
 }
 T13_PROTOCOLS = {
     "eodino_t13_msi_frozen": {
@@ -42,9 +47,19 @@ T13_PROTOCOLS = {
         "feature_dim": 4096,
         "head_channels": 4096,
     },
+    "eodino_t13_msi_ft": {
+        "head": "upernet",
+        "feature_dim": 4096,
+        "head_channels": 4096,
+    },
 }
 T11P_PROTOCOLS = {
     "eodino_t11p_msi6_frozen": {
+        "head": "conv1x1",
+        "feature_dim": 4096,
+        "head_channels": 4096,
+    },
+    "eodino_t11p_msi6_ft": {
         "head": "conv1x1",
         "feature_dim": 4096,
         "head_channels": 4096,

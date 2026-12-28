@@ -1,0 +1,19 @@
+protocol_id: eodino_t11p_msi6_ft
+# T11P (PASTIS-HD six-band matched pair): full fine-tune of EO-DINO ViT-L/16
+# through its six-band MSI head on B02/B03/B04/B8A/B11/B12 raw DN, four 2019
+# frames, temporal-mean tokens, 128 px patch, 1x1-conv head. Matches the
+# Clay/Prithvi T11P full-fine-tune matched recipe: 8 epochs, constant lr,
+# head lr 3e-3, backbone lr 1e-4, batch 2 patches. Diagnostic panel, seed17
+# first; see docs/design/EO-DINO_MSI全量微调FT_预声明_2026-12-28.md.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+seeds: [17]
+learning_rate: 0.003
+backbone_learning_rate: 0.0001
+epochs: 8
+workers: [eodino]
+models: [eodino_vitl16]
+tasks: [T11P]

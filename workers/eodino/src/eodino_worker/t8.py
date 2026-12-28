@@ -57,6 +57,7 @@ from rs_backbone_eval.selection import BestCheckpoint, validation_every
 from rs_backbone_eval.worker_runtime import RunWriter
 
 from .EODINOModel import EODINO, build_eodino
+from .hierarchical import hierarchical_tokens
 from .validation import audit_eodino_manifest
 
 BANDS = ["BLUE", "GREEN", "RED", "NIR_BROAD"]
@@ -173,13 +174,24 @@ def build_backbone(checkpoint: Path, *, freeze: bool = True) -> EODINO:
 
 
 class EOdinot8(nn.Module):
-    """Frozen EO-DINO MSI backbone + shared spatial segmentation head."""
+    """EO-DINO MSI backbone + shared spatial segmentation head.
 
-    def __init__(self, backbone: nn.Module, *, freeze_backbone: bool = True) -> None:
+    ``freeze_backbone=True`` is the frozen probe; full fine-tuning unfreezes
+    every backbone parameter and optionally checkpoints each ViT block.
+    """
+
+    def __init__(
+        self,
+        backbone: nn.Module,
+        *,
+        freeze_backbone: bool = True,
+        grad_checkpoint: bool = False,
+    ) -> None:
         super().__init__()
         self.backbone = backbone
         self.head = LiteSpatialHead(FEATURE_DIM, NUM_CLASSES)
         self.freeze_backbone = freeze_backbone
+        self.grad_checkpoint = grad_checkpoint
         if freeze_backbone:
             for parameter in self.backbone.parameters():
                 parameter.requires_grad = False
@@ -194,6 +206,7 @@ class EOdinot8(nn.Module):
     def forward(self, images: torch.Tensor, waves: torch.Tensor) -> torch.Tensor:
         device_type = images.device.type
         context = torch.no_grad() if self.freeze_backbone else torch.enable_grad()
+        checkpoint_blocks = self.grad_checkpoint and not self.freeze_backbone and self.training
         with (
             context,
             torch.autocast(
@@ -202,7 +215,9 @@ class EOdinot8(nn.Module):
                 enabled=device_type == "cuda",
             ),
         ):
-            tokens = self.backbone(images, wvs=waves)
+            tokens = hierarchical_tokens(
+                self.backbone, images, waves, checkpoint_blocks=checkpoint_blocks
+            )
         tokens = tokens.float()
         batch, count, dim = tokens.shape
         side = math.isqrt(count)
@@ -213,8 +228,13 @@ class EOdinot8(nn.Module):
         return F.interpolate(logits, size=(CHIP, CHIP), mode="bilinear", align_corners=False)
 
 
-def build_model(backbone: nn.Module, *, freeze_backbone: bool = True) -> EOdinot8:
-    return EOdinot8(backbone, freeze_backbone=freeze_backbone)
+def build_model(
+    backbone: nn.Module,
+    *,
+    freeze_backbone: bool = True,
+    grad_checkpoint: bool = False,
+) -> EOdinot8:
+    return EOdinot8(backbone, freeze_backbone=freeze_backbone, grad_checkpoint=grad_checkpoint)
 
 
 def read_probe_chip(manifest_path: Path) -> tuple[str, np.ndarray]:
@@ -329,6 +349,10 @@ def train_t8(
     batch_size = _int_env("EODINO_WORKER_BATCH_SIZE", OFFICIAL_BATCH_SIZE)
     if batch_size <= 0:
         raise ValueError(f"EODINO_WORKER_BATCH_SIZE must be positive, got {batch_size}")
+    accumulation = _int_env("EODINO_WORKER_GRAD_ACCUM", max(1, OFFICIAL_BATCH_SIZE // batch_size))
+    if accumulation <= 0:
+        raise ValueError(f"EODINO_WORKER_GRAD_ACCUM must be positive, got {accumulation}")
+    effective_batch = batch_size * accumulation
     norm_scenes = _int_env("EODINO_WORKER_NORM_SCENES", OFFICIAL_NORM_SCENES)
     if norm_scenes <= 0:
         raise ValueError(f"EODINO_WORKER_NORM_SCENES must be positive, got {norm_scenes}")
@@ -337,11 +361,27 @@ def train_t8(
     limit = _int_env("EODINO_WORKER_LIMIT_BATCHES", 0) or None
     eval_limit = _int_env("EODINO_WORKER_EVAL_LIMIT", 0)
     freeze = not protocol.train_backbone
-    if not freeze:
-        raise ValueError(
-            "EO-DINO T8 first pass implements the frozen-probe protocol only "
-            f"(train_backbone=false), got {protocol.protocol_id} with train_backbone=true"
-        )
+    ft = not freeze
+    regime = getattr(protocol, "regime", None)
+    if ft:
+        if regime not in (None, "full_finetune"):
+            raise ValueError(
+                f"{protocol.protocol_id}: train_backbone=true requires full_finetune, got {regime}"
+            )
+        backbone_lr = float(getattr(protocol, "backbone_learning_rate", None) or 0)
+        if not backbone_lr:
+            raise ValueError(
+                f"{protocol.protocol_id}: full fine-tune must declare backbone_learning_rate"
+            )
+    else:
+        if regime == "full_finetune":
+            raise ValueError(
+                f"{protocol.protocol_id}: full_finetune protocol must set train_backbone=true"
+            )
+        backbone_lr = None
+    # Per-block checkpointing is off by default for the 224 px T8 chip (small
+    # token batch) and can be enabled for a tighter memory budget.
+    grad_checkpoint = ft and _int_env("EODINO_WORKER_GRAD_CHECKPOINT", 0) == 1
 
     manifest = Path(request.manifest_path)
     audit = audit_eodino_manifest(manifest, task_spec)
@@ -368,17 +408,31 @@ def train_t8(
     waves = torch.tensor(WAVELENGTHS_NM, dtype=torch.float32, device=device).unsqueeze(0)
 
     backbone = build_backbone(checkpoint, freeze=freeze)
-    model = build_model(backbone, freeze_backbone=freeze).to(device)
+    model = build_model(backbone, freeze_backbone=freeze, grad_checkpoint=grad_checkpoint).to(
+        device
+    )
     head_params = count_parameters(model.head)
+    head_trainable = sum(p.numel() for p in model.head.parameters() if p.requires_grad)
+    backbone_trainable = (
+        sum(
+            p.numel()
+            for p in getattr(model, "backbone", nn.Module()).parameters()
+            if p.requires_grad
+        )
+        if hasattr(model, "backbone")
+        else 0
+    )
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total_params = count_parameters(model)
     run_id = request.run_id
     emit(
         run_id,
         "train.prepare",
-        f"EO-DINO T8 (freeze={freeze}): {len(train_ds.rows)} train scenes "
+        f"EO-DINO T8 (freeze={freeze}, ft={ft}, grad_ckpt={grad_checkpoint}): "
+        f"{len(train_ds.rows)} train scenes "
         f"({TRAIN_CHIPS_PER_SCENE} chips each per epoch), {len(val_ds)} validation chips, "
-        f"{len(eval_ds)} test chips, head {head_params} params, {NUM_CLASSES} classes, "
+        f"{len(eval_ds)} test chips, head {head_params} params, "
+        f"{trainable_params} trainable, {NUM_CLASSES} classes, "
         f"bands {BANDS}, wavelengths_nm {WAVELENGTHS_NM}",
     )
     writer.update_training(
@@ -426,6 +480,8 @@ def train_t8(
                 f"validation {VALIDATION_CHIPS_PER_SCENE}/scene fixed, test full grid"
             ),
             "micro_batch": str(batch_size),
+            "grad_accum": str(accumulation),
+            "effective_batch": str(effective_batch),
             "eval_batch": str(eval_batch),
             "chip_reader": "tifffile_memmap_yxs_slice (fallback: rasterio window)",
             "checkpoint_identity": "upstream_pretrained",
@@ -435,6 +491,19 @@ def train_t8(
             "smoke": "yes" if (limit or eval_limit) else "no",
             **({"batch_override": str(batch_size)} if batch_size != OFFICIAL_BATCH_SIZE else {}),
             **(
+                {
+                    "backbone_learning_rate": f"{backbone_lr:g}",
+                    "amp": (
+                        "bf16 autocast (CUDA only; fp32 on CPU), fp32 master weights, no GradScaler"
+                    ),
+                    "gradient_checkpointing": ("on (per ViT block)" if grad_checkpoint else "off"),
+                    "trainable_parameters_backbone": str(backbone_trainable),
+                    "trainable_parameters_head": str(head_trainable),
+                }
+                if ft
+                else {}
+            ),
+            **(
                 {"preprocessing_override": f"norm_scenes={norm_scenes}"}
                 if norm_scenes != OFFICIAL_NORM_SCENES
                 else {}
@@ -443,9 +512,21 @@ def train_t8(
     )
 
     criterion = nn.CrossEntropyLoss(ignore_index=IGNORE_INDEX)
-    optimizer = torch.optim.AdamW(
-        [p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=1e-4
-    )
+    if ft:
+        backbone_parameters = [p for p in model.backbone.parameters() if p.requires_grad]
+        head_parameters = [p for p in model.head.parameters() if p.requires_grad]
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": backbone_parameters, "lr": backbone_lr},
+                {"params": head_parameters, "lr": lr},
+            ],
+            weight_decay=1e-4,
+        )
+    else:
+        optimizer = torch.optim.AdamW(
+            [p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=1e-4
+        )
+    holder: nn.Module = model if ft else model.head
     val_every = validation_every()
     scheduler = None
     best = BestCheckpoint()
@@ -465,8 +546,11 @@ def train_t8(
             num_workers=workers,
         )
         steps_per_epoch = min(len(loader), limit) if limit else len(loader)
+        steps_per_epoch = max(1, math.ceil(steps_per_epoch / accumulation))
         if lr_schedule == "warmup1-cosine" and scheduler is None:
             scheduler = build_scheduler(optimizer, epochs * steps_per_epoch, steps_per_epoch)
+        optimizer.zero_grad(set_to_none=True)
+        pending = 0
         total_loss, steps = 0.0, 0
         for batch in loader:
             images = (batch["image"].to(device) - means) / stds
@@ -479,16 +563,22 @@ def train_t8(
             loss = criterion(logits.float(), labels)
             if not torch.isfinite(loss):
                 raise RuntimeError("non-finite training loss; refusing to continue")
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
-            if scheduler is not None:
-                scheduler.step()
-            optimizer_steps += 1
+            (loss / accumulation).backward()
+            pending += 1
             total_loss += float(loss.detach())
             steps += 1
+            if pending == accumulation:
+                optimizer.step()
+                if scheduler is not None:
+                    scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                optimizer_steps += 1
+                pending = 0
             if limit and steps >= limit:
                 break
+        # A trailing partial accumulation group takes no optimizer step.
+        if pending:
+            optimizer.zero_grad(set_to_none=True)
         mean_loss = total_loss / max(steps, 1)
         writer.add_curve("loss", "train", epoch, mean_loss)
         emit(
@@ -509,7 +599,7 @@ def train_t8(
                 batch_size=eval_batch,
             )
             writer.add_curve("mean_iou", "validation", epoch, validation["mean_iou"])
-            if best.offer(validation["mean_iou"], epoch + 1, model.head):
+            if best.offer(validation["mean_iou"], epoch + 1, holder):
                 best_metrics = validation
             if device == "cuda":
                 torch.cuda.empty_cache()
@@ -525,31 +615,37 @@ def train_t8(
     wall = time.time() - started
     peak_mb = torch.cuda.max_memory_allocated() / (1024**2) if device == "cuda" else 0.0
     if best.state is not None:
-        model.head.load_state_dict(best.state)
+        holder.load_state_dict(best.state)
+        checkpoint_scope = "full_model" if ft else "head_only_frozen_backbone"
         path = writer.run_dir / "best_checkpoint.pt"
         torch.save(
             {
                 "epoch": best.epoch,
                 "score": best.score,
                 "state_dict": best.state,
-                "checkpoint_scope": "head_only_frozen_backbone",
+                "checkpoint_scope": checkpoint_scope,
                 "head_id": "lite_spatial_head_eodino_msi",
                 "feature_dim": FEATURE_DIM,
-                "protocol": "eodino_t8_msi_frozen",
+                "protocol": protocol.protocol_id,
+                **({"backbone_learning_rate": backbone_lr} if backbone_lr is not None else {}),
             },
             path,
         )
         writer.add_artifact(
             "checkpoint",
             "best_checkpoint.pt",
-            "validation-selected EO-DINO T8 head weights (frozen backbone)",
+            (
+                "validation-selected EO-DINO T8 full model weights (full fine-tune)"
+                if ft
+                else "validation-selected EO-DINO T8 head weights (frozen backbone)"
+            ),
         )
         writer.update(
             tags={
                 "selection": "best_validation_mean_iou",
                 "selected_epoch": str(best.epoch),
                 "validation_selection_score": f"{best.score:.4f}",
-                "checkpoint_scope": "head_only_frozen_backbone",
+                "checkpoint_scope": checkpoint_scope,
             }
         )
         if best_metrics is not None:
@@ -603,14 +699,15 @@ def train_t8(
     )
     summary = (
         f"mean_iou={metrics['mean_iou']:.4f} macro_f1={metrics['macro_f1']:.4f} "
-        f"({protocol.protocol_id}, {epochs} epochs, frozen, head {head_params} params, "
-        f"{wall / 60:.1f} min)"
+        f"({protocol.protocol_id}, {epochs} epochs, "
+        f"{'full fine-tune' if ft else 'frozen'}, "
+        f"trainable {trainable_params} params, {wall / 60:.1f} min)"
     )
     if limit or eval_limit:
         summary += " [SMOKE]"
     elif (
         epochs != OFFICIAL_EPOCHS
-        or batch_size != OFFICIAL_BATCH_SIZE
+        or effective_batch != OFFICIAL_BATCH_SIZE
         or norm_scenes != OFFICIAL_NORM_SCENES
     ):
         summary += " [REDUCED-BUDGET]"

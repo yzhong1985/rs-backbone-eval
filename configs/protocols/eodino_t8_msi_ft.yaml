@@ -1,0 +1,20 @@
+protocol_id: eodino_t8_msi_ft
+# T8 (Five-Billion-Pixels / GF-2) full fine-tune of EO-DINO ViT-L/16 through
+# its dynamic-wavelength MSI head (B/G/R/NIR, 480/560/660/830 nm) with the
+# shared LiteSpatialHead on layers 4/11/17/23 tokens. Matches the LIM
+# full-fine-tune recipe: 50 epochs, warmup1-cosine, head lr 1e-3, backbone lr
+# 5e-5, effective batch 2. Diagnostic panel, seed17 first; see
+# docs/design/EO-DINO_MSI全量微调FT_预声明_2026-12-28.md.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+seeds: [17]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 50
+lr_schedule: warmup1-cosine
+workers: [eodino]
+models: [eodino_vitl16]
+tasks: [T8]
