@@ -137,3 +137,14 @@
   epoch、macro F1、逐类 IoU、wall time、peak GPU memory。对照只作同任务
   诊断参考（不同主干/输入/头/预算），单 seed 不作架构排名；若 seed17 工程
   稳定且相对冻结档有明确方向，再单独预声明 seed42/73 复验。
+
+## 运行记录与修订（2026-12-28）
+
+- 正式 seed17：T8 `completed`（test mIoU 0.5970，87.0 min）；T11P `completed`
+  （test mIoU 0.2636，5.0 min）。
+- T13 首次正式 run `eodino_vitl16-T13-eodino_t13_msi_ft-train-17` 在 epoch 11
+  报 `non-finite training loss` 失败（保留 failed 记录，无 checkpoint）。核对
+  train manifest 10,800 个 tile 中有 38 个全背景窗口，micro batch 2 可能两个
+  tile 都是纯背景；T13 的 `CrossEntropyLoss(ignore_index=0)` 在全 ignore 目标
+  上返回 NaN。修复：训练循环跳过全 ignore micro-batch（与 T8 做法一致），
+  配方/协议不变；用新 run id `-v2` 重跑 T13，旧 failed run 不覆盖。

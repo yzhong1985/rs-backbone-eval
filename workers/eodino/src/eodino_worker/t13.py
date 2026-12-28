@@ -518,6 +518,12 @@ def train_t13(
         pending = 0
         for batch in loader:
             labels = batch["label"].to(device, non_blocking=True)
+            # CrossEntropyLoss(ignore_index=0) is NaN when an entire micro-batch
+            # is background-only; skip it (T8 has the same guard). The 10,800
+            # train tiles include 38 all-background windows, so batches of two
+            # can both be empty even though the full split has labels.
+            if int((labels != IGNORE_INDEX).sum()) == 0:
+                continue
             logits = forward_logits(batch["image"])
             if not torch.isfinite(logits).all():
                 raise RuntimeError("non-finite training logits; refusing to continue")
