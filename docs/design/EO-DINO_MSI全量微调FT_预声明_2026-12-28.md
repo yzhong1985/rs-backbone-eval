@@ -148,3 +148,12 @@
   tile 都是纯背景；T13 的 `CrossEntropyLoss(ignore_index=0)` 在全 ignore 目标
   上返回 NaN。修复：训练循环跳过全 ignore micro-batch（与 T8 做法一致），
   配方/协议不变；用新 run id `-v2` 重跑 T13，旧 failed run 不覆盖。
+
+
+## 复审失效标注（2026-12-29）
+
+- `cf7dfa2` 把 T13 全量微调默认的 2×4 梯度累积从“各微批 mean 等权相加”改为
+  “窗口 sum / 窗口有效像素”，后续又修正了全背景微批的窗口计数语义；因此 T13 FT
+  旧 run `eodino_vitl16-T13-eodino_t13_msi_ft-train-17-v2` 的 **0.5464 / val 0.5943**
+  以及对比表中的 +4.55 pp 均为修复前 stale 记录，待新 run id 重跑后替换。T8 FT 与
+  T11P FT 默认 accumulation=1，不受该修复影响；T13 冻结档（micro 8）也不受影响。

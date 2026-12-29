@@ -722,6 +722,8 @@ def test_t11p_audit_rejects_unpinned_manifest(tmp_path: Path) -> None:
 
 
 class _AccumTileDataset:
+    first_two_background = False
+
     def __init__(self, rows, _data_root, *, augment: bool, seed: int) -> None:
         self.rows = rows
 
@@ -735,6 +737,8 @@ class _AccumTileDataset:
         image = torch.full((4, 4, 4), float(index + 1), dtype=torch.float32)
         label = torch.zeros((4, 4), dtype=torch.long)
         valid = [1, 16, 2, 15, 3, 14, 4, 13][index % 8]
+        if self.first_two_background and index < 2:
+            valid = 0
         label.view(-1)[:valid] = 1
         return {"image": image, "label": label}
 
@@ -755,7 +759,9 @@ class _AccumT13Model(nn.Module):
         return logits
 
 
-def _run_t13_accumulation(tmp_path: Path, monkeypatch, *, micro: int, accum: int):
+def _run_t13_accumulation(
+    tmp_path: Path, monkeypatch, *, micro: int, accum: int, first_empty: bool = False
+):
     manifest = _write_t13_manifest(tmp_path)
     task_spec = _task("T13")
     run_id = f"accum-{micro}x{accum}"
@@ -763,7 +769,12 @@ def _run_t13_accumulation(tmp_path: Path, monkeypatch, *, micro: int, accum: int
     run_dir.mkdir(parents=True)
     writer = _TaskWriter(run_dir)
     model = _AccumT13Model()
-    monkeypatch.setattr(t13, "T13Tiles", _AccumTileDataset)
+    dataset_cls = type(
+        "Dataset",
+        (_AccumTileDataset,),
+        {"first_two_background": first_empty},
+    )
+    monkeypatch.setattr(t13, "T13Tiles", dataset_cls)
     monkeypatch.setattr(
         t13,
         "band_statistics",
@@ -814,4 +825,11 @@ def test_t13_gradient_accumulation_matches_full_batch_with_varied_valid_pixels(
     """Review 2026-12-29 P1: 2x4 must match 8x1 when valid-pixel counts differ."""
     full = _run_t13_accumulation(tmp_path, monkeypatch, micro=8, accum=1)
     split = _run_t13_accumulation(tmp_path, monkeypatch, micro=2, accum=4)
+    assert torch.allclose(full, split, atol=1e-6), (full, split)
+
+
+def test_t13_accumulation_counts_empty_microbatch_in_window(tmp_path: Path, monkeypatch) -> None:
+    """Review 2026-12-29 P1 follow-up: first background batch must not drop the window."""
+    full = _run_t13_accumulation(tmp_path, monkeypatch, micro=8, accum=1, first_empty=True)
+    split = _run_t13_accumulation(tmp_path, monkeypatch, micro=2, accum=4, first_empty=True)
     assert torch.allclose(full, split, atol=1e-6), (full, split)

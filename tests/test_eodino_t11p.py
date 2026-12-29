@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -359,3 +360,27 @@ def test_t11p_skips_all_ignore_batch_and_completes_with_valid_rows(
     assert writer.completed is True
     assert "full" not in (writer.notes or "").lower() or "frozen" in (writer.notes or "").lower()
     assert writer.tags["temporal_aggregation"].startswith("mean of frozen")
+
+
+def _replace_stack_preserving_mtime(path: Path, stack: np.ndarray) -> None:
+    stat = path.stat()
+    tmp = path.with_name(path.name + ".swap")
+    with tmp.open("wb") as handle:
+        np.save(handle, stack)
+    assert tmp.stat().st_size == stat.st_size
+    os.utime(tmp, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    os.replace(tmp, path)
+
+
+def test_t11p_verify_rehashes_replaced_file_with_same_size_and_mtime(
+    tmp_path: Path,
+) -> None:
+    """Review 2026-12-29 P2 follow-up: cache key must include inode/ctime identity."""
+    row = _write_pastis_row(tmp_path)
+    t11p.verify_manifest_checksums([row], tmp_path)  # prime the digest cache
+    stack_path = tmp_path / row["aux_paths"]["s2_path"]
+    stack = np.load(stack_path)
+    stack[[1, 2]] = stack[[2, 1]]
+    _replace_stack_preserving_mtime(stack_path, stack)
+    with pytest.raises(ValueError, match="S2 stack sha256"):
+        t11p._frames(row, tmp_path)

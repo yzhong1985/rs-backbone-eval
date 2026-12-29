@@ -517,40 +517,38 @@ def train_t13(
         optimizer.zero_grad(set_to_none=True)
         total_loss_sum = 0.0
         total_valid = 0
-        batches = 0
         pending = 0
         window_valid = 0
-        for batch in loader:
+        for batch_index, batch in enumerate(loader):
             labels = batch["label"].to(device, non_blocking=True)
             # CrossEntropyLoss(ignore_index=0) is NaN when an entire micro-batch
-            # is background-only; skip it (T8 has the same guard). The 10,800
-            # train tiles include 38 all-background windows, so batches of two
-            # can both be empty even though the full split has labels.
+            # is background-only. Count it in the original accumulation window
+            # but do not backpropagate it; the window steps whenever it has at
+            # least one valid pixel (review 2026-12-29 P1 follow-up).
             valid_pixels = int((labels != IGNORE_INDEX).sum().item())
-            if valid_pixels == 0:
-                continue
-            logits = forward_logits(batch["image"])
-            if not torch.isfinite(logits).all():
-                raise RuntimeError("non-finite training logits; refusing to continue")
-            loss_sum = criterion(logits.float(), labels)
-            if not torch.isfinite(loss_sum):
-                raise RuntimeError("non-finite training loss; refusing to continue")
-            loss_sum.backward()
+            if valid_pixels > 0:
+                logits = forward_logits(batch["image"])
+                if not torch.isfinite(logits).all():
+                    raise RuntimeError("non-finite training logits; refusing to continue")
+                loss_sum = criterion(logits.float(), labels)
+                if not torch.isfinite(loss_sum):
+                    raise RuntimeError("non-finite training loss; refusing to continue")
+                loss_sum.backward()
+                window_valid += valid_pixels
+                total_loss_sum += float(loss_sum.detach())
+                total_valid += valid_pixels
             pending += 1
-            window_valid += valid_pixels
-            total_loss_sum += float(loss_sum.detach())
-            total_valid += valid_pixels
-            batches += 1
             if pending == accumulation:
-                scale_accumulated_gradients(optimizer_parameters, window_valid)
-                optimizer.step()
-                if scheduler is not None:
-                    scheduler.step()
+                if window_valid > 0:
+                    scale_accumulated_gradients(optimizer_parameters, window_valid)
+                    optimizer.step()
+                    if scheduler is not None:
+                        scheduler.step()
+                    optimizer_steps += 1
                 optimizer.zero_grad(set_to_none=True)
-                optimizer_steps += 1
                 pending = 0
                 window_valid = 0
-            if limit and batches >= limit:
+            if limit and batch_index + 1 >= limit:
                 break
         # Match the T13 reference: a trailing partial accumulation group takes no step.
         if pending:

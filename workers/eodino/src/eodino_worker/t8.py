@@ -555,35 +555,34 @@ def train_t8(
         optimizer.zero_grad(set_to_none=True)
         pending = 0
         window_valid = 0
-        total_loss_sum, total_valid, steps = 0.0, 0, 0
-        for batch in loader:
+        total_loss_sum, total_valid = 0.0, 0
+        for batch_index, batch in enumerate(loader):
             images = (batch["image"].to(device) - means) / stds
             labels = batch["label"].to(device)
             valid_pixels = int((labels != IGNORE_INDEX).sum().item())
-            if valid_pixels == 0:
-                continue
-            logits = model(images, waves.expand(images.shape[0], -1))
-            if not torch.isfinite(logits).all():
-                raise RuntimeError("non-finite training logits; refusing to continue")
-            loss_sum = criterion(logits.float(), labels)
-            if not torch.isfinite(loss_sum):
-                raise RuntimeError("non-finite training loss; refusing to continue")
-            loss_sum.backward()
+            if valid_pixels > 0:
+                logits = model(images, waves.expand(images.shape[0], -1))
+                if not torch.isfinite(logits).all():
+                    raise RuntimeError("non-finite training logits; refusing to continue")
+                loss_sum = criterion(logits.float(), labels)
+                if not torch.isfinite(loss_sum):
+                    raise RuntimeError("non-finite training loss; refusing to continue")
+                loss_sum.backward()
+                window_valid += valid_pixels
+                total_loss_sum += float(loss_sum.detach())
+                total_valid += valid_pixels
             pending += 1
-            window_valid += valid_pixels
-            total_loss_sum += float(loss_sum.detach())
-            total_valid += valid_pixels
-            steps += 1
             if pending == accumulation:
-                scale_accumulated_gradients(optimizer_parameters, window_valid)
-                optimizer.step()
-                if scheduler is not None:
-                    scheduler.step()
+                if window_valid > 0:
+                    scale_accumulated_gradients(optimizer_parameters, window_valid)
+                    optimizer.step()
+                    if scheduler is not None:
+                        scheduler.step()
+                    optimizer_steps += 1
                 optimizer.zero_grad(set_to_none=True)
-                optimizer_steps += 1
                 pending = 0
                 window_valid = 0
-            if limit and steps >= limit:
+            if limit and batch_index + 1 >= limit:
                 break
         # A trailing partial accumulation group takes no optimizer step.
         if pending:

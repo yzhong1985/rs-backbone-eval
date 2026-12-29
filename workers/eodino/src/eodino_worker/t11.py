@@ -118,19 +118,45 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-_FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+_FILE_SHA256_CACHE: dict[tuple[str, int, int, int, int, int], str] = {}
+
+
+def _file_identity(stat) -> tuple[int, int, int, int, int]:
+    """Identity of the actual file on disk: device, inode, ctime, mtime, size."""
+    return (
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_ctime_ns,
+        stat.st_mtime_ns,
+        stat.st_size,
+    )
 
 
 def _cached_file_sha256(path: Path) -> str:
     stat = path.stat()
-    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    identity = _file_identity(stat)
+    key = (str(path), *identity)
     cached = _FILE_SHA256_CACHE.get(key)
     if cached is None:
         cached = _sha256_file(path)
+        if _file_identity(path.stat()) != identity:
+            raise ValueError(f"{path}: S2 stack file changed while hashing")
         for old_key in [item for item in _FILE_SHA256_CACHE if item[0] == str(path)]:
             del _FILE_SHA256_CACHE[old_key]
         _FILE_SHA256_CACHE[key] = cached
     return cached
+
+
+def _assert_file_identity(path: Path, identity: tuple[int, ...], sample_id: str) -> None:
+    try:
+        now = _file_identity(path.stat())
+    except FileNotFoundError as exc:
+        raise ValueError(f"sample {sample_id}: S2 stack disappeared before reading") from exc
+    if now != identity:
+        raise ValueError(
+            f"sample {sample_id}: S2 stack file identity changed after checksum "
+            "verification; refusing to read swapped frames"
+        )
 
 
 def _parse_frame_indices(raw, sample_id: str) -> list[int]:
@@ -146,7 +172,9 @@ def _parse_frame_indices(raw, sample_id: str) -> list[int]:
     return parsed
 
 
-def verify_row_pins(row: dict, data_root: Path) -> tuple[Path, list[int], list[int]]:
+def _verify_row_pins_full(
+    row: dict, data_root: Path
+) -> tuple[Path, list[int], list[int], tuple[int, int, int, int, int]]:
     """Verify date-sequence, 20-bin index and S2 stack digest pins for one row."""
     aux = row.get("aux_paths") or {}
     s2_rel = aux.get("s2_path")
@@ -186,12 +214,19 @@ def verify_row_pins(row: dict, data_root: Path) -> tuple[Path, list[int], list[i
         or any(char not in "0123456789abcdef" for char in pinned_s2.lower())
     ):
         raise ValueError(f"sample {row['sample_id']}: malformed s2_sha256 pin {pinned_s2!r}")
+    identity = _file_identity(stack_file.stat())
     actual_s2 = _cached_file_sha256(stack_file)
+    _assert_file_identity(stack_file, identity, str(row["sample_id"]))
     if actual_s2 != pinned_s2.lower():
         raise ValueError(
             f"sample {row['sample_id']}: S2 stack sha256 {actual_s2} != manifest "
             f"s2_sha256 {pinned_s2}; refusing swapped or modified frames"
         )
+    return stack_file, dates, pinned_indices, identity
+
+
+def verify_row_pins(row: dict, data_root: Path) -> tuple[Path, list[int], list[int]]:
+    stack_file, dates, pinned_indices, _identity = _verify_row_pins_full(row, data_root)
     return stack_file, dates, pinned_indices
 
 
@@ -203,7 +238,8 @@ def verify_manifest_pins(rows: list[dict], data_root: Path) -> None:
 
 def _decode_row(row: dict, data_root: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return ``((20,10,128,128) raw DN, labels, positions)`` for one T11 row."""
-    stack_file, dates, indices = verify_row_pins(row, data_root)
+    stack_file, dates, indices, identity = _verify_row_pins_full(row, data_root)
+    _assert_file_identity(stack_file, identity, str(row["sample_id"]))
     stack = np.load(stack_file, mmap_mode="r")
     if stack.shape[0] != len(dates):
         raise ValueError(
@@ -225,6 +261,7 @@ def _decode_row(row: dict, data_root: Path) -> tuple[np.ndarray, np.ndarray, np.
     positions = np.asarray(
         [_date_position(int(dates[index])) for index in indices], dtype=np.float32
     )
+    _assert_file_identity(stack_file, identity, str(row["sample_id"]))
     return frames, labels, positions
 
 
@@ -614,9 +651,9 @@ def train_t11(
         optimizer.zero_grad(set_to_none=True)
         pending = 0
         window_valid = 0
-        total_loss_sum, total_valid, steps = 0.0, 0, 0
-        for start in range(0, len(train_rows), micro):
-            if limit and steps >= limit:
+        total_loss_sum, total_valid = 0.0, 0
+        for batch_index, start in enumerate(range(0, len(train_rows), micro)):
+            if limit and batch_index >= limit:
                 break
             chunk = [train_rows[index] for index in order[start : start + micro]]
             decoded = [_decode_row(row, data_root) for row in chunk]
@@ -624,29 +661,28 @@ def train_t11(
             images = (images - means) / stds
             labels_np = np.stack([item[1] for item in decoded])
             valid_pixels = int((labels_np != IGNORE_INDEX).sum())
-            if valid_pixels == 0:
-                continue
-            labels = torch.from_numpy(labels_np).to(device)
-            positions = torch.from_numpy(np.stack([item[2] for item in decoded])).to(device)
-            logits = model(images, waves, positions)
-            if not torch.isfinite(logits).all():
-                raise RuntimeError("non-finite training logits; refusing to continue")
-            loss_sum = criterion(logits.float(), labels)
-            if not torch.isfinite(loss_sum):
-                raise RuntimeError("non-finite training loss; refusing to continue")
-            loss_sum.backward()
+            if valid_pixels > 0:
+                labels = torch.from_numpy(labels_np).to(device)
+                positions = torch.from_numpy(np.stack([item[2] for item in decoded])).to(device)
+                logits = model(images, waves, positions)
+                if not torch.isfinite(logits).all():
+                    raise RuntimeError("non-finite training logits; refusing to continue")
+                loss_sum = criterion(logits.float(), labels)
+                if not torch.isfinite(loss_sum):
+                    raise RuntimeError("non-finite training loss; refusing to continue")
+                loss_sum.backward()
+                window_valid += valid_pixels
+                total_loss_sum += float(loss_sum.detach())
+                total_valid += valid_pixels
             pending += 1
-            window_valid += valid_pixels
-            total_loss_sum += float(loss_sum.detach())
-            total_valid += valid_pixels
-            steps += 1
             if pending == accumulation:
-                scale_accumulated_gradients(optimizer_parameters, window_valid)
-                optimizer.step()
-                if scheduler is not None:
-                    scheduler.step()
+                if window_valid > 0:
+                    scale_accumulated_gradients(optimizer_parameters, window_valid)
+                    optimizer.step()
+                    if scheduler is not None:
+                        scheduler.step()
+                    optimizer_steps += 1
                 optimizer.zero_grad(set_to_none=True)
-                optimizer_steps += 1
                 pending = 0
                 window_valid = 0
         if pending:

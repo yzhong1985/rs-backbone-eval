@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -332,3 +333,21 @@ def test_formal_t11_manifest_requires_pinned_counts_and_hash(tmp_path: Path) -> 
         require_formal_pastis_manifest(manifest, "T11", 1455, 482, 496)
     with pytest.raises(ValueError, match="fixed manifest splits"):
         require_formal_pastis_manifest(manifest, "T11P", 1200, 482, 496)
+
+
+def test_t11_verify_rehashes_replaced_file_with_same_size_and_mtime(tmp_path: Path) -> None:
+    """Review 2026-12-29 P2 follow-up: cache key must include inode/ctime identity."""
+    row = _write_t11_row(tmp_path)
+    t11.verify_manifest_pins([row], tmp_path)  # prime the digest cache
+    stack_path = tmp_path / row["aux_paths"]["s2_path"]
+    stat = stack_path.stat()
+    stack = np.load(stack_path)
+    stack[[0, 1]] = stack[[1, 0]]
+    tmp_stack = stack_path.with_name(stack_path.name + ".swap")
+    with tmp_stack.open("wb") as handle:
+        np.save(handle, stack)
+    assert tmp_stack.stat().st_size == stat.st_size
+    os.utime(tmp_stack, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    os.replace(tmp_stack, stack_path)
+    with pytest.raises(ValueError, match="S2 stack sha256"):
+        t11._decode_row(row, tmp_path)

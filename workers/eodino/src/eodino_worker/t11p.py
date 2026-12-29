@@ -109,22 +109,48 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-_FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+_FILE_SHA256_CACHE: dict[tuple[str, int, int, int, int, int], str] = {}
+
+
+def _file_identity(stat) -> tuple[int, int, int, int, int]:
+    """Identity of the actual file on disk: device, inode, ctime, mtime, size."""
+    return (
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_ctime_ns,
+        stat.st_mtime_ns,
+        stat.st_size,
+    )
 
 
 def _cached_file_sha256(path: Path) -> str:
     stat = path.stat()
-    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    identity = _file_identity(stat)
+    key = (str(path), *identity)
     cached = _FILE_SHA256_CACHE.get(key)
     if cached is None:
         cached = _sha256_file(path)
+        if _file_identity(path.stat()) != identity:
+            raise ValueError(f"{path}: S2 stack file changed while hashing")
         for old_key in [item for item in _FILE_SHA256_CACHE if item[0] == str(path)]:
             del _FILE_SHA256_CACHE[old_key]
         _FILE_SHA256_CACHE[key] = cached
     return cached
 
 
-def _verify_s2_checksum(row: dict, data_root: Path) -> None:
+def _assert_file_identity(path: Path, identity: tuple[int, ...], sample_id: str) -> None:
+    try:
+        now = _file_identity(path.stat())
+    except FileNotFoundError as exc:
+        raise ValueError(f"sample {sample_id}: S2 stack disappeared before reading") from exc
+    if now != identity:
+        raise ValueError(
+            f"sample {sample_id}: S2 stack file identity changed after checksum "
+            "verification; refusing to read swapped frames"
+        )
+
+
+def _verify_s2_checksum(row: dict, data_root: Path) -> tuple[int, ...]:
     """Verify the S2 stack bytes against ``ManifestSample.checksum``.
 
     T11P's builder stores the SHA-256 of ``S2_<id>.npy`` in ``checksum``;
@@ -146,12 +172,15 @@ def _verify_s2_checksum(row: dict, data_root: Path) -> None:
         )
     if not stack_file.is_file():
         raise ValueError(f"sample {row.get('sample_id', '?')}: S2 stack missing: {stack_path}")
+    identity = _file_identity(stack_file.stat())
     actual = _cached_file_sha256(stack_file)
+    _assert_file_identity(stack_file, identity, str(row.get("sample_id", "?")))
     if actual != expected.lower():
         raise ValueError(
             f"sample {row.get('sample_id', '?')}: S2 stack sha256 {actual} != manifest "
             f"checksum {expected}; refusing swapped or modified frames"
         )
+    return identity
 
 
 def verify_manifest_checksums(rows: list[dict], data_root: Path) -> None:
@@ -164,7 +193,7 @@ def _frames(row: dict, data_root: Path) -> np.ndarray:
     """``(T=4, 6, 128, 128)`` float32 raw DN for the four 2019 frames."""
     aux = row.get("aux_paths") or {}
     stack_path = aux.get("s2_path") or row["image_paths"][0]
-    _verify_s2_checksum(row, data_root)
+    identity = _verify_s2_checksum(row, data_root)
     dates_source = aux.get("dates_source")
     if not dates_source:
         raise ValueError(f"sample {row['sample_id']}: aux_paths has no dates_source")
@@ -184,7 +213,9 @@ def _frames(row: dict, data_root: Path) -> np.ndarray:
             f"sample {row['sample_id']}: dates_source selects {selected_dates}, "
             f"but manifest timestamps are {manifest_dates}; refusing to read drifted frames"
         )
-    stack = np.load(data_root / stack_path, mmap_mode="r")
+    stack_file = data_root / stack_path
+    _assert_file_identity(stack_file, identity, str(row["sample_id"]))
+    stack = np.load(stack_file, mmap_mode="r")
     if len(dates) != stack.shape[0]:
         raise ValueError(
             f"sample {row['sample_id']}: dates_source has {len(dates)} dates but "
@@ -219,7 +250,9 @@ def _frames(row: dict, data_root: Path) -> np.ndarray:
                 f"sample {row['sample_id']}: dates_source selects frame indices {frames}, "
                 f"but manifest pins {pinned_indices}; refusing shifted frame indices"
             )
-    return np.asarray(stack[frames][:, S2_INDICES], dtype=np.float32)
+    values = np.asarray(stack[frames][:, S2_INDICES], dtype=np.float32)
+    _assert_file_identity(stack_file, identity, str(row["sample_id"]))
+    return values
 
 
 def channel_statistics(
@@ -567,8 +600,10 @@ def train_t11p(
         optimizer.zero_grad(set_to_none=True)
         pending = 0
         window_valid = 0
-        total_loss_sum, total_valid, steps = 0.0, 0, 0
-        for start in range(0, len(order), batch_size):
+        total_loss_sum, total_valid = 0.0, 0
+        for batch_index, start in enumerate(range(0, len(order), batch_size)):
+            if limit and batch_index >= limit:
+                break
             chunk = [train_rows[i] for i in order[start : start + batch_size]]
             images = torch.from_numpy(np.stack([_frames(row, data_root) for row in chunk])).to(
                 device
@@ -578,34 +613,31 @@ def train_t11p(
                 device
             )
             valid_pixels = int((labels != IGNORE_INDEX).sum().item())
-            if valid_pixels == 0:
-                # Two all-void patches would make CrossEntropyLoss(mean) NaN;
-                # skip the batch and let the zero-update guard below fail if
-                # every training batch is empty (review 2026-12-29 P2).
-                continue
-            logits = model(images, waves)
-            if not torch.isfinite(logits).all():
-                raise RuntimeError("non-finite training logits; refusing to continue")
-            loss_sum = criterion(logits.float(), labels)
-            if not torch.isfinite(loss_sum):
-                raise RuntimeError("non-finite training loss; refusing to continue")
-            loss_sum.backward()
+            if valid_pixels > 0:
+                logits = model(images, waves)
+                if not torch.isfinite(logits).all():
+                    raise RuntimeError("non-finite training logits; refusing to continue")
+                loss_sum = criterion(logits.float(), labels)
+                if not torch.isfinite(loss_sum):
+                    raise RuntimeError("non-finite training loss; refusing to continue")
+                loss_sum.backward()
+                window_valid += valid_pixels
+                total_loss_sum += float(loss_sum.detach())
+                total_valid += valid_pixels
+            # Two all-void patches would make CrossEntropyLoss(mean) NaN; count
+            # the original micro-batch in the accumulation window but skip its
+            # loss, and let the zero-update guard fail if every batch is empty.
             pending += 1
-            window_valid += valid_pixels
-            total_loss_sum += float(loss_sum.detach())
-            total_valid += valid_pixels
-            steps += 1
             if pending == accumulation:
-                scale_accumulated_gradients(optimizer_parameters, window_valid)
-                optimizer.step()
-                if scheduler is not None:
-                    scheduler.step()
+                if window_valid > 0:
+                    scale_accumulated_gradients(optimizer_parameters, window_valid)
+                    optimizer.step()
+                    if scheduler is not None:
+                        scheduler.step()
+                    optimizer_steps += 1
                 optimizer.zero_grad(set_to_none=True)
-                optimizer_steps += 1
                 pending = 0
                 window_valid = 0
-            if limit and steps >= limit:
-                break
         # A trailing partial accumulation group takes no optimizer step.
         if pending:
             optimizer.zero_grad(set_to_none=True)
