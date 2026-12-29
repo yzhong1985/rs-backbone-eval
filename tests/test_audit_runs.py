@@ -465,6 +465,15 @@ def test_eodino_accumulation_fix_scope() -> None:
     assert core_audit.EODINO_ACCUM in core_audit.required_fixes(
         "T13", "eodino_vitl16", "full_finetune", "eodino_t13_msi_ft"
     )
+    assert core_audit.EODINO_ACCUM_WINDOW in core_audit.required_fixes(
+        "T13", "eodino_vitl16", "full_finetune", "eodino_t13_msi_ft"
+    )
+    assert core_audit.EODINO_ACCUM_WINDOW in core_audit.required_fixes(
+        "T11", "eodino_vitl16", "frozen_probe", "eodino_t11_s2_20bin_frozen"
+    )
+    assert core_audit.EODINO_ACCUM_WINDOW not in core_audit.required_fixes(
+        "T13", "eodino_vitl16", "frozen_probe", "eodino_t13_msi_frozen"
+    )
     assert core_audit.EODINO_ACCUM not in core_audit.required_fixes(
         "T13", "eodino_vitl16", "frozen_probe", "eodino_t13_msi_frozen"
     )

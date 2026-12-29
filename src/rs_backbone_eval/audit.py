@@ -61,6 +61,9 @@ PRITHVI_ANYSAT_T11P_BUDGET = (
 # T13 full fine-tune and T11 (frozen + FT) accumulated per-micro-batch means
 # before cf7dfa2; the window-scaled gradient changes their training objective.
 EODINO_ACCUM = "cf7dfa2"
+# f09e13f counted all-background micro-batches in the original accumulation
+# window; runs before it could drop valid gradients from a partly empty window.
+EODINO_ACCUM_WINDOW = "f09e13f"
 
 UNKNOWN = "unknown"
 OK = "ok"
@@ -310,6 +313,7 @@ def required_fixes(task: str, model: str, regime: str, protocol: str | None = No
         # accum 4, both frozen and FT) trained a different effective objective
         # before it; T8/T11P defaults had accum 1 and stay unaffected.
         fixes.append(EODINO_ACCUM)
+        fixes.append(EODINO_ACCUM_WINDOW)
     if task == "T11D" and model == "clay_v1_5" and protocol and "fusion" in protocol:
         # 18b6ab3 made stage A filter on teacher support instead of task labels
         # and split accumulation over valid samples; both change the projector
