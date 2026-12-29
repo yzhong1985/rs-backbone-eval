@@ -1,0 +1,21 @@
+protocol_id: eodino_t11_s2_20bin_ft
+# T11 (PASTIS-HD) S2 20-bin full fine-tune: all 24 EO-DINO ViT-L/16 blocks,
+# the MSI head, LTAE2d temporal encoder and UPerNet head are trained on ten
+# PASTIS S2 bands over 20 deterministic linspace frames. Same T11 main-table
+# budget as *_s2_20bin (8 epochs, constant lr, effective batch 8) with head lr
+# 1e-3 and backbone lr 1e-4 (matching the default LIM T11 FT recipe). Final
+# epoch readout on 482 validation / 496 test patches, void 19 ignored.
+# Diagnostic panel, seed17 first; see
+# docs/design/T11_EO-DINO_S2_20bin冻结与FT_预声明_2026-12-29.md.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: false
+panel: diagnostic
+seeds: [17]
+learning_rate: 0.001
+backbone_learning_rate: 0.0001
+epochs: 8
+workers: [eodino]
+models: [eodino_vitl16]
+tasks: [T11]

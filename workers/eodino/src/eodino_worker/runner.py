@@ -28,7 +28,7 @@ from rs_backbone_eval.worker_runtime import RunWriter, emit_event
 if __package__ in (None, ""):  # executed as a plain script
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-TASK_IDS = {"T8", "T13", "T11P"}
+TASK_IDS = {"T8", "T13", "T11", "T11P"}
 T8_PROTOCOLS = {
     "eodino_t8_msi_frozen": {
         "head": "lite_spatial_head",
@@ -63,6 +63,18 @@ T11P_PROTOCOLS = {
         "head": "conv1x1",
         "feature_dim": 4096,
         "head_channels": 4096,
+    },
+}
+T11_PROTOCOLS = {
+    "eodino_t11_s2_20bin_frozen": {
+        "head": "ltae2d_upernet",
+        "feature_dim": 4096,
+        "head_channels": 256,
+    },
+    "eodino_t11_s2_20bin_ft": {
+        "head": "ltae2d_upernet",
+        "feature_dim": 4096,
+        "head_channels": 256,
     },
 }
 
@@ -225,6 +237,7 @@ def train_action(request: WorkerRequest, writer: RunWriter, event_log) -> int:
     recipes = {
         "T8": T8_PROTOCOLS,
         "T13": T13_PROTOCOLS,
+        "T11": T11_PROTOCOLS,
         "T11P": T11P_PROTOCOLS,
     }[task_spec.task_id]
     if protocol.protocol_id not in recipes:
@@ -269,6 +282,17 @@ def train_action(request: WorkerRequest, writer: RunWriter, event_log) -> int:
         if task_spec.task_id == "T13":
             t13 = _load_module("t13")
             return t13.train_t13(
+                request,
+                writer,
+                event_log,
+                protocol=protocol,
+                task_spec=task_spec,
+                checkpoint=checkpoint,
+                model_id=model_spec.model_id,
+            )
+        if task_spec.task_id == "T11":
+            t11 = _load_module("t11")
+            return t11.train_t11(
                 request,
                 writer,
                 event_log,

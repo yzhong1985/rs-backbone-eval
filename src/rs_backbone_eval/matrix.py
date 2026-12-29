@@ -193,6 +193,9 @@ PROTOCOL_TRACKS = {
     "eodino_t11p_msi6_frozen": "EODB6R",
     # EO-DINO full fine-tune six-band temporal-mean probe (diagnostic, seed17 first).
     "eodino_t11p_msi6_ft": "EODB6F",
+    # EO-DINO S2 20-bin T11 main-table track (ten bands + LTAE2d, diagnostic).
+    "eodino_t11_s2_20bin_frozen": "EODT11S",
+    "eodino_t11_s2_20bin_ft": "EODT11F",
     "whu_r": "WR",
     "whu_r_null_zero": "WRN0",
     "whu_r_null_shuffle": "WRNS",
@@ -353,6 +356,8 @@ TRACK_NAMES = {
     "EODW0F": "WHU 全量微调 EO-DINO ViT-L/16 MSI 四波段 + UPerNet 头，纯 CE（T13 FT，诊断）",
     "EODB6R": "六波段 S2 冻结 EO-DINO MSI + temporal-mean token 头（T11P，诊断）",
     "EODB6F": "六波段 S2 全量微调 EO-DINO MSI + temporal-mean token 头（T11P FT，诊断）",
+    "EODT11S": "T11 S2 20-bin 冻结 EO-DINO MSI 十波段 + LTAE2d + UPerNet（诊断）",
+    "EODT11F": "T11 S2 20-bin 全量微调 EO-DINO MSI 十波段 + LTAE2d + UPerNet（诊断）",
     "W0L": "WHU B0 学习率扫描（T13，诊断）",
     "WR": "WHU 真 AEF 2019 深层注入参考（T13 R，部署需 AEF，诊断）",
     "WRN0": "WHU R_null：AEF 置零（T13，诊断）",
@@ -467,6 +472,8 @@ TRACK_ORDER = [
     "BRTE",
     "EODT8",
     "EODT8F",
+    "EODT11S",
+    "EODT11F",
     "EODB6R",
     "EODB6F",
     "BRNC",
@@ -639,9 +646,11 @@ DIAGNOSTIC_TRACKS = {
     # T14 change baseline: diagnostic until a gate promotes it. Its runs stay in the
     # report's detail tables but not in the matrix, scorecard, Pareto or portal.
     "change",
-    # EO-DINO T8 is an out-of-domain diagnostic; promoted only by a later gate.
+    # EO-DINO T8/T11 are out-of-domain diagnostics; promoted only by a later gate.
     "EODT8",
     "EODT8F",
+    "EODT11S",
+    "EODT11F",
     # T16 Hebei forestry: out-of-domain RGB diagnostic (single sensor, single
     # worker). All four arms stay diagnostic and never feed headline/scorecard/D1.
     "H0",

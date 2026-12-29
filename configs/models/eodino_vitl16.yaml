@@ -18,4 +18,6 @@ protocols:
   - eodino_t8_msi_ft
   - eodino_t13_msi_ft
   - eodino_t11p_msi6_ft
+  - eodino_t11_s2_20bin_frozen
+  - eodino_t11_s2_20bin_ft
 worker_command: [uv, run, --project, workers/eodino, python, workers/eodino/src/eodino_worker/runner.py]
