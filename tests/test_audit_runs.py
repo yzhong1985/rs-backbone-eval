@@ -457,3 +457,24 @@ def test_512_filter_boundary_is_bf4d9e7() -> None:
     ancestry = audit.Ancestry(ROOT)
     assert ancestry.verdict("27971b3", fixes) == audit.STALE
     assert ancestry.verdict("bf4d9e7", fixes) == audit.OK
+
+
+def test_eodino_accumulation_fix_scope() -> None:
+    from rs_backbone_eval import audit as core_audit
+
+    assert core_audit.EODINO_ACCUM in core_audit.required_fixes(
+        "T13", "eodino_vitl16", "full_finetune", "eodino_t13_msi_ft"
+    )
+    assert core_audit.EODINO_ACCUM not in core_audit.required_fixes(
+        "T13", "eodino_vitl16", "frozen_probe", "eodino_t13_msi_frozen"
+    )
+    for protocol in ("eodino_t11_s2_20bin_frozen", "eodino_t11_s2_20bin_ft"):
+        assert core_audit.EODINO_ACCUM in core_audit.required_fixes(
+            "T11", "eodino_vitl16", "frozen_probe", protocol
+        )
+    assert core_audit.EODINO_ACCUM not in core_audit.required_fixes(
+        "T11P", "eodino_vitl16", "full_finetune", "eodino_t11p_msi6_ft"
+    )
+    assert core_audit.EODINO_ACCUM not in core_audit.required_fixes(
+        "T8", "eodino_vitl16", "full_finetune", "eodino_t8_msi_ft"
+    )

@@ -58,6 +58,9 @@ T13_BOUNDARY = "74f6e77073d2016d1103f23a7cd612aaee46123b"
 PRITHVI_ANYSAT_T11P_BUDGET = (
     "e4394cd"  # Prithvi/AnySat T11P: _e20 probes and raw_zscore ran 8 epochs, not the declared 20
 )
+# T13 full fine-tune and T11 (frozen + FT) accumulated per-micro-batch means
+# before cf7dfa2; the window-scaled gradient changes their training objective.
+EODINO_ACCUM = "cf7dfa2"
 
 UNKNOWN = "unknown"
 OK = "ok"
@@ -298,6 +301,15 @@ def required_fixes(task: str, model: str, regime: str, protocol: str | None = No
         # 20 epochs with warmup-cosine. Earlier runs of the same protocol ran 8
         # epochs with a constant schedule, so they are not comparable.
         fixes.append(PRITHVI_ANYSAT_T11P_BUDGET)
+    if model == "eodino_vitl16" and (
+        (task == "T13" and regime == "full_finetune") or task == "T11"
+    ):
+        # cf7dfa2 replaced per-micro-batch mean CE + equal weighting with a
+        # window sum scaled once by the window's valid-pixel count. T13 full
+        # fine-tune (default micro 2 x accum 4) and T11 (default micro 2 x
+        # accum 4, both frozen and FT) trained a different effective objective
+        # before it; T8/T11P defaults had accum 1 and stay unaffected.
+        fixes.append(EODINO_ACCUM)
     if task == "T11D" and model == "clay_v1_5" and protocol and "fusion" in protocol:
         # 18b6ab3 made stage A filter on teacher support instead of task labels
         # and split accumulation over valid samples; both change the projector

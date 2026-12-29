@@ -719,3 +719,99 @@ def test_t11p_audit_rejects_unpinned_manifest(tmp_path: Path) -> None:
     write_manifest(manifest, pinned)
     audit = eodino_validation.audit_eodino_manifest(manifest, task)
     assert audit.sample_count == 3
+
+
+class _AccumTileDataset:
+    def __init__(self, rows, _data_root, *, augment: bool, seed: int) -> None:
+        self.rows = rows
+
+    def set_epoch(self, _epoch: int) -> None:
+        return None
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, index: int) -> dict:
+        image = torch.full((4, 4, 4), float(index + 1), dtype=torch.float32)
+        label = torch.zeros((4, 4), dtype=torch.long)
+        valid = [1, 16, 2, 15, 3, 14, 4, 13][index % 8]
+        label.view(-1)[:valid] = 1
+        return {"image": image, "label": label}
+
+
+class _AccumT13Model(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.head = nn.Linear(1, 1, bias=False)
+        with torch.no_grad():
+            self.head.weight.fill_(0.5)
+
+    def forward(self, images: torch.Tensor, _waves: torch.Tensor) -> torch.Tensor:
+        batch = images.shape[0]
+        weight = self.head.weight.reshape(())
+        feature = images.float().mean(dim=(1, 2, 3))
+        logits = torch.zeros(batch, t13.NUM_CLASSES, 4, 4)
+        logits[:, 1, :, :] = (weight * feature).view(batch, 1, 1)
+        return logits
+
+
+def _run_t13_accumulation(tmp_path: Path, monkeypatch, *, micro: int, accum: int):
+    manifest = _write_t13_manifest(tmp_path)
+    task_spec = _task("T13")
+    run_id = f"accum-{micro}x{accum}"
+    run_dir = tmp_path / "runs" / run_id
+    run_dir.mkdir(parents=True)
+    writer = _TaskWriter(run_dir)
+    model = _AccumT13Model()
+    monkeypatch.setattr(t13, "T13Tiles", _AccumTileDataset)
+    monkeypatch.setattr(
+        t13,
+        "band_statistics",
+        lambda *_a, **_k: (np.ones(4, dtype=np.float32), np.ones(4, dtype=np.float32)),
+    )
+    monkeypatch.setattr(t13, "build_backbone", lambda *_a, **_k: nn.Module())
+    monkeypatch.setattr(t13, "EOdinot13", lambda *_a, **_k: model)
+    monkeypatch.setattr(
+        t13,
+        "score_sheets",
+        lambda *_a, **_k: ({"mean_iou": 0.5, "macro_f1": 0.5}, {"sheet": []}),
+    )
+    monkeypatch.setenv("EODINO_WORKER_DEVICE", "cpu")
+    monkeypatch.setenv("EODINO_WORKER_MICRO_BATCH", str(micro))
+    monkeypatch.setenv("EODINO_WORKER_GRAD_ACCUM", str(accum))
+    monkeypatch.setenv("EODINO_WORKER_GRAD_CHECKPOINT", "0")
+    monkeypatch.setenv("EODINO_WORKER_NUM_WORKERS", "0")
+    monkeypatch.delenv("EODINO_WORKER_LIMIT_BATCHES", raising=False)
+    monkeypatch.delenv("EODINO_WORKER_EVAL_SHEETS", raising=False)
+    protocol = SimpleNamespace(
+        protocol_id="eodino_t13_msi_frozen",
+        regime="frozen_probe",
+        train_backbone=False,
+        epochs=1,
+        learning_rate=0.001,
+        lr_schedule=None,
+    )
+    request = SimpleNamespace(
+        run_id=run_id, manifest_path=str(manifest), data_root=str(tmp_path), seed=17
+    )
+    code = t13.train_t13(
+        request,
+        writer,
+        lambda *_a, **_k: None,
+        protocol=protocol,
+        task_spec=task_spec,
+        checkpoint=tmp_path / "dummy.pt",
+        model_id="eodino_vitl16",
+    )
+    assert code == 0
+    payload = torch.load(run_dir / "best_checkpoint.pt", map_location="cpu", weights_only=True)
+    return payload["state_dict"]["weight"].clone()
+
+
+def test_t13_gradient_accumulation_matches_full_batch_with_varied_valid_pixels(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Review 2026-12-29 P1: 2x4 must match 8x1 when valid-pixel counts differ."""
+    full = _run_t13_accumulation(tmp_path, monkeypatch, micro=8, accum=1)
+    split = _run_t13_accumulation(tmp_path, monkeypatch, micro=2, accum=4)
+    assert torch.allclose(full, split, atol=1e-6), (full, split)
