@@ -98,6 +98,18 @@ def dates_s2_digest(dates: list[int] | tuple[int, ...]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def t11_bin_indices(frame_count: int, bins: int = 20) -> list[int]:
+    """Deterministic 20-bin linspace frame selection for the T11 S2 track.
+
+    Shared by the T11 manifest builder (which pins the indices) and the
+    EO-DINO T11 worker (which verifies them), so a date or stack edit cannot
+    silently shift the frames read by training.
+    """
+    if frame_count <= bins:
+        return list(range(frame_count))
+    return sorted({round(index * (frame_count - 1) / (bins - 1)) for index in range(bins)})
+
+
 def build_pastis_hd_manifest(data_root: Path, task_spec: TaskSpec) -> list[ManifestSample]:
     if task_spec.input_kind == "raster":
         return _build_rgbn(data_root, task_spec)
@@ -264,6 +276,36 @@ def _build(
             )
         if not meta.get("tile"):
             raise ManifestBuildError(f"patch {patch}: sidecar has no tile/zone provenance")
+        s2_file = base / "PASTIS-HD" / "DATA_S2" / f"S2_{patch}.npy"
+        aux_paths = {
+            # Primary payload is the annual embedding grid; the aux
+            # slots carry the raw-modal inputs the T11 variants need:
+            # the LIM S2 stack (T,10,128,128) and the parcel raster.
+            "s2_path": _relative(s2_file, data_root),
+            "frame_date_anchor": "20190715",
+            "parcel_path": _relative(parcel, data_root),
+            "tile": str(meta["tile"]),
+            "label_year": TIMESTAMP,
+            "encoding": encoding,
+            "script_commit": meta.get("script_commit") or "",
+            "index_sha256": meta.get("index_sha256") or "",
+        }
+        if task_spec.task_id == "T11":
+            # The T11 S2 reads must not drift with the sidecar dates or the
+            # stack pixels: pin the full date sequence, the 20-bin frame
+            # indices and the stack file digest in the manifest (review
+            # 2026-12-29 P2). T11O/T11O128 keep their historical aux shape.
+            dates = [int(value) for value in (meta.get("dates_s2") or [])]
+            if not dates:
+                raise ManifestBuildError(f"patch {patch}: AEF sidecar has no dates_s2")
+            indices = t11_bin_indices(len(dates))
+            aux_paths.update(
+                {
+                    "frame_indices": ",".join(str(index) for index in indices),
+                    "dates_s2_sha256": dates_s2_digest(dates),
+                    "s2_sha256": _sha256(s2_file),
+                }
+            )
         samples.append(
             ManifestSample(
                 task_id=task_spec.task_id,
@@ -272,21 +314,7 @@ def _build(
                 split=SPLIT_BY_FOLD[int(meta["fold"])],
                 image_paths=[_relative(voxel, data_root)],
                 label_path=_relative(target, data_root),
-                aux_paths={
-                    # Primary payload is the annual embedding grid; the aux
-                    # slots carry the raw-modal inputs the T11 variants need:
-                    # the LIM S2 stack (T,10,128,128) and the parcel raster.
-                    "s2_path": _relative(
-                        base / "PASTIS-HD" / "DATA_S2" / f"S2_{patch}.npy", data_root
-                    ),
-                    "frame_date_anchor": "20190715",
-                    "parcel_path": _relative(parcel, data_root),
-                    "tile": str(meta["tile"]),
-                    "label_year": TIMESTAMP,
-                    "encoding": encoding,
-                    "script_commit": meta.get("script_commit") or "",
-                    "index_sha256": meta.get("index_sha256") or "",
-                },
+                aux_paths=aux_paths,
                 sensor=sensor,
                 bands=list(bands),
                 timestamps=[TIMESTAMP],

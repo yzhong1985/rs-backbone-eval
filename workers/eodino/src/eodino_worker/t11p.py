@@ -48,11 +48,12 @@ from rs_backbone_eval.matrix import (
 )
 from rs_backbone_eval.repro import random_init_requested
 from rs_backbone_eval.schedule import build_scheduler, resolve_budget
+from rs_backbone_eval.training import scale_accumulated_gradients
 from rs_backbone_eval.worker_runtime import RunWriter
 
 from .EODINOModel import build_eodino
 from .hierarchical import hierarchical_tokens
-from .validation import audit_eodino_manifest
+from .validation import audit_eodino_manifest, require_formal_pastis_manifest
 
 TASK_ID = "T11P"
 BANDS = ["BLUE", "GREEN", "RED", "NIR_NARROW", "SWIR_1", "SWIR_2"]
@@ -100,10 +101,70 @@ def _labels(row: dict, data_root: Path) -> np.ndarray:
     return labels
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+_FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _cached_file_sha256(path: Path) -> str:
+    stat = path.stat()
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    cached = _FILE_SHA256_CACHE.get(key)
+    if cached is None:
+        cached = _sha256_file(path)
+        for old_key in [item for item in _FILE_SHA256_CACHE if item[0] == str(path)]:
+            del _FILE_SHA256_CACHE[old_key]
+        _FILE_SHA256_CACHE[key] = cached
+    return cached
+
+
+def _verify_s2_checksum(row: dict, data_root: Path) -> None:
+    """Verify the S2 stack bytes against ``ManifestSample.checksum``.
+
+    T11P's builder stores the SHA-256 of ``S2_<id>.npy`` in ``checksum``;
+    swapping two frames on disk must be refused even when the date sidecar and
+    frame indices are unchanged (review 2026-12-29 P2).
+    """
+    aux = row.get("aux_paths") or {}
+    stack_path = aux.get("s2_path") or row["image_paths"][0]
+    stack_file = data_root / stack_path
+    expected = row.get("checksum")
+    if (
+        not isinstance(expected, str)
+        or len(expected) != 64
+        or any(char not in "0123456789abcdef" for char in expected.lower())
+    ):
+        raise ValueError(
+            f"sample {row.get('sample_id', '?')}: manifest lacks a sha256 checksum; "
+            "refusing to read an unverified S2 stack"
+        )
+    if not stack_file.is_file():
+        raise ValueError(f"sample {row.get('sample_id', '?')}: S2 stack missing: {stack_path}")
+    actual = _cached_file_sha256(stack_file)
+    if actual != expected.lower():
+        raise ValueError(
+            f"sample {row.get('sample_id', '?')}: S2 stack sha256 {actual} != manifest "
+            f"checksum {expected}; refusing swapped or modified frames"
+        )
+
+
+def verify_manifest_checksums(rows: list[dict], data_root: Path) -> None:
+    """Preflight every selected row before any model weights are loaded."""
+    for row in rows:
+        _verify_s2_checksum(row, data_root)
+
+
 def _frames(row: dict, data_root: Path) -> np.ndarray:
     """``(T=4, 6, 128, 128)`` float32 raw DN for the four 2019 frames."""
     aux = row.get("aux_paths") or {}
     stack_path = aux.get("s2_path") or row["image_paths"][0]
+    _verify_s2_checksum(row, data_root)
     dates_source = aux.get("dates_source")
     if not dates_source:
         raise ValueError(f"sample {row['sample_id']}: aux_paths has no dates_source")
@@ -259,14 +320,6 @@ class EODinoT11P(nn.Module):
         return F.interpolate(logits, size=(CHIP, CHIP), mode="bilinear", align_corners=False)
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(1 << 20):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _evaluate(
     model: EODinoT11P,
     rows: list[dict],
@@ -365,22 +418,16 @@ def train_t11p(
     train_rows = [row for row in rows if row["split"] == "train"]
     val_rows = [row for row in rows if row["split"] == "validation"]
     test_rows = [row for row in rows if row["split"] == "test"]
-    if not smoke and (
-        len(val_rows) != OFFICIAL_VALIDATION_SAMPLES[TASK_ID]
-        or len(test_rows) != OFFICIAL_TEST_SAMPLES[TASK_ID]
-        or len(train_rows) < 1200
-    ):
-        raise ValueError(
-            f"T11P formal run needs full folds (>=1200 train / "
-            f"{OFFICIAL_VALIDATION_SAMPLES[TASK_ID]} val / "
-            f"{OFFICIAL_TEST_SAMPLES[TASK_ID]} test), got "
-            f"{len(train_rows)}/{len(val_rows)}/{len(test_rows)}"
+    if not smoke:
+        require_formal_pastis_manifest(
+            manifest, TASK_ID, len(train_rows), len(val_rows), len(test_rows)
         )
     if train_limit:
         train_rows = train_rows[:train_limit]
     if eval_limit:
         val_rows = val_rows[:eval_limit]
         test_rows = test_rows[:eval_limit]
+    verify_manifest_checksums(train_rows + val_rows + test_rows, data_root)
 
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -442,7 +489,10 @@ def train_t11p(
                 "PASTIS S2 raw DN standardised per band with train-split mean/std; "
                 "not remapped to S2 scene reflectance DN"
             ),
-            "temporal_aggregation": "mean of frozen per-frame 4096-d tokens over 4 x 2019 frames",
+            "temporal_aggregation": (
+                f"mean of {'frozen' if freeze else 'fine-tuned'} per-frame 4096-d tokens "
+                "over 4 x 2019 frames"
+            ),
             "token_grid": f"{GRID}x{GRID}",
             "label_mapping": "0..19 kept; void 19 ignored",
             "learning_rate": f"{lr:g}",
@@ -480,7 +530,7 @@ def train_t11p(
         }
     )
 
-    criterion = nn.CrossEntropyLoss(ignore_index=IGNORE_INDEX)
+    criterion = nn.CrossEntropyLoss(ignore_index=IGNORE_INDEX, reduction="sum")
     if ft:
         backbone_parameters = [p for p in model.backbone.parameters() if p.requires_grad]
         head_parameters = [p for p in model.head.parameters() if p.requires_grad]
@@ -493,6 +543,7 @@ def train_t11p(
         )
     else:
         optimizer = torch.optim.AdamW(model.head.parameters(), lr=lr, weight_decay=1e-4)
+    optimizer_parameters = [p for group in optimizer.param_groups for p in group["params"]]
     micro_steps_per_epoch = math.ceil(len(train_rows) / batch_size)
     if limit:
         micro_steps_per_epoch = min(micro_steps_per_epoch, limit)
@@ -515,7 +566,8 @@ def train_t11p(
         ).tolist()
         optimizer.zero_grad(set_to_none=True)
         pending = 0
-        total_loss, steps = 0.0, 0
+        window_valid = 0
+        total_loss_sum, total_valid, steps = 0.0, 0, 0
         for start in range(0, len(order), batch_size):
             chunk = [train_rows[i] for i in order[start : start + batch_size]]
             images = torch.from_numpy(np.stack([_frames(row, data_root) for row in chunk])).to(
@@ -525,33 +577,44 @@ def train_t11p(
             labels = torch.from_numpy(np.stack([_labels(row, data_root) for row in chunk])).to(
                 device
             )
+            valid_pixels = int((labels != IGNORE_INDEX).sum().item())
+            if valid_pixels == 0:
+                # Two all-void patches would make CrossEntropyLoss(mean) NaN;
+                # skip the batch and let the zero-update guard below fail if
+                # every training batch is empty (review 2026-12-29 P2).
+                continue
             logits = model(images, waves)
             if not torch.isfinite(logits).all():
                 raise RuntimeError("non-finite training logits; refusing to continue")
-            loss = criterion(logits.float(), labels)
-            if not torch.isfinite(loss):
+            loss_sum = criterion(logits.float(), labels)
+            if not torch.isfinite(loss_sum):
                 raise RuntimeError("non-finite training loss; refusing to continue")
-            (loss / accumulation).backward()
+            loss_sum.backward()
             pending += 1
-            total_loss += float(loss.detach())
+            window_valid += valid_pixels
+            total_loss_sum += float(loss_sum.detach())
+            total_valid += valid_pixels
             steps += 1
             if pending == accumulation:
+                scale_accumulated_gradients(optimizer_parameters, window_valid)
                 optimizer.step()
                 if scheduler is not None:
                     scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 optimizer_steps += 1
                 pending = 0
+                window_valid = 0
             if limit and steps >= limit:
                 break
         # A trailing partial accumulation group takes no optimizer step.
         if pending:
             optimizer.zero_grad(set_to_none=True)
-        writer.add_curve("loss", "train", epoch, total_loss / max(steps, 1))
+        mean_loss = total_loss_sum / max(total_valid, 1)
+        writer.add_curve("loss", "train", epoch, mean_loss)
         emit(
             run_id,
             "train.epoch",
-            f"epoch {epoch + 1}/{epochs} loss={total_loss / max(steps, 1):.4f}",
+            f"epoch {epoch + 1}/{epochs} loss={mean_loss:.4f}",
             progress=(epoch + 1) / epochs,
         )
 

@@ -46,6 +46,7 @@ from rs_backbone_eval.normalization import normalization_seed
 from rs_backbone_eval.repro import random_init_requested
 from rs_backbone_eval.schedule import build_scheduler, resolve_budget
 from rs_backbone_eval.selection import BestCheckpoint, validation_every
+from rs_backbone_eval.training import scale_accumulated_gradients
 from rs_backbone_eval.worker_runtime import RunWriter
 
 from .EODINOModel import build_eodino
@@ -452,7 +453,7 @@ def train_t13(
         }
     )
 
-    criterion = nn.CrossEntropyLoss(ignore_index=IGNORE_INDEX)
+    criterion = nn.CrossEntropyLoss(ignore_index=IGNORE_INDEX, reduction="sum")
 
     def forward_logits(images: torch.Tensor) -> torch.Tensor:
         normalized = (images.to(device).float() - means) / stds
@@ -483,6 +484,7 @@ def train_t13(
         optimizer = torch.optim.AdamW(
             [p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=1e-4
         )
+    optimizer_parameters = [p for group in optimizer.param_groups for p in group["params"]]
     holder: nn.Module = model if ft else model.head
     dataset = T13Tiles(train_rows, data_root, augment=True, seed=seed)
     loader = DataLoader(
@@ -513,42 +515,48 @@ def train_t13(
         dataset.set_epoch(epoch)
         model.train()
         optimizer.zero_grad(set_to_none=True)
-        total_loss = 0.0
+        total_loss_sum = 0.0
+        total_valid = 0
         batches = 0
         pending = 0
+        window_valid = 0
         for batch in loader:
             labels = batch["label"].to(device, non_blocking=True)
             # CrossEntropyLoss(ignore_index=0) is NaN when an entire micro-batch
             # is background-only; skip it (T8 has the same guard). The 10,800
             # train tiles include 38 all-background windows, so batches of two
             # can both be empty even though the full split has labels.
-            if int((labels != IGNORE_INDEX).sum()) == 0:
+            valid_pixels = int((labels != IGNORE_INDEX).sum().item())
+            if valid_pixels == 0:
                 continue
             logits = forward_logits(batch["image"])
             if not torch.isfinite(logits).all():
                 raise RuntimeError("non-finite training logits; refusing to continue")
-            loss = criterion(logits.float(), labels)
-            if not torch.isfinite(loss):
+            loss_sum = criterion(logits.float(), labels)
+            if not torch.isfinite(loss_sum):
                 raise RuntimeError("non-finite training loss; refusing to continue")
-            (loss / accumulation).backward()
+            loss_sum.backward()
             pending += 1
-            total_loss += float(loss.detach())
+            window_valid += valid_pixels
+            total_loss_sum += float(loss_sum.detach())
+            total_valid += valid_pixels
             batches += 1
             if pending == accumulation:
+                scale_accumulated_gradients(optimizer_parameters, window_valid)
                 optimizer.step()
                 if scheduler is not None:
                     scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 optimizer_steps += 1
                 pending = 0
+                window_valid = 0
             if limit and batches >= limit:
                 break
         # Match the T13 reference: a trailing partial accumulation group takes no step.
         if pending:
             optimizer.zero_grad(set_to_none=True)
-        # Report this epoch's mean micro-batch loss, not a cumulative sum divided
-        # by all optimizer steps since epoch 0 (review 2026-12-26 P2).
-        mean_loss = total_loss / max(batches, 1)
+        # Report this epoch's mean CE over valid pixels (window-scaled objective).
+        mean_loss = total_loss_sum / max(total_valid, 1)
         writer.add_curve("loss", "train", epoch, mean_loss)
         emit(
             run_id,

@@ -33,6 +33,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from rs_backbone_eval.contracts import WorkerRequest
+from rs_backbone_eval.data.datasets.pastis_hd import dates_s2_digest, t11_bin_indices
 from rs_backbone_eval.evaluation import to_metric_records
 from rs_backbone_eval.evaluation.groups import GroupedSegmentation
 from rs_backbone_eval.evaluation.segmentation import multiclass_metrics
@@ -42,11 +43,12 @@ from rs_backbone_eval.repro import random_init_requested
 from rs_backbone_eval.schedule import build_scheduler, resolve_budget
 from rs_backbone_eval.temporal import LTAE2d
 from rs_backbone_eval.timeutil import PASTIS_REFERENCE_DATE, days_since_reference
+from rs_backbone_eval.training import scale_accumulated_gradients
 from rs_backbone_eval.worker_runtime import RunWriter
 
 from .EODINOModel import build_eodino
 from .hierarchical import hierarchical_tokens
-from .validation import audit_eodino_manifest
+from .validation import audit_eodino_manifest, require_formal_pastis_manifest
 
 TASK_ID = "T11"
 BANDS = ["B02", "B03", "B04", "B05", "B06", "B07", "B08", "B8A", "B11", "B12"]
@@ -101,18 +103,51 @@ def _load_manifest(manifest: Path) -> list[dict]:
 
 def _bin_indices(frame_count: int) -> list[int]:
     """Deterministic linspace bin selection over the sorted date list."""
-    if frame_count <= BINS:
-        return list(range(frame_count))
-    picked = {round(index * (frame_count - 1) / (BINS - 1)) for index in range(BINS)}
-    return sorted(picked)
+    return t11_bin_indices(frame_count, BINS)
 
 
 def _date_position(date_int: int) -> int:
     return days_since_reference(int(date_int))
 
 
-def _decode_row(row: dict, data_root: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return ``((20,10,128,128) raw DN, labels, positions)`` for one T11 row."""
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+_FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _cached_file_sha256(path: Path) -> str:
+    stat = path.stat()
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    cached = _FILE_SHA256_CACHE.get(key)
+    if cached is None:
+        cached = _sha256_file(path)
+        for old_key in [item for item in _FILE_SHA256_CACHE if item[0] == str(path)]:
+            del _FILE_SHA256_CACHE[old_key]
+        _FILE_SHA256_CACHE[key] = cached
+    return cached
+
+
+def _parse_frame_indices(raw, sample_id: str) -> list[int]:
+    try:
+        parsed = [int(value) for value in str(raw).split(",") if value.strip()]
+    except ValueError as exc:
+        raise ValueError(f"sample {sample_id}: malformed manifest frame_indices {raw!r}") from exc
+    if len(parsed) != MAX_FRAMES or len(set(parsed)) != MAX_FRAMES or parsed != sorted(parsed):
+        raise ValueError(
+            f"sample {sample_id}: frame_indices must be {MAX_FRAMES} strictly increasing "
+            f"indices, got {raw!r}"
+        )
+    return parsed
+
+
+def verify_row_pins(row: dict, data_root: Path) -> tuple[Path, list[int], list[int]]:
+    """Verify date-sequence, 20-bin index and S2 stack digest pins for one row."""
     aux = row.get("aux_paths") or {}
     s2_rel = aux.get("s2_path")
     if not s2_rel:
@@ -120,19 +155,64 @@ def _decode_row(row: dict, data_root: Path) -> tuple[np.ndarray, np.ndarray, np.
     sidecar = (data_root / row["image_paths"][0]).with_suffix(".json")
     if not sidecar.is_file():
         raise ValueError(f"sample {row['sample_id']}: sidecar {sidecar.name} missing")
-    dates = json.loads(sidecar.read_text(encoding="utf-8")).get("dates_s2") or []
-    stack = np.load(data_root / s2_rel, mmap_mode="r")
+    sidecar_dates = json.loads(sidecar.read_text(encoding="utf-8")).get("dates_s2") or []
+    dates = [int(value) for value in sidecar_dates]
+    pinned_digest = aux.get("dates_s2_sha256")
+    pinned_indices_raw = aux.get("frame_indices")
+    pinned_s2 = aux.get("s2_sha256")
+    if not pinned_digest or not pinned_indices_raw or not pinned_s2:
+        raise ValueError(
+            f"sample {row['sample_id']}: manifest lacks frame_indices/dates_s2_sha256/"
+            "s2_sha256 pins; rebuild the T11 manifest with pinned date and stack provenance"
+        )
+    if not isinstance(pinned_digest, str) or str(pinned_digest) != dates_s2_digest(dates):
+        raise ValueError(
+            f"sample {row['sample_id']}: dates_source digest {dates_s2_digest(dates)} "
+            f"!= manifest dates_s2_sha256 {pinned_digest}; refusing drifted date sequence"
+        )
+    pinned_indices = _parse_frame_indices(pinned_indices_raw, row["sample_id"])
+    selected = _bin_indices(len(dates))
+    if pinned_indices != selected:
+        raise ValueError(
+            f"sample {row['sample_id']}: sidecar dates select 20-bin indices {selected}, "
+            f"but manifest pins {pinned_indices}; refusing shifted frames"
+        )
+    stack_file = data_root / s2_rel
+    if not stack_file.is_file():
+        raise ValueError(f"sample {row['sample_id']}: S2 stack missing: {s2_rel}")
+    if (
+        not isinstance(pinned_s2, str)
+        or len(pinned_s2) != 64
+        or any(char not in "0123456789abcdef" for char in pinned_s2.lower())
+    ):
+        raise ValueError(f"sample {row['sample_id']}: malformed s2_sha256 pin {pinned_s2!r}")
+    actual_s2 = _cached_file_sha256(stack_file)
+    if actual_s2 != pinned_s2.lower():
+        raise ValueError(
+            f"sample {row['sample_id']}: S2 stack sha256 {actual_s2} != manifest "
+            f"s2_sha256 {pinned_s2}; refusing swapped or modified frames"
+        )
+    return stack_file, dates, pinned_indices
+
+
+def verify_manifest_pins(rows: list[dict], data_root: Path) -> None:
+    """Preflight all selected rows before any backbone weights are loaded."""
+    for row in rows:
+        verify_row_pins(row, data_root)
+
+
+def _decode_row(row: dict, data_root: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``((20,10,128,128) raw DN, labels, positions)`` for one T11 row."""
+    stack_file, dates, indices = verify_row_pins(row, data_root)
+    stack = np.load(stack_file, mmap_mode="r")
     if stack.shape[0] != len(dates):
         raise ValueError(
             f"sample {row['sample_id']}: S2 stack T={stack.shape[0]} vs sidecar {len(dates)}"
         )
     if stack.shape[1] < len(BANDS):
         raise ValueError(f"sample {row['sample_id']}: S2 stack has shape {stack.shape}")
-    indices = _bin_indices(stack.shape[0])
-    if len(indices) != MAX_FRAMES:
-        raise ValueError(
-            f"sample {row['sample_id']}: expected {MAX_FRAMES} bin frames, got {len(indices)}"
-        )
+    if max(indices) >= stack.shape[0]:
+        raise ValueError(f"sample {row['sample_id']}: frame index outside stack {stack.shape}")
     frames = np.asarray(stack[indices][:, : len(BANDS)], dtype=np.float32)
     labels = np.load(data_root / row["label_path"])[0].astype(np.int64)
     if labels.shape != frames.shape[-2:]:
@@ -377,16 +457,9 @@ def train_t11(
     train_rows = [row for row in rows if row["split"] == "train"]
     val_rows = [row for row in rows if row["split"] == "validation"]
     test_rows = [row for row in rows if row["split"] == "test"]
-    if not smoke and (
-        len(val_rows) != OFFICIAL_VALIDATION_SAMPLES[TASK_ID]
-        or len(test_rows) != OFFICIAL_TEST_SAMPLES[TASK_ID]
-        or len(train_rows) < 1400
-    ):
-        raise ValueError(
-            f"T11 formal run needs full folds (>=1400 train / "
-            f"{OFFICIAL_VALIDATION_SAMPLES[TASK_ID]} val / "
-            f"{OFFICIAL_TEST_SAMPLES[TASK_ID]} test), got "
-            f"{len(train_rows)}/{len(val_rows)}/{len(test_rows)}"
+    if not smoke:
+        require_formal_pastis_manifest(
+            manifest, TASK_ID, len(train_rows), len(val_rows), len(test_rows)
         )
     if train_limit:
         train_rows = train_rows[:train_limit]
@@ -395,6 +468,7 @@ def train_t11(
         test_rows = test_rows[:eval_limit]
     if not (train_rows and val_rows and test_rows):
         raise ValueError("T11 manifest needs train, validation and test rows")
+    verify_manifest_pins(train_rows + val_rows + test_rows, data_root)
 
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -502,7 +576,7 @@ def train_t11(
         }
     )
 
-    criterion = nn.CrossEntropyLoss(ignore_index=IGNORE_INDEX)
+    criterion = nn.CrossEntropyLoss(ignore_index=IGNORE_INDEX, reduction="sum")
     head_parameters = [p for p in model.temporal.parameters() if p.requires_grad] + [
         p for p in model.head.parameters() if p.requires_grad
     ]
@@ -517,6 +591,7 @@ def train_t11(
         )
     else:
         optimizer = torch.optim.AdamW(head_parameters, lr=lr, weight_decay=1e-4)
+    optimizer_parameters = [p for group in optimizer.param_groups for p in group["params"]]
     micro_steps_per_epoch = math.ceil(len(train_rows) / micro)
     if limit:
         micro_steps_per_epoch = min(micro_steps_per_epoch, limit)
@@ -538,7 +613,8 @@ def train_t11(
         ).tolist()
         optimizer.zero_grad(set_to_none=True)
         pending = 0
-        total_loss, steps = 0.0, 0
+        window_valid = 0
+        total_loss_sum, total_valid, steps = 0.0, 0, 0
         for start in range(0, len(train_rows), micro):
             if limit and steps >= limit:
                 break
@@ -547,30 +623,35 @@ def train_t11(
             images = torch.from_numpy(np.stack([item[0] for item in decoded])).to(device)
             images = (images - means) / stds
             labels_np = np.stack([item[1] for item in decoded])
-            if int((labels_np != IGNORE_INDEX).sum()) == 0:
+            valid_pixels = int((labels_np != IGNORE_INDEX).sum())
+            if valid_pixels == 0:
                 continue
             labels = torch.from_numpy(labels_np).to(device)
             positions = torch.from_numpy(np.stack([item[2] for item in decoded])).to(device)
             logits = model(images, waves, positions)
             if not torch.isfinite(logits).all():
                 raise RuntimeError("non-finite training logits; refusing to continue")
-            loss = criterion(logits.float(), labels)
-            if not torch.isfinite(loss):
+            loss_sum = criterion(logits.float(), labels)
+            if not torch.isfinite(loss_sum):
                 raise RuntimeError("non-finite training loss; refusing to continue")
-            (loss / accumulation).backward()
+            loss_sum.backward()
             pending += 1
-            total_loss += float(loss.detach())
+            window_valid += valid_pixels
+            total_loss_sum += float(loss_sum.detach())
+            total_valid += valid_pixels
             steps += 1
             if pending == accumulation:
+                scale_accumulated_gradients(optimizer_parameters, window_valid)
                 optimizer.step()
                 if scheduler is not None:
                     scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 optimizer_steps += 1
                 pending = 0
+                window_valid = 0
         if pending:
             optimizer.zero_grad(set_to_none=True)
-        mean_loss = total_loss / max(steps, 1)
+        mean_loss = total_loss_sum / max(total_valid, 1)
         writer.add_curve("loss", "train", epoch, mean_loss)
         emit(
             run_id,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +48,10 @@ def _patch(
         if encoding == "raw_aef_int8_as_float16"
         else {"sha256": digest}
     )
+    dates = [
+        int((date(2018, 9, 1) + timedelta(days=10 * index)).strftime("%Y%m%d"))
+        for index in range(43)
+    ]
     (features_dir / f"{patch}.json").write_text(
         json.dumps(
             {
@@ -57,6 +62,7 @@ def _patch(
                 "dims": dims,
                 "valid_share": 1.0,
                 "quantization": encoding,
+                "dates_s2": dates,
                 **provenance,
             }
         ),
@@ -68,7 +74,7 @@ def _patch(
     np.save(annotations / f"ParcelIDs_{patch}.npy", np.zeros((GRID, GRID), dtype=np.int32))
     s2 = root / "derived" / tree / "PASTIS-HD" / "DATA_S2"
     s2.mkdir(parents=True, exist_ok=True)
-    np.save(s2 / f"S2_{patch}.npy", np.zeros((10, 10, GRID, GRID), dtype=np.uint16))
+    np.save(s2 / f"S2_{patch}.npy", np.zeros((len(dates), 10, GRID, GRID), dtype=np.uint16))
 
 
 def _build_both(tmp_path: Path) -> tuple[list, list]:
@@ -105,6 +111,12 @@ def test_olmoearth_manifest_mirrors_t11_samples(tmp_path: Path) -> None:
     assert olmoearth[0].image_paths == ["derived/olmoearth-2019/features/2019/1.npz"]
     assert aef[0].aux_paths["encoding"] == "raw_aef_int8_as_float16"
     assert aef[0].image_paths == ["derived/aef-2019/features/2019/1.npz"]
+    # T11's S2 reads carry pinned date-sequence, 20-bin index and stack digests;
+    # T11O keeps its historical aux shape without those T11-only pins.
+    assert len(aef[0].aux_paths["frame_indices"].split(",")) == 20
+    assert len(aef[0].aux_paths["dates_s2_sha256"]) == 64
+    assert len(aef[0].aux_paths["s2_sha256"]) == 64
+    assert "s2_sha256" not in olmoearth[0].aux_paths
 
 
 def test_olmoearth_manifest_rejects_wrong_encoding(tmp_path: Path) -> None:

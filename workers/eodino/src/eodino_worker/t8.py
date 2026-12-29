@@ -54,6 +54,7 @@ from rs_backbone_eval.heads import LiteSpatialHead, count_parameters
 from rs_backbone_eval.repro import random_init_requested
 from rs_backbone_eval.schedule import build_scheduler
 from rs_backbone_eval.selection import BestCheckpoint, validation_every
+from rs_backbone_eval.training import scale_accumulated_gradients
 from rs_backbone_eval.worker_runtime import RunWriter
 
 from .EODINOModel import EODINO, build_eodino
@@ -467,7 +468,8 @@ def train_t8(
             ),
             "label_mapping": "0 -> ignore, 1..24 kept",
             "cross_domain_note": (
-                "4 m GF-2 four-band B/G/R/NIR into frozen EO-DINO ViT-L/16 MSI head; "
+                "4 m GF-2 four-band B/G/R/NIR into "
+                f"{'frozen' if freeze else 'fine-tuned'} EO-DINO ViT-L/16 MSI head; "
                 "no SWIR, no acquisition dates; train-scene train-only channel stats"
             ),
             "band_order_source": "readme (16-bit B/G/R/NIR), not independently verified",
@@ -511,7 +513,7 @@ def train_t8(
         }
     )
 
-    criterion = nn.CrossEntropyLoss(ignore_index=IGNORE_INDEX)
+    criterion = nn.CrossEntropyLoss(ignore_index=IGNORE_INDEX, reduction="sum")
     if ft:
         backbone_parameters = [p for p in model.backbone.parameters() if p.requires_grad]
         head_parameters = [p for p in model.head.parameters() if p.requires_grad]
@@ -526,6 +528,7 @@ def train_t8(
         optimizer = torch.optim.AdamW(
             [p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=1e-4
         )
+    optimizer_parameters = [p for group in optimizer.param_groups for p in group["params"]]
     holder: nn.Module = model if ft else model.head
     val_every = validation_every()
     scheduler = None
@@ -551,35 +554,41 @@ def train_t8(
             scheduler = build_scheduler(optimizer, epochs * steps_per_epoch, steps_per_epoch)
         optimizer.zero_grad(set_to_none=True)
         pending = 0
-        total_loss, steps = 0.0, 0
+        window_valid = 0
+        total_loss_sum, total_valid, steps = 0.0, 0, 0
         for batch in loader:
             images = (batch["image"].to(device) - means) / stds
             labels = batch["label"].to(device)
-            if int((labels != IGNORE_INDEX).sum()) == 0:
+            valid_pixels = int((labels != IGNORE_INDEX).sum().item())
+            if valid_pixels == 0:
                 continue
             logits = model(images, waves.expand(images.shape[0], -1))
             if not torch.isfinite(logits).all():
                 raise RuntimeError("non-finite training logits; refusing to continue")
-            loss = criterion(logits.float(), labels)
-            if not torch.isfinite(loss):
+            loss_sum = criterion(logits.float(), labels)
+            if not torch.isfinite(loss_sum):
                 raise RuntimeError("non-finite training loss; refusing to continue")
-            (loss / accumulation).backward()
+            loss_sum.backward()
             pending += 1
-            total_loss += float(loss.detach())
+            window_valid += valid_pixels
+            total_loss_sum += float(loss_sum.detach())
+            total_valid += valid_pixels
             steps += 1
             if pending == accumulation:
+                scale_accumulated_gradients(optimizer_parameters, window_valid)
                 optimizer.step()
                 if scheduler is not None:
                     scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 optimizer_steps += 1
                 pending = 0
+                window_valid = 0
             if limit and steps >= limit:
                 break
         # A trailing partial accumulation group takes no optimizer step.
         if pending:
             optimizer.zero_grad(set_to_none=True)
-        mean_loss = total_loss / max(steps, 1)
+        mean_loss = total_loss_sum / max(total_valid, 1)
         writer.add_curve("loss", "train", epoch, mean_loss)
         emit(
             request.run_id,

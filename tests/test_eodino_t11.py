@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import date, timedelta
 from pathlib import Path
@@ -16,6 +17,10 @@ from eodino_worker import t11  # noqa: E402
 from torch import nn  # noqa: E402
 
 from rs_backbone_eval.contracts import ManifestSample  # noqa: E402
+from rs_backbone_eval.data.datasets.pastis_hd import (  # noqa: E402
+    dates_s2_digest,
+    t11_bin_indices,
+)
 from rs_backbone_eval.data.manifest import write_manifest  # noqa: E402
 from rs_backbone_eval.registry import Registry  # noqa: E402
 
@@ -58,6 +63,7 @@ def _write_t11_row(
     labels[0, : height // 2] = 1
     labels[0, height // 2 :] = t11.VOID_CLASS
     np.save(label_path, labels)
+    indices = t11_bin_indices(len(dates))
     return {
         "task_id": "T11",
         "sample_id": sample_id,
@@ -65,7 +71,12 @@ def _write_t11_row(
         "split": split,
         "image_paths": [str(npz.relative_to(root))],
         "label_path": str(label_path.relative_to(root)),
-        "aux_paths": {"s2_path": str(stack_path.relative_to(root))},
+        "aux_paths": {
+            "s2_path": str(stack_path.relative_to(root)),
+            "frame_indices": ",".join(str(index) for index in indices),
+            "dates_s2_sha256": dates_s2_digest([int(value) for value in dates]),
+            "s2_sha256": hashlib.sha256(stack_path.read_bytes()).hexdigest(),
+        },
         "sensor": "aef",
         "bands": list(_task().bands),
         "timestamps": ["2019"],
@@ -265,3 +276,59 @@ def test_t11_worker_training_path_and_checkpoint(tmp_path: Path, monkeypatch, na
         assert payload["checkpoint_scope"] == "full_model"
         assert any(key.startswith("backbone.") for key in payload["state_dict"])
         assert any(key.startswith("temporal.") for key in payload["state_dict"])
+
+
+def test_t11_pins_reject_swapped_dates_and_s2_frames(tmp_path: Path) -> None:
+    """Review 2026-12-29 P2: date digest + stack digest pins are verified."""
+    row = _write_t11_row(tmp_path)
+    frames, labels, positions = t11._decode_row(row, tmp_path)
+    assert frames.shape == (20, 10, 16, 16)
+    sidecar = (tmp_path / row["image_paths"][0]).with_suffix(".json")
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    payload["dates_s2"][0], payload["dates_s2"][-1] = (
+        payload["dates_s2"][-1],
+        payload["dates_s2"][0],
+    )
+    sidecar.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="dates_source digest"):
+        t11._decode_row(row, tmp_path)
+
+    payload["dates_s2"][0], payload["dates_s2"][-1] = (
+        payload["dates_s2"][-1],
+        payload["dates_s2"][0],
+    )
+    sidecar.write_text(json.dumps(payload), encoding="utf-8")
+    stack_path = tmp_path / row["aux_paths"]["s2_path"]
+    stack = np.load(stack_path)
+    stack[[0, 1]] = stack[[1, 0]]
+    np.save(stack_path, stack)
+    with pytest.raises(ValueError, match="S2 stack sha256"):
+        t11._decode_row(row, tmp_path)
+
+
+def test_t11_audit_rejects_unpinned_manifest(tmp_path: Path) -> None:
+    row = _write_t11_row(tmp_path, sample_id="a", split="train")
+    rows = [
+        row,
+        _write_t11_row(tmp_path, sample_id="b", split="validation"),
+        _write_t11_row(tmp_path, sample_id="c", split="test"),
+    ]
+    manifest = _write_t11_manifest(tmp_path, rows)
+    t11.audit_eodino_manifest(manifest, _task())
+    del row["aux_paths"]["s2_sha256"]
+    manifest = _write_t11_manifest(tmp_path, rows)
+    with pytest.raises(ValueError, match="without pinned"):
+        t11.audit_eodino_manifest(manifest, _task())
+
+
+def test_formal_t11_manifest_requires_pinned_counts_and_hash(tmp_path: Path) -> None:
+    from eodino_worker.validation import require_formal_pastis_manifest
+
+    manifest = tmp_path / "fake-t11.jsonl"
+    manifest.write_text("{}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="fixed manifest splits"):
+        require_formal_pastis_manifest(manifest, "T11", 1400, 482, 496)
+    with pytest.raises(ValueError, match="fixed manifest sha256"):
+        require_formal_pastis_manifest(manifest, "T11", 1455, 482, 496)
+    with pytest.raises(ValueError, match="fixed manifest splits"):
+        require_formal_pastis_manifest(manifest, "T11P", 1200, 482, 496)
