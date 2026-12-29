@@ -151,8 +151,14 @@ def load_t8_run(
     aef_size = int(protocol.aef_size or AEF_SIZE)
     chip_size = int(protocol.chip_size or 224)
     deep_levels = tuple(protocol.aef_levels or (2, 3))
+    input_bands = int(protocol.input_bands or 4)
+    if int(tags.get("input_bands", "4")) != input_bands:
+        raise RuntimeError(
+            f"{run_id} was trained with input_bands {tags.get('input_bands', '4')!r}, "
+            f"protocol declares {str(input_bands)!r}"
+        )
 
-    encoder = mit_huge(in_chans=4)
+    encoder = mit_huge(in_chans=input_bands)
     encoder.load_state_dict(state["encoder"], strict=True)
     model = None
     residual_head = None
@@ -206,8 +212,10 @@ def load_t8_run(
         + (list(residual_head.parameters()) if residual_head is not None else [])
     ):
         parameter.requires_grad_(False)
-    mean = torch.tensor(state["mean"], device=device, dtype=torch.float32).view(1, 4, 1, 1)
-    std = torch.tensor(state["std"], device=device, dtype=torch.float32).view(1, 4, 1, 1)
+    mean = torch.tensor(state["mean"], device=device, dtype=torch.float32).view(
+        1, input_bands, 1, 1
+    )
+    std = torch.tensor(state["std"], device=device, dtype=torch.float32).view(1, input_bands, 1, 1)
     return {
         "run_id": run_id,
         "record": record,
@@ -223,6 +231,7 @@ def load_t8_run(
         "aef_year": aef_year,
         "aef_size": aef_size,
         "chip_size": chip_size,
+        "input_bands": input_bands,
         "num_classes": num_classes,
         "label_lut": label_lut,
         "use_embedding": use_embedding,
@@ -262,6 +271,7 @@ def make_eval_dataset(
             label_lut=bundle["label_lut"],
             embedding_source=bundle["source"],
             embedding_dims=bundle["dims"],
+            bands=bundle.get("input_bands", 4),
         )
     else:
         from rs_backbone_eval.gf2_chips import Gf2Chips, load_split
@@ -272,7 +282,7 @@ def make_eval_dataset(
         dataset = Gf2Chips(
             scene_root,
             rows,
-            bands=4,
+            bands=bundle.get("input_bands", 4),
             chip=bundle["chip_size"],
             label_lut=bundle["label_lut"],
         )

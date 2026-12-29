@@ -1,9 +1,11 @@
 """T8 (Five-Billion-Pixels, GF-2 out-of-domain) with LIM MiT-Huge and a UPerNet head.
 
-Full fine-tune from the pretrained LIM encoder. The pretrained patch embedding takes three
-RGB channels, so it is expanded to four bands with a zero-initialised NIR input (the same
-step as whu_ft_b0_4band). The GF-2 band order is BLUE, GREEN, RED, NIR, so the first three
-bands are reordered to RED, GREEN, BLUE before the encoder sees them.
+Full fine-tune from the pretrained LIM encoder. By default the pretrained patch embedding
+takes three RGB channels and is expanded to four bands with a zero-initialised NIR input
+(the same step as whu_ft_b0_4band); a protocol declaring ``input_bands: 3`` keeps the
+three-band RGB stem instead. The GF-2 band order is BLUE, GREEN, RED, NIR, so the release
+bands are reordered to RED, GREEN, BLUE (and NIR when present) before the encoder sees
+them.
 
 Chips come from ``rs_backbone_eval.gf2_chips`` (224 px, the same chips the other T8 arms
 use). Label 0 is unlabeled and ignored; classes 1..24 are kept as they are, so the head
@@ -139,6 +141,9 @@ T8_ARM_SPECS = {
     # the aligned embedding is concatenated with the 256-d UPerNet fused decoder
     # feature and a zero-initialised conv predicts a 256-d residual; LIM and
     # UPerNet are fully fine-tuned with the same 50-epoch recipe as FT-B0.
+    # RGB-only (three-band) same-input control for T8: same recipe as
+    # lim_t8_finetune_cos, but the encoder sees BLUE/GREEN/RED without NIR.
+    "lim_t8_finetune_cos_rgb": {"arm": "B0", "aef": "real"},
     "lim_t8_decoder_olmo128": {"arm": "Decoder", "aef": "real", "inject": "concat"},
     "lim_t8_decoder_olmo128_zero": {"arm": "Decoder", "aef": "zero", "inject": "concat"},
     "lim_t8_decoder_olmo128_shuffle": {
@@ -231,6 +236,17 @@ EMBEDDING_SOURCES: dict[str, dict[str, object]] = {
 }
 # Column order of the BLUE, GREEN, RED, NIR_BROAD release bands fed to the RGB-trained stem.
 RGBN_ORDER = (2, 1, 0, 3)
+# Three-band RGB-only control: BLUE, GREEN, RED release bands -> RED, GREEN, BLUE.
+RGB_ORDER = (2, 1, 0)
+
+
+def band_order(in_chans: int) -> tuple[int, ...]:
+    """Release-band permutation for a 3-band RGB or 4-band RGBN T8 encoder."""
+    if int(in_chans) == 4:
+        return RGBN_ORDER
+    if int(in_chans) == 3:
+        return RGB_ORDER
+    raise ValueError(f"T8 supports 3- or 4-band input, got {in_chans}")
 
 
 def embedding_source(protocol) -> str:
@@ -287,10 +303,15 @@ def build_model(
     deep_levels: tuple[int, ...] = (2, 3),
     embedding_dims: int = AEF_DIM,
     embedding_pool: str = "spatial",
+    in_chans: int = 4,
 ) -> tuple[torch.nn.Module, ArmModel]:
-    """Four-band encoder and a UPerNet head with ``num_classes`` outputs."""
+    """Three- or four-band encoder and a UPerNet head with ``num_classes`` outputs."""
+    if int(in_chans) not in (3, 4):
+        raise ValueError(f"T8 supports 3- or 4-band input, got {in_chans}")
+    if int(in_chans) == 3 and arm != "B0":
+        raise ValueError("three-band T8 input is supported only for the image-only B0 arm")
     return (
-        build_encoder(checkpoint, 4),
+        build_encoder(checkpoint, int(in_chans)),
         ArmModel(
             arm,
             CHANNELS,
@@ -1001,6 +1022,7 @@ def chips_for(
     embedding_source: str = "aef",
     embedding_dims: int = AEF_DIM,
     label_budget_origins: dict[int, set[tuple[int, int]]] | None = None,
+    bands: int = 4,
 ) -> Gf2Chips:
     """Chip dataset for one split. ``limit`` caps the scene count for smoke runs.
 
@@ -1016,13 +1038,13 @@ def chips_for(
         rows = rows[:limit]
     if aef_root is None:
         dataset: Gf2Chips = Gf2Chips(
-            scene_root, rows, bands=4, chip=chip, stride=stride, label_lut=label_lut
+            scene_root, rows, bands=bands, chip=chip, stride=stride, label_lut=label_lut
         )
     else:
         dataset = T8AefChips(
             scene_root,
             rows,
-            bands=4,
+            bands=bands,
             aef_root=aef_root,
             mode=aef_mode,
             aef_year=aef_year,
@@ -1041,9 +1063,9 @@ def chips_for(
 
 
 def normalise(image: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torch.Tensor:
-    """``[B, 4, H, W]`` chips in release band order: standardise with the release-order
-    statistics, then reorder the bands to RED, GREEN, BLUE, NIR for the encoder."""
-    return ((image - mean) / std)[:, list(RGBN_ORDER)]
+    """``[B, 3 or 4, H, W]`` chips in release band order: standardise with the
+    release-order statistics, then reorder to RED, GREEN, BLUE (and NIR when present)."""
+    return ((image - mean) / std)[:, list(band_order(int(image.shape[1])))]
 
 
 def confusion(
@@ -1245,9 +1267,10 @@ def train_t8(
     num_classes: int = NUM_CLASSES,
     label_lut: np.ndarray | None = None,
     min_class: int = 0,
+    in_chans: int = 4,
     on_epoch=None,
 ) -> dict:
-    """Train the four-band LIM encoder and UPerNet head on T8.
+    """Train the three- or four-band LIM encoder and UPerNet head on T8.
 
     ``arm="B0"`` is the image-only baseline; ``arm="R"`` adds the zero-initialised
     AEF injectors at the deep levels. Validation mean IoU picks ``best.pt``;
@@ -1265,6 +1288,10 @@ def train_t8(
     use_aef = arm in ("R", "Decoder")
     if use_aef and aef_root is None:
         raise ValueError("arm R/Decoder needs --aef-root (the extraction directory)")
+    if int(in_chans) not in (3, 4):
+        raise ValueError(f"T8 supports 3- or 4-band input, got {in_chans}")
+    if int(in_chans) == 3 and arm != "B0":
+        raise ValueError("three-band T8 input is supported only for the image-only B0 arm")
     if out.exists() and any(out.iterdir()):
         raise FileExistsError(f"{out} already holds a run; pick a new directory")
     torch.manual_seed(seed)
@@ -1295,6 +1322,7 @@ def train_t8(
         embedding_source=embedding_source,
         embedding_dims=embedding_dims,
         label_budget_origins=label_budget_origins,
+        bands=in_chans,
     )
     val_ds = chips_for(
         manifest,
@@ -1309,6 +1337,7 @@ def train_t8(
         label_lut=label_lut,
         embedding_source=embedding_source,
         embedding_dims=embedding_dims,
+        bands=in_chans,
     )
     val_ds.set_chips(val_ds.draw(VALIDATION_CHIPS_PER_SCENE, VALIDATION_DRAW_SEED))
     if label_budget_origins is not None:
@@ -1326,8 +1355,8 @@ def train_t8(
     # Statistics from one fixed draw of training chips, in release band order.
     first_draw = train_ds.draw(TRAIN_CHIPS_PER_SCENE, seed)
     mean_np, std_np = channel_statistics(train_ds, first_draw)
-    mean = torch.tensor(mean_np, device=device).view(1, 4, 1, 1)
-    std = torch.tensor(std_np, device=device).view(1, 4, 1, 1)
+    mean = torch.tensor(mean_np, device=device).view(1, int(in_chans), 1, 1)
+    std = torch.tensor(std_np, device=device).view(1, int(in_chans), 1, 1)
 
     encoder, model = build_model(
         checkpoint,
@@ -1337,6 +1366,7 @@ def train_t8(
         deep_levels=aef_levels,
         embedding_dims=embedding_dims,
         embedding_pool=embedding_pool,
+        in_chans=in_chans,
     )
     encoder, model = encoder.to(device), model.to(device)
     # A frozen backbone gets no gradients and no optimizer state; only the head
@@ -1535,6 +1565,11 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
     scheme = protocol.label_scheme or "fbp24"
     num_classes, label_lut = LABEL_SCHEMES[scheme]
     min_class = 1 if scheme == "gid5" else 0
+    in_chans = int(protocol.input_bands or 4)
+    if in_chans not in (3, 4):
+        raise ValueError(f"T8 supports 3- or 4-band input, got {in_chans}")
+    if in_chans == 3 and arm != "B0":
+        raise ValueError("three-band T8 input is supported only for the image-only B0 arm")
     # The paper's training-tile filter reads the re-chip tree's label statistics;
     # the B0 arm needs the tree too even though it never reads AEF pixels.
     chip_filter_root = None
@@ -1588,6 +1623,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
         num_classes=num_classes,
         label_lut=label_lut,
         min_class=min_class,
+        in_chans=in_chans,
         on_epoch=lambda epoch, miou: writer.add_curve("mean_iou", "validation", epoch, miou),
     )
     best_path = writer.run_dir / "t8" / "best.pt"
@@ -1611,7 +1647,7 @@ def train_t8_run(request, writer, emit, *, protocol, task_spec, checkpoint, mode
             "lr_schedule": protocol.lr_schedule or "constant",
             "test_evaluated": "no",
             "checkpoint_identity": "trained_best_pt",
-            "input_bands": "4",
+            "input_bands": str(in_chans),
             "arm": arm,
             "aef_mode": aef_mode if use_embedding else "none",
             "inject_mode": inject if use_embedding else "none",
@@ -1754,6 +1790,12 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
     scheme = protocol.label_scheme or "fbp24"
     num_classes, label_lut = LABEL_SCHEMES[scheme]
     min_class = 1 if scheme == "gid5" else 0
+    in_chans = int(protocol.input_bands or 4)
+    if int(tags.get("input_bands", "4")) != in_chans:
+        raise RuntimeError(
+            f"{train_run} was trained with input_bands {tags.get('input_bands', '4')!r}, "
+            f"protocol declares {str(in_chans)!r}"
+        )
     if int(tags.get("chip_size", "224")) != chip_size:
         raise RuntimeError(
             f"{train_run} was trained at chip {tags.get('chip_size', '224')}, "
@@ -1817,7 +1859,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             f"{train_run} trained with embedding pool {recorded_pool!r}, "
             f"protocol declares {embed_pool!r}"
         )
-    encoder = mit_huge(in_chans=4)
+    encoder = mit_huge(in_chans=in_chans)
     encoder.load_state_dict(state["encoder"], strict=True)
     model = ArmModel(
         arm,
@@ -1839,8 +1881,8 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         model.fusion.load_state_dict(state["fusion"], strict=True)
     device = "cuda"
     encoder, model = encoder.to(device), model.to(device)
-    mean = torch.tensor(state["mean"], device=device).view(1, 4, 1, 1)
-    std = torch.tensor(state["std"], device=device).view(1, 4, 1, 1)
+    mean = torch.tensor(state["mean"], device=device).view(1, in_chans, 1, 1)
+    std = torch.tensor(state["std"], device=device).view(1, in_chans, 1, 1)
     scene_root = Path(os.environ.get("RS_EVAL_FBP_ROOT", "/geodata/Five-Billion-Pixels")).resolve()
     aef_root = None
     aef_year = None
@@ -1894,6 +1936,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
         label_lut=label_lut,
         embedding_source=embed_source,
         embedding_dims=embed_dims,
+        bands=in_chans,
     )
     # The whole test split, every scene covered by its full chip grid, each chip scored once.
     test_ds.set_chips(test_ds.full_grid())
@@ -1959,6 +2002,7 @@ def evaluate_t8_run(request, writer, emit, *, protocol, task_spec, model_id) -> 
             "inject_mode": inject if use_embedding else "none",
             "chip_size": str(chip_size),
             "label_scheme": scheme,
+            "input_bands": str(in_chans),
             "test_stride": str(test_stride),
             "aef_year": str(protocol.aef_year or 2017) if use_embedding else "",
             "aef_root": str(aef_root) if aef_root is not None and embed_source == "aef" else "",

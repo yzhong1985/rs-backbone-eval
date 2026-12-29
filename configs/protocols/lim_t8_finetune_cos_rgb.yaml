@@ -1,0 +1,18 @@
+protocol_id: lim_t8_finetune_cos_rgb
+# RGB-only (three-band) same-input control for T8: same MiT-Huge full fine-tune
+# as lim_t8_finetune_cos (head 1e-3, backbone 5e-5, 50 epochs, warmup1-cosine),
+# but the encoder reads the release BLUE/GREEN/RED bands without NIR. Added for
+# same-input comparisons with RGB-only models such as SAM 3. Panel: diagnostic.
+regime: full_finetune
+train_backbone: true
+train_head: true
+train_input_adapter: true
+panel: diagnostic
+input_bands: 3
+seeds: [17]
+learning_rate: 0.001
+backbone_learning_rate: 0.00005
+epochs: 50
+lr_schedule: warmup1-cosine
+workers: [lim]
+tasks: [T8]

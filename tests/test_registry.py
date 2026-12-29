@@ -77,6 +77,7 @@ def test_registry_contains_expected_matrix() -> None:
         "lim_t8_ab512_ft_e80",
         "lim_t8_finetune",
         "lim_t8_finetune_cos",
+        "lim_t8_finetune_cos_rgb",
         "lim_t8_l010_b0",
         "lim_t8_l010_decoder_olmo128",
         "lim_t8_finetune_r",
@@ -403,6 +404,30 @@ def test_chip_size_is_constrained_to_the_declared_grids() -> None:
     assert spec(chip_size=512).chip_size == 512
     with pytest.raises(ValidationError):
         spec(chip_size=333)
+
+
+def test_t8_input_bands_are_limited_to_three_or_four() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from rs_backbone_eval.registry import ProtocolSpec
+
+    def spec(**overrides):
+        base = {
+            "protocol_id": "probe",
+            "regime": "full_finetune",
+            "train_backbone": True,
+            "train_head": True,
+            "train_input_adapter": False,
+            "seeds": [17],
+        }
+        return ProtocolSpec(**{**base, **overrides})
+
+    assert spec().input_bands is None
+    assert spec(input_bands=3).input_bands == 3
+    assert spec(input_bands=4).input_bands == 4
+    with pytest.raises(ValidationError):
+        spec(input_bands=5)
 
 
 def test_t8_aef_screen_protocols_declare_size_and_levels():

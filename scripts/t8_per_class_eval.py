@@ -321,6 +321,12 @@ def main() -> int:
     aef_levels = tuple(int(level) for level in raw_levels) if raw_levels else (2, 3)
 
     chip_size = int(protocol.get("chip_size") or tags.get("chip_size") or 224)
+    input_bands = int(protocol.get("input_bands") or tags.get("input_bands") or 4)
+    if int(tags.get("input_bands", "4")) != input_bands:
+        raise RuntimeError(
+            f"{args.run_id} was trained with input_bands {tags.get('input_bands', '4')!r}, "
+            f"protocol declares {str(input_bands)!r}"
+        )
     test_stride = int(protocol.get("test_stride") or chip_size)
     stride = test_stride if test_stride < chip_size else None
     scene_root = Path(os.environ.get("RS_EVAL_FBP_ROOT", "/geodata/Five-Billion-Pixels")).resolve()
@@ -432,7 +438,7 @@ def main() -> int:
         # 2026-12-15 P2).
 
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    encoder = mit_huge(in_chans=4)
+    encoder = mit_huge(in_chans=input_bands)
     encoder.load_state_dict(state["encoder"], strict=True)
     model = ArmModel(
         arm,
@@ -452,8 +458,8 @@ def main() -> int:
         model.fusion.load_state_dict(state["fusion"], strict=True)
     device = args.device
     encoder, model = encoder.to(device).eval(), model.to(device).eval()
-    mean = torch.tensor(state["mean"], device=device).view(1, 4, 1, 1)
-    std = torch.tensor(state["std"], device=device).view(1, 4, 1, 1)
+    mean = torch.tensor(state["mean"], device=device).view(1, input_bands, 1, 1)
+    std = torch.tensor(state["std"], device=device).view(1, input_bands, 1, 1)
 
     dataset = chips_for(
         manifest_path,
@@ -468,6 +474,7 @@ def main() -> int:
         label_lut=GID5_LABEL_LUT if scheme == "gid5" else None,
         embedding_source=embedding_source,
         embedding_dims=embedding_dims,
+        bands=input_bands,
     )
     dataset.set_chips(dataset.full_grid())
     loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers)
@@ -507,6 +514,7 @@ def main() -> int:
         "scheme": scheme,
         "split": args.split,
         "chip_size": chip_size,
+        "input_bands": input_bands,
         "stride": stride,
         "aef_size": aef_size,
         "aef_levels": list(aef_levels) if arm == "R" else None,

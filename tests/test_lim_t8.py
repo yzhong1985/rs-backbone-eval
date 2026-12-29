@@ -28,6 +28,26 @@ def test_normalise_uses_release_order_statistics():
     assert float(out[0, 2, 0, 0]) == 0.0  # BLUE lands in output channel 2 and is centred
 
 
+def test_normalise_supports_three_band_rgb_release_order():
+    # BLUE, GREEN, RED -> RED, GREEN, BLUE with release-order statistics.
+    image = torch.arange(3, dtype=torch.float32).view(1, 3, 1, 1).expand(1, 3, 2, 2).clone()
+    mean = torch.zeros(1, 3, 1, 1)
+    std = torch.ones(1, 3, 1, 1)
+    out = normalise(image, mean, std)
+    assert out[0, :, 0, 0].tolist() == [2.0, 1.0, 0.0]
+
+
+def test_three_band_t8_input_is_restricted_to_the_image_only_b0_arm():
+    from pathlib import Path
+
+    from lim_worker.t8 import build_model
+
+    with pytest.raises(ValueError, match="B0"):
+        build_model(Path("unused.pt"), arm="R", in_chans=3)
+    with pytest.raises(ValueError, match="3- or 4-band"):
+        build_model(Path("unused.pt"), in_chans=5)
+
+
 def test_confusion_skips_ignored_pixels_and_mean_iou_skips_class_zero():
     target = torch.tensor([[-1, 1], [2, 2]])
     pred = torch.tensor([[5, 1], [2, 7]])
@@ -178,6 +198,7 @@ def test_locked_evaluate_covers_the_t8_aef_arms():
         "lim_t8_gid5_r_null_zero",
         "lim_t8_finetune",
         "lim_t8_finetune_cos",
+        "lim_t8_finetune_cos_rgb",
         "lim_t8_r",
         "lim_t8_r_film",
         "lim_t8_r_null_zero",

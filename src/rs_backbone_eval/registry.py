@@ -176,6 +176,12 @@ class ProtocolSpec(RegistryModel):
     # different label space is a different experimental condition, so it is a
     # protocol field, never a run-time override.
     label_scheme: Literal["fbp24", "gid5"] | None = None
+    # T8 input bands. None/4 keeps the historical B/G/R/NIR four-band encoder;
+    # 3 trains the RGB-only control (B/G/R release bands, no NIR), needed for
+    # same-input comparisons with RGB-only models such as SAM 3. A different
+    # input channel count is a different experimental condition and is
+    # recorded in the run tags.
+    input_bands: Literal[3, 4] | None = None
     # Workers that actually implement this protocol. A protocol with stage or
     # cache semantics must name them: otherwise a worker that ignores the
     # semantics still records the run under this protocol id and the cell is
